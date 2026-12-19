@@ -33,8 +33,16 @@ struct Profile {
     uint32_t ppsUs[5] {},pwmHz {};
     uint16_t brightness {},minimum {};
     uint8_t precision {},controller {}; bool activeLowPWM {};
+    // G0 transport policy: 0 = upstream single-link video subset;
+    // 1 = dual-link command-mode DSC (MateBook E DRR-WXX), audit-only
+    // until the G2 adopt-preserve gates exist. Raw VBT words and DSC
+    // constraints are recorded for the audit receipt, never coerced
+    // into the single-link fields (pwmHz stays 0 = DCS backlight).
+    uint32_t transport {},generalRaw {},portRaw {};
+    uint32_t dscSlices {},dscSliceHeight {},dscRcBytes {};
     Sequences sequences;
     bool valid() const {return status==ProfileStatus::Valid;}
+    bool auditOnly() const {return transport==1;}
 };
 // Strict initial transport subset: single DSI A, RGB888, video sync events,
 // continuous clock, LP VC0 commands and native reset/AVDD/backlight GPIOs.
@@ -54,7 +62,7 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
     // record strides rather than rejecting later BIOS versions by number.
     if(r.version<236){failure.status=ProfileStatus::Version;return failure;}
     for(size_t i=0;i<vs;++i)r.checksum+=p[i]; // diagnostic residue, like existing VBT parser
-    Span children,options,config,seq,dtd,backlight;
+    Span children,options,config,seq,dtd,backlight,dsc;
     for(size_t at=bh;at<bs;) {
         if(bs-at<3)return failure;
         const auto id=b[at];size_t n=profileU16(b+at+1);
@@ -76,7 +84,7 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
         switch(id) {
             case 2:slot=&children;break;case 40:slot=&options;break;
             case 43:slot=&backlight;break;case 52:slot=&config;break;
-            case 53:slot=&seq;break;case 58:slot=&dtd;break;
+            case 53:slot=&seq;break;case 56:slot=&dsc;break;case 58:slot=&dtd;break;
         }
         if(slot) {
             if(slot->data){failure.status=ProfileStatus::Duplicate;return failure;}
@@ -103,9 +111,19 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
     const auto general=sequenceU32(c+2);const auto port=profileU16(c+6);
     // Bridge, command mode, dual link, reversal and alternate DCS
     // destinations are deliberately outside the first implementation.
-    if((general&4) || ((general>>3)&3)!=2 || (general&32) ||
-       ((general>>6)&3)!=2 || ((general>>10)&15)!=4 ||
-       (port&0xFFF3) || (profileU16(c+24)&7) || c[23]!=0)return failure;
+    // G0 reviewed policy branch: admit exactly one further shape --
+    // panel 0, arch 2, command mode, video_mode 1, RGB888, port
+    // 0x080D (dual-link front-back, 4 lanes/link, DCS backlight
+    // A+C, CABC on A) -- as audit-only transport=1. Every other
+    // combination still rejects here; no guessed coercion.
+    const bool single=!(general&4) && ((general>>3)&3)==2 && !(general&32) &&
+       ((general>>6)&3)==2 && ((general>>10)&15)==4 &&
+       !(port&0xFFF3) && !(profileU16(c+24)&7) && c[23]==0;
+    const bool dual=r.panel==0 && !(general&4) && ((general>>3)&3)==2 &&
+       (general&32) && ((general>>6)&3)==1 && ((general>>10)&15)==4 &&
+       port==0x080D && !(profileU16(c+24)&7) && c[23]==0;
+    if(!single && !dual)return failure;
+    r.transport=dual?1:0;r.generalRaw=general;r.portRaw=port;
     // VBT rotation describes panel mounting, not the DSI wire protocol.
     // Keep the metadata without synthesizing or restricting OS transforms.
     r.orientationQuarterTurns=(general>>14)&3;
@@ -128,20 +146,43 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
     m.widthMM=profileU16(t+20);m.heightMM=profileU16(t+22);
     m.hsyncPositive=t[24]&0x80;m.vsyncPositive=t[24]&0x40;
     if(!m.valid())return failure;
+    // G0: the audit shape is this panel's sole 60 Hz mode. A different
+    // timing under the same config words is a different panel: reject.
+    if(dual && (m.clockKHz!=397550 || m.width!=2560 || m.height!=1600))return failure;
     failure.status=ProfileStatus::Backlight;
-    if(backlight.size<273 || backlight.data[0]!=6)return failure;
-    const auto bl=backlight.data+1+6*r.panel;
-    if((bl[0]&3)!=2 || backlight.data[113+r.panel]!=2)return failure;
-    r.activeLowPWM=bl[0]&4;r.pwmHz=profileU16(bl+1);r.controller=0;
-    r.brightness=profileU16(backlight.data+129+4*r.panel);
-    r.minimum=profileU16(backlight.data+193+4*r.panel);r.precision=backlight.data[257+r.panel];
-    if(!r.pwmHz || r.precision!=8 || r.brightness>255 || r.minimum>r.brightness)return failure;
+    if(dual) {
+        // Block 43 is a PWM template for this panel (pwm_blc=0, DCS
+        // backlight 0x51 on both ports): record the sentinel, do not
+        // gate on template values. DSC constraints (Block 56 entry 0,
+        // 13-byte entries) are the real admission evidence instead.
+        r.pwmHz=0;r.brightness=0;r.minimum=0;r.precision=0;r.controller=0;
+        failure.status=ProfileStatus::Config;
+        if(!dsc.data || dsc.size<15 || profileU16(dsc.data)!=13)return failure;
+        const auto e=dsc.data+2;
+        r.dscSlices=sequenceU32(e+3);r.dscSliceHeight=profileU16(e+11);
+        r.dscRcBytes=uint32_t(1u<<(2*(e[1]&3)))*1024*(uint32_t(e[2])+1);
+        if(e[0]!=0x11 || r.dscSlices!=2 || r.dscSliceHeight!=40 ||
+           e[9]!=1 || !(e[10]&2))return failure;
+    } else {
+        if(backlight.size<273 || backlight.data[0]!=6)return failure;
+        const auto bl=backlight.data+1+6*r.panel;
+        if((bl[0]&3)!=2 || backlight.data[113+r.panel]!=2)return failure;
+        r.activeLowPWM=bl[0]&4;r.pwmHz=profileU16(bl+1);r.controller=0;
+        r.brightness=profileU16(backlight.data+129+4*r.panel);
+        r.minimum=profileU16(backlight.data+193+4*r.panel);r.precision=backlight.data[257+r.panel];
+        if(!r.pwmHz || r.precision!=8 || r.brightness>255 || r.minimum>r.brightness)return failure;
+    }
     failure.status=ProfileStatus::Sequence;
     // An absent block specifies no panel commands; a present malformed block
     // must not be treated as absence. Host/PLL/PPS sequencing still executes.
-    if(seq.data)r.sequences=parseSequences(seq,r.panel);
+    if(seq.data)r.sequences=parseSequences(seq,r.panel,dual);
     else r.sequences.status=SequenceStatus::Valid;
     if(!r.sequences.valid())return failure;
+    // G0: dual-link sequences must pair ports exactly (219 + 219 on
+    // this panel). Order/payload pairing is a G4 host concern; counts
+    // are the audit-level invariant.
+    if(dual && (!r.sequences.packets ||
+       r.sequences.packetsSecondPort*2!=r.sequences.packets))return failure;
     r.status=ProfileStatus::Valid;return r;
 }
 }}

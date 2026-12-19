@@ -4,12 +4,15 @@
 bool XE::prepareDSIFirmware(IOService *provider) {
     auto source=provider ? OSDynamicCast(OSData,provider->getProperty("TGLVBT")) : nullptr;
     if(!source || !source->getLength() || source->getLength()>65536)return false;
-    if(dsiFirmware)return dsiProfile.valid() && dsiFirmware->getLength()==source->getLength() &&
+    if(dsiFirmware)return dsiProfile.valid() && !dsiProfile.auditOnly() && dsiFirmware->getLength()==source->getLength() &&
         !memcmp(dsiFirmware->getBytesNoCopy(),source->getBytesNoCopy(),source->getLength());
     auto copy=OSData::withBytes(source->getBytesNoCopy(),source->getLength());
     if(!copy)return false;
     auto parsed=XELP::DSI::parseProfile({static_cast<const uint8_t *>(copy->getBytesNoCopy()),copy->getLength()},true);
-    if(!parsed.valid()){copy->release();return false;}
+    // G0 hard gate: an audit-only (dual-link command DSC) profile must
+    // never become the live dsiProfile, so -wex-dsi-adopt cannot set
+    // board.dsi on this panel until G2 gates replace this refusal.
+    if(!parsed.valid() || parsed.auditOnly()){copy->release();return false;}
     // Explicit override for the captured MiniBook X panel tables. Hash the
     // declared VBT supplied by the provider, without Linux debugfs padding.
     if(checkKernelArgument("-wex-dsi-60hz")) {

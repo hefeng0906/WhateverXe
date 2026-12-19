@@ -13,7 +13,9 @@ inline uint32_t cappedCeil(uint32_t numerator,uint32_t denominator,uint32_t cap)
 }
 inline LinkPlan linkPlan(const Profile &p) {
     LinkPlan r;
-    if(!p.valid() || p.lanes!=4 || p.byteClock!=0 || !p.mode.valid() ||
+    // G0: clock*6 is the uncompressed single-link formula. Dual-link
+    // DSC rate comes from the G1 firmware snapshot, never from here.
+    if(!p.valid() || p.transport || p.lanes!=4 || p.byteClock!=0 || !p.mode.valid() ||
        p.clockPrepareZero<p.clockPrepare || p.hsPrepareZero<p.hsPrepare)return r;
     const auto &m=p.mode;
     const uint64_t afe=uint64_t(m.clockKHz)*6;
