@@ -1499,7 +1499,7 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             // capture frame (2048-byte budget).
             auto &x=*reinterpret_cast<G18DryRunContext *>(
                 dsiG18Context);
-            x=G18DryRunContext {};
+            for(unsigned i=0;i<32;++i)dsiG18Context[i]=0;
             x.fb=fb;x.path=path;
             x.canonicalPlan=&evaluation.canonical;
             x.shadowPlan=&evaluation.shadow;
