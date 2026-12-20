@@ -235,6 +235,15 @@ template<class IO> Program program(IO &io,const Plan &p,bool cursor,bool wm0Only
     }
     r.status=Status::Complete;return r;
 }
+// G11 dual-link WM admission: transport=1 profile, DSI wiring bit0,
+// pipe0 owned by DSI0, lifecycle target, and the call site's positive
+// identity (binding pipe/ddi or config record). Pure logic so fixture
+// extraction of the adapter bodies keeps compiling.
+inline bool dualLinkWM(uint32_t transport,uint32_t wiringDSI,unsigned pipe,
+                       uint32_t dsi0Pipe,bool lifecycleTarget,bool identity) {
+    return transport==1 && wiringDSI==1 && pipe==0 && dsi0Pipe==0 &&
+        lifecycleTarget && identity;
+}
 struct Snapshot {
     const Plan *primary {},*cursor {};
     uint32_t primaryDDB {},cursorDDB {},primarySurface {},cursorSurface {},ipc {};
@@ -244,6 +253,11 @@ struct Snapshot {
     uint64_t pipePixelHz {};
     unsigned pipeIndex {}; // Display pipe, not physical HDMI DDI or framebuffer index.
     Display13Transcoder::Bindings transcoders;
+    // G11: dual-link transcoder timing register holds the per-link total
+    // (1440) while the plan carries the full-width canonical htotal
+    // (2880). 0 = register total must equal plan htotal (all legacy
+    // callers). Nonzero also requires register active == plan width/2.
+    uint32_t registerHtotal {};
 };
 // FlushTriggerPackets writes these native packets in append order. A flip
 // queued after WM enable may supersede the surface sampled at enable time.
@@ -338,8 +352,14 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     if(!Display13FBIRQ::powered(wells,s.pipeIndex)) {r.status=Status::Power;return r;}
     const auto ht=io.read(timing),vt=io.read(timing+0xC);
     const auto htotal=((ht>>16)&0x3FFF)+1,vtotal=((vt>>16)&0x3FFF)+1;
-    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
-    const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,s.pipePixelHz);
+    const auto registerTotal=s.registerHtotal ? s.registerHtotal : s.primary->htotal;
+    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=registerTotal ||
+       (s.registerHtotal && ((s.primary->width&1) || (ht&0x3FFF)+1!=s.primary->width/2)) ||
+       !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
+    // Frame period from the plan (canonical full-width) htotal: with the
+    // per-link register total the budget would be ~19ms against a ~17ms
+    // command-mode frame, inviting CommitTimeout false faults.
+    const auto period=ceilDiv(uint64_t(s.primary->htotal)*vtotal*1000000,s.pipePixelHz);
     if(period<1000 || period>100000) {r.status=Status::Input;return r;}
     r.budgetUs=static_cast<uint32_t>(3*period+1000);
     r.frameBefore=io.read(0x70040+bank);

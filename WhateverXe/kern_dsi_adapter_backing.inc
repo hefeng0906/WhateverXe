@@ -290,12 +290,13 @@ bool XE::switchDSINativeSurface() {
         const auto ddb=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].primary);
         const auto cursorDDB=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].cursor);
         const auto range=Display13DBUF::decode(ddb);const auto ipc=io.read(0x45004);
-        auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.mode.htotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
+        auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.wmHtotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
             Display13DBUF::valid(range)?range.end-range.start:0,c.latency,
             (ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),true,dsiProfile.mode.height);
         const auto hz=io.nativeClockHz();const auto pixel=uint64_t(dsiProfile.mode.clockKHz)*1000;
         const Display13WM::Snapshot snapshot{&wm,nullptr,ddb,cursorDDB,static_cast<uint32_t>(o.proof.gpu),0,ipc,hz,false,false,
-            Display13WM::pipeLineTime(dsiProfile.mode.htotal(),pixel),pixel,0,c.transcoders};
+            Display13WM::pipeLineTime(dsiProfile.wmHtotal(),pixel),pixel,0,c.transcoders,
+            dsiProfile.transport==1 ? 1440U : 0U};
         Surface::Plane current{dsiBoot.control,io.read(0x701CC),dsiBoot.stride,dsiBoot.size,dsiBoot.surface,0,0};
         auto next=current;next.size=((uint32_t(dsiProfile.mode.height)-1)<<16)|(dsiProfile.mode.width-1);
         next.control=Display13WM::arbitrationControl((current.control&~(7U<<10))|(4U<<10));

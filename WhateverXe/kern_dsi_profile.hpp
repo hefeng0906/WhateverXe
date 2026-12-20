@@ -43,6 +43,12 @@ struct Profile {
     Sequences sequences;
     bool valid() const {return status==ProfileStatus::Valid;}
     bool auditOnly() const {return transport==1;}
+    // G11 watermark canonical htotal: dual-link per-link timing is
+    // 1280 active / 1440 total (readout certificate), so the full-width
+    // WM line is 2880 -- not the DTD htotal (4060, wire semantics) and
+    // not the per-link register total (1440 < plane width 2560, which
+    // plan() rejects as WM0). Single-link keeps the DTD htotal.
+    uint32_t wmHtotal() const {return transport==1 ? 2880U : mode.htotal();}
 };
 // Strict initial transport subset: single DSI A, RGB888, video sync events,
 // continuous clock, LP VC0 commands and native reset/AVDD/backlight GPIOs.

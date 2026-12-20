@@ -199,6 +199,21 @@ private:
     // Field map lives in kern_dsi_adapter_boot.inc; keep indices stable.
     uint64_t dsiBindReceipt[48] {};
     void publishDSIBindReceipt();
+    // G11 updateCache receipt (WEXDSIUpdateCacheReceipt + FirstFailure +
+    // HardFailure, 112x uint64 each, root properties). Last call plus
+    // frozen first/hard failures: after a latch every later call fails
+    // on !memoryFaulted, so the root cause must be frozen. Field map in
+    // kern_dsi_adapter_boot.inc; keep indices stable.
+    uint64_t dsiUpdateCacheReceipt[112] {},dsiUpdateCacheFirstFail[112] {},
+        dsiUpdateCacheHardFail[112] {};
+    uint64_t dsiUpdateCacheCalls {},dsiUpdateCacheFailures {},
+        dsiUpdateCacheSuccesses {},dsiUpdateCacheSoft {},dsiUpdateCacheHard {},
+        dsiUpdateCacheFirstFailCall {},dsiUpdateCacheFirstHardCall {},
+        dsiUpdateCacheFirstSuccessCall {},dsiUpdateCachePublishedSignature {};
+    bool dsiUpdateCacheEverSucceeded {},dsiUpdateCachePublished {};
+    uint32_t dsiUpdateCacheClass {}; // 0 ok 1 soft 2 hard 3 already-faulted
+    volatile uint32_t dsiUpdateCacheReceiptLock {};
+    void publishDSIUpdateCacheReceipt(unsigned mask);
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
     bool dsiResourcesReady {};

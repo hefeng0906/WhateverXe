@@ -43,6 +43,13 @@ struct Readout {
 };
 // get(reg,value) must inspect immutable cached words only. DSI timing belongs
 // to transcoder0; frame/IRQ/planes belong to the separately decoded pipe.
+// Full-width timing word: dual-link per-link 1280 active / 1440 total
+// presents as 2560 / 2880 to plane geometry and PIPE_SRCSZ (0x6001C).
+// Register timing words themselves stay per-link; only full-width
+// consumers (geometry, source size) use this.
+inline uint32_t effectiveHtotal(const Readout &s) {
+    return s.transportKind==1 ? 0x0B3F09FFU : s.htotal;
+}
 template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz,uint32_t transportKind=0) {
     Readout r;r.referenceKHz=referenceKHz;r.transportKind=transportKind;
     const auto value=[&](uint32_t reg,uint32_t &out){return get(reg,out) && out!=UINT32_MAX;};

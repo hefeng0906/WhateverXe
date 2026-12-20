@@ -4,6 +4,7 @@
 #include <cassert>
 #include <map>
 #include <cstdio>
+#include <vector>
 using IOLock=int;using IORecursiveLock=int;
 static unsigned ownerDepth,fbDepth;
 void IOLockLock(int*){assert(fbDepth && !ownerDepth);++ownerDepth;}
@@ -38,6 +39,7 @@ struct Pipe {
  unsigned wmPending{};uint64_t watermarkClockHz{};Display13WM::Plan wmProgram[2];Display13WM::Latch wmLatch;
 };
 struct Power {
+ Display13Transcoder::Bindings transcoders;
  int *lock{};IOService *controller{};Map *map{};void *power{};
  bool engineEnabled{},clockStopped{},memoryFaulted{},clockFaulted{},watermarkFaulted{};
  struct Bridge {bool bootAdopted{},begun{};struct {bool suspended{},faulted{};}state;}bridge;
@@ -57,8 +59,12 @@ TGLFBBinding::Readout adlnInspectPathBinding(IOService *fb,OSObject *path,void*,
 }
 static IOService *dsiFB=nullptr;
 bool dsiModeTarget(IOService *fb){return fb && fb==dsiFB;}
+static bool lifecycleTarget=false;
+bool dsiLifecycleTarget(IOService*,OSObject*){return lifecycleTarget;}
 struct XE {
  bool display13FBDBUFHooksReady=true,display13FBWatermarkHooksReady=true;struct {unsigned dsi=0;operator unsigned()const{return 0x78;}}adlnOutputWiring;void *adlnPlatform{};
+ struct {unsigned transport{};struct{unsigned clockKHz{};}mode;
+  unsigned wmHtotal()const{return transport==1?2880U:0U;}}dsiProfile;
  bool dsiStopAttempted=false;
  uintptr_t adlnAdjustPixelClock=0;
  static bool dsiSharedWriterStopped(IOService*,unsigned);
@@ -180,5 +186,26 @@ int main(){
   if(fault==5)badBinding=true;
   XE::adlnSetupDBUFPipe(c.controller,(IOService*)fb[0],0,false);assert(c.dbuf.faulted);
  }
+ // G11 dual-link PipeWMSetup: canonical (2880,397.55MHz) -> linetime 58
+ // in crtc+0x84, adjust bypassed (null would crash). External config
+ // record keeps donor htotal/adjust even with transport=1.
+ {Map map;setup(map);auto &c=display13FBPower;
+  alignas(16) static uint8_t port[0x6B0],scaler[0x58];static uint32_t config[8];
+  memset(port,0,sizeof(port));memset(scaler,0,sizeof(scaler));memset(config,0,sizeof(config));
+  ((OSObject*)port)->size=sizeof(port);((OSObject*)scaler)->size=sizeof(scaler);
+  ((OSObject*)ctl)->size=sizeof(ctl);((OSObject*)paths[0])->size=sizeof(paths[0]);
+  put(fb[0],0x1D0,(IOService*)ctl);put(paths[0],0x32B0,(IOService*)fb[0]);
+  put(paths[0],0x3640,0U);put(paths[0],0x3648,(OSObject*)port);
+  put(port,0x548,config);put(paths[0],0x32C0,(OSObject*)scaler);
+  put(paths[0],0x128+0x10,(1439U<<16)|1279);
+  state.dsiProfile.transport=1;state.dsiProfile.mode.clockKHz=397550;
+  state.adlnOutputWiring.dsi=1;lifecycleTarget=true;c.transcoders.dsi0Pipe=0;
+  state.adlnAdjustPixelClock=0;
+  IORecursiveLockLock(&frameMutex);
+  XE::wrapAlderLakeNPipeWMSetup(c.controller,(IOService*)fb[0],(OSObject*)paths[0],nullptr);
+  IORecursiveLockUnlock(&frameMutex);
+  assert(!c.watermarkFaulted);
+  assert(Display13FBMemory::field<uint32_t>(paths[0],0x128+0x84)==58);
+  lifecycleTarget=false;}
  assert(!ownerDepth&&!fbDepth);puts("production DBUF setup: deferred retirement and failure guards passed");
 }

@@ -276,6 +276,36 @@ int main() {
         io.regs[0x6B400]^=1U<<12;io.regs[0x70008+bank]=0xC0000000;
         assert(latch(io,expected).status==Status::Conflict);
     }
+    // G11 dual-link canonical WM pair (2880, 397.55MHz): plan complete,
+    // linetime 58, latch expects per-link register total 1440 / active
+    // 1280, frame budget from canonical htotal. Legacy registerHtotal=0
+    // keeps the exact plan-total equality and rejects this panel.
+    assert(dualLinkWM(1,1,0,0,true,true));
+    assert(!dualLinkWM(0,1,0,0,true,true) && !dualLinkWM(1,3,0,0,true,true) &&
+           !dualLinkWM(1,1,1,0,true,true) && !dualLinkWM(1,1,0,1,true,true) &&
+           !dualLinkWM(1,1,0,0,false,true) && !dualLinkWM(1,1,0,0,true,false));
+    assert(pipeLineTime(2880,397550000)==58);
+    auto dual=plan(2560,2880,397550000,2008,latency,true,true,1600);
+    assert(dual.status==Status::Complete && dual.htotal==2880 && dual.pixelHz==397550000);
+    assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
+    LatchIO dualIO(dual);dualIO.clock=960000000;
+    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;
+    dualIO.regs.erase(0x60000);dualIO.regs.erase(0x6000C);
+    dualIO.regs[0x70008]=0;dualIO.regs[0x7B008]=0xC0000000;dualIO.regs[0x6B400]=0x80000006;
+    dualIO.regs[0x70180]=0x94001008;dualIO.regs[0x70190]=(1599U<<16)|2559;
+    assert(dualIO.regs[0x45270]==58);
+    auto dualSnap=dualIO.snapshot(dual);
+    dualSnap.transcoders.dsi0Pipe=0;dualSnap.registerHtotal=1440;
+    assert(clockFits(dualSnap,795100000) && clockFits(dualSnap,960000000));
+    assert(!clockFits(dualSnap,614400000)); // CDCLK 307.2MHz档不够
+    const auto dualProof=latch(dualIO,dualSnap);
+    assert(dualProof.status==Status::Complete && dualProof.budgetUs==37210);
+    auto legacySnap=dualSnap;legacySnap.registerHtotal=0;
+    assert(latch(dualIO,legacySnap).status==Status::Input);
+    dualIO.regs[0x6B000]=(2879U<<16)|2559;
+    assert(latch(dualIO,dualSnap).status==Status::Input);
+    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x45270]=82;
+    assert(latch(dualIO,dualSnap).status==Status::Readback);
     LatchIO committed(p);const auto proof=latch(committed,committed.snapshot(p));
     assert(proof.status==Status::Complete && proof.frameBefore==100 && proof.frameAfter==101 && proof.waitUs==2000);
     assert(proof.budgetUs==51001 && committed.writes.empty());

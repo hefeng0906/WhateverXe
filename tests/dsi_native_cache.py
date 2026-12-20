@@ -61,8 +61,19 @@ void originalCache(IOService*,IOService*,OSObject*){++nativeCache;}
 void originalCRTC(IOService*,IOService*,OSObject*){++nativeCRTC;}
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 bool publishedBacking=false;bool dsiPublishedTarget(IOService*){return publishedBacking;}
+unsigned publishCalls=0,publishMask=0;
 struct XE {
  bool dsiCacheHooksReady=true,dsiResourcesReady=true;IOService *adlnTopologyController;
+ struct {uint32_t transport=0;} dsiProfile;
+ uint64_t dsiUpdateCacheReceipt[112]{},dsiUpdateCacheFirstFail[112]{},dsiUpdateCacheHardFail[112]{};
+ uint64_t dsiUpdateCacheCalls=0,dsiUpdateCacheFailures=0,dsiUpdateCacheSuccesses=0,
+  dsiUpdateCacheSoft=0,dsiUpdateCacheHard=0,dsiUpdateCacheFirstFailCall=0,
+  dsiUpdateCacheFirstHardCall=0,dsiUpdateCacheFirstSuccessCall=0,
+  dsiUpdateCachePublishedSignature=0;
+ bool dsiUpdateCacheEverSucceeded=false,dsiUpdateCachePublished=false;
+ uint32_t dsiUpdateCacheClass=0;volatile uint32_t dsiUpdateCacheReceiptLock=0;
+ void publishDSIUpdateCacheReceipt(unsigned mask){
+  assert(level<=1);++publishCalls;publishMask|=mask;}
  Display13OutputWiring adlnOutputWiring;alignas(8) uint8_t adlnPlatform[0x1C0]{};
  uintptr_t orgDSICache[2]{reinterpret_cast<uintptr_t>(originalCache),reinterpret_cast<uintptr_t>(originalCRTC)};Boot dsiBoot;
  bool updateDSIBootCache(IOService *,IOService *,OSObject *);
@@ -101,14 +112,23 @@ int main(){
   assert(!memcmp(path.bytes,before.bytes,sizeof(path.bytes)) && !memcmp(plane.bytes,oldPlane.bytes,sizeof(plane.bytes)) &&
    !memcmp(scaler.bytes,oldScaler.bytes,sizeof(scaler.bytes)) && !level && !c.memoryFaulted);};
  b.ddiRefs[0]=0;unchanged();b.ddiRefs[0]=1;
+ assert(xe.dsiUpdateCacheReceipt[4]==22 && xe.dsiUpdateCacheReceipt[5]==2);
+ assert(xe.dsiUpdateCacheFirstFail[4]==22 && xe.dsiUpdateCacheFirstFail[1]==1);
  xe.dsiResourcesReady=false;unchanged();xe.dsiResourcesReady=true;
+ assert(xe.dsiUpdateCacheReceipt[4]==4 && xe.dsiUpdateCacheReceipt[55]&8);
+ assert(xe.dsiUpdateCacheFirstFail[4]==22); // frozen root cause
  put(&path,0x34,0x64000U);unchanged();put(&path,0x34,0x4A480U);
  put(&plane,0x9C,0x70184U);unchanged();put(&plane,0x9C,0x701CCU);
  put(&scaler,0x34,0x68190U);unchanged();put(&scaler,0x34,0x68170U);
  io.regs[0x6001C]^=1;unchanged();io.regs[0x6001C]^=1;
+ assert(xe.dsiUpdateCacheReceipt[4]==29);
+ assert((xe.dsiUpdateCacheReceipt[65]>>32)==0x0437077F);
+ assert((xe.dsiUpdateCacheReceipt[65]&0xFFFFFFFF)==0x0437077E);
  io.regs[0x6B010]^=1;unchanged();io.regs[0x6B010]^=1;
  io.missing=0x701CC;unchanged();io.missing=UINT32_MAX;
+ assert(xe.dsiUpdateCacheReceipt[4]==28 && (xe.dsiUpdateCacheReceipt[56]&(1U<<14)));
  io.cacheDrift=true;unchanged();io.cacheDrift=false;
+ assert(xe.dsiUpdateCacheReceipt[4]==35 && (xe.dsiUpdateCacheReceipt[82]&(1U<<14)));
  assert(xe.updateDSIBootCache(&controller,&fb,&path));
  assert(Display13FBMemory::field<uint32_t>(&path,0x138)==c.bootDSI.htotal && Display13FBMemory::field<uint32_t>(&path,0x144)==c.bootDSI.vtotal);
  assert(!Display13FBMemory::field<uint32_t>(&path,0x13C) && !Display13FBMemory::field<uint32_t>(&path,0x12C) && !Display13FBMemory::field<uint32_t>(&path,0x168));
@@ -129,6 +149,35 @@ int main(){
  XE::wrapDSIUpdateCache(&controller,&fb,nullptr);assert(nativeCache==1 && c.memoryFaulted && faults==3);
  xe.adlnOutputWiring.dsi=0;
  XE::wrapDSIGetCRTC(&controller,&fb,nullptr);assert(nativeCRTC==2);
+ // G11 dual-link soft/hard classification (transport==1 only).
+ xe.adlnOutputWiring.dsi=1;xe.dsiProfile.transport=1;
+ put(&path,0x3640,0U);put(&port,0x120,0U);
+ xe.dsiUpdateCacheEverSucceeded=false;xe.dsiUpdateCacheFirstFailCall=0;
+ xe.dsiUpdateCacheFirstHardCall=0;c.memoryFaulted=false;
+ const unsigned faultsBefore=faults;
+ xe.dsiResourcesReady=false;
+ XE::wrapDSIUpdateCache(&controller,&fb,&path);
+ assert(faults==faultsBefore && !c.memoryFaulted);
+ assert(xe.dsiUpdateCacheReceipt[5]==1 && xe.dsiUpdateCacheFirstFail[4]==4);
+ xe.dsiResourcesReady=true;
+ assert(xe.updateDSIBootCache(&controller,&fb,&path));
+ // Success once: later bound failure is hard even on dual-link.
+ b.ddiRefs[0]=0;XE::wrapDSIUpdateCache(&controller,&fb,&path);
+ assert(faults==faultsBefore+1 && c.memoryFaulted);
+ b.ddiRefs[0]=1;c.memoryFaulted=false;
+ // Exact mismatch is hard before any success; receipt exp/obs recorded.
+ xe.dsiUpdateCacheEverSucceeded=false;io.regs[0x6001C]^=1;
+ XE::wrapDSIUpdateCache(&controller,&fb,&path);
+ assert(faults==faultsBefore+2 && c.memoryFaulted);
+ assert(xe.dsiUpdateCacheReceipt[4]==29 && xe.dsiUpdateCacheHardFail[4]==22);
+ io.regs[0x6001C]^=1;c.memoryFaulted=false;
+ // Null plane is a guarded shape failure, not a dereference.
+ xe.dsiUpdateCacheEverSucceeded=false;
+ put(&path,0x32C8,(OSObject*)nullptr);
+ assert(!xe.updateDSIBootCache(&controller,&fb,&path));
+ assert(!(xe.dsiUpdateCacheReceipt[40]&1) && xe.dsiUpdateCacheReceipt[5]==1);
+ put(&path,0x32C8,&plane);
+ assert(publishCalls>0 && (publishMask&1) && (publishMask&2) && (publishMask&4));
  assert(io.writes.empty() && !level);for(auto reg:io.reads)assert(reg<0xC7200 || reg>0xC8258);
  puts("PASS production DSI cache: native object binding, split timing/pipe fields, coherent snapshots, no partial publication, no PWM, failure latch and external fallback");
 }

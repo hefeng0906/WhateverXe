@@ -53,7 +53,7 @@ template<class IO> bool matches(IO &io,const Plane &p,bool live) {
 }
 template<class IO> bool source(IO &io,const Readout &link,bool stoppingCursor=false) {
     if(link.identity.pipe!=0 || !sourceUnchanged(io,link) || !word(io,0x42084,1U<<30,1U<<30) ||
-       !word(io,0x6001C,UINT32_MAX,((link.htotal&65535)<<16)|(link.vtotal&65535)) ||
+       !word(io,0x6001C,UINT32_MAX,((effectiveHtotal(link)&65535)<<16)|(link.vtotal&65535)) ||
        !word(io,0x6B010,UINT32_MAX,link.vtotal) || !word(io,0x6B028,UINT32_MAX,0) ||
        !word(io,0x60400,1U<<31,0) || !word(io,0x7B808,0xC0000000U,0) ||
        (!stoppingCursor && !word(io,0x70080,63,0)) ||
@@ -77,7 +77,7 @@ template<class IO> Result change(IO &io,Session &session,const Readout &link,con
        (next.color!=current.color && next.color!=(current.color|(1U<<13))) ||
        wm.pipeIndex!=0 || wm.transcoders.dsi0Pipe!=0 || wm.cursorActive || !wm.primary ||
        wm.primary->width!=profile.mode.width || wm.primary->height!=profile.mode.height ||
-       wm.primary->htotal!=profile.mode.width+profile.mode.hblank ||
+       wm.primary->htotal!=profile.wmHtotal() ||
        wm.primary->pixelHz!=uint64_t(profile.mode.clockKHz)*1000 || wm.pipePixelHz!=wm.primary->pixelHz ||
        wm.primary->yTiled!=(((next.control>>10)&7)==4) || wm.primarySurface!=next.surface ||
        wm.nativeClockHz!=io.nativeClockHz() || !Display13WM::clockFits(wm,wm.nativeClockHz))return r;

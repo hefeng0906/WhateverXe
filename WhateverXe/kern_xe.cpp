@@ -10759,9 +10759,19 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		const bool rgbSupported=Display13WM::supportedRGBControl(ctl);
 		const bool yTiled=!cursor && ((ctl>>10)&7)==4;
 		const uint32_t width=cursor ? Display13FBMemory::field<uint32_t>(fb,0x4278) : (Display13FBMemory::field<uint32_t>(plane,0x11C)&0x1FFF)+1;
-		const auto htotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
+		const auto rawHtotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
+		// G11: dual-link WM uses the canonical full-width pair
+		// (2880, mode clock) everywhere; donor path htotal and
+		// adjustPixelClock semantics are unknown for this panel and
+		// would silently fork plan/linetime/latch. Raw stays in
+		// inputs[20] so diag shows the donor value beside canonical.
+		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+			callbackXE->adlnOutputWiring.dsi,pipe,c.transcoders.dsi0Pipe,
+			dsiLifecycleTarget(fb,path),
+			binding.status==TGLFBBinding::Status::Complete && binding.pipe==0 && binding.ddi==0);
+		const auto htotal=dualWM ? callbackXE->dsiProfile.wmHtotal() : rawHtotal;
 		inputs[14]=wells;inputs[15]=rangeRaw;inputs[16]=ctl;inputs[17]=ipc;inputs[18]=cursorMode;
-		inputs[19]=width;inputs[20]=htotal;inputs[21]=rgbSupported;inputs[22]=powered;
+		inputs[19]=width;inputs[20]=rawHtotal;inputs[21]=rgbSupported;inputs[22]=powered;
 		inputs[23]=Display13FBMemory::field<uint32_t>(plane,0x10C);
 		// Native cursor changes prepare watermarks for FB +0x4278 before
 		// writing the new CURCNTR. The live register can still describe the
@@ -10774,7 +10784,8 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			// Audited native pixel/scaling calculation is CPU-only. Preserve its
 			// path frequency and downscale behavior rather than assuming FHD Hz.
 			auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-			const auto pixel=adjust(c.controller,fb,path,cursor,nullptr);
+			const auto pixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+				adjust(c.controller,fb,path,cursor,nullptr);
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
@@ -10845,9 +10856,17 @@ void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject 
 		// true excludes the primary plane's extra downscale multiplier, as in
 		// the original pipe calculation (distinct from plane WM computation).
 		auto crtc=params ? params : reinterpret_cast<uint8_t *>(path)+0x128;
-		const auto htotal=((Display13FBMemory::field<uint32_t>(crtc,0x10)>>16)&0x3FFF)+1;
+		// G11 dual-link canonical pair (see adlnWMSetup). This entry can
+		// run before binding completes, so identity is the config record
+		// (config[0]==0) plus pipe field 0, not a Complete binding.
+		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+			callbackXE->adlnOutputWiring.dsi,Display13FBMemory::field<uint32_t>(path,0x3640),
+			c.transcoders.dsi0Pipe,dsiLifecycleTarget(fb,path),config && config[0]==0);
+		const auto htotal=dualWM ? callbackXE->dsiProfile.wmHtotal() :
+			((Display13FBMemory::field<uint32_t>(crtc,0x10)>>16)&0x3FFF)+1;
 		auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-		const auto pixel=adjust(controller,fb,path,true,crtc);
+		const auto pixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+			adjust(controller,fb,path,true,crtc);
 		const auto value=Display13WM::pipeLineTime(htotal,pixel);
 		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(crtc)+0x84)=value;
 		if(!value)adlnFault(c.watermarkFaulted,__LINE__);
@@ -11057,14 +11076,19 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		void delayUs(unsigned us) {IOSleep(us/1000);}
 	} io {c.map};
 	auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-	const auto pipePixel=adjust(c.controller,fb,path,true,nullptr);
+	const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+		callbackXE->adlnOutputWiring.dsi,pipe,c.transcoders.dsi0Pipe,
+		dsiLifecycleTarget(fb,path),binding.pipe==0 && binding.ddi==0);
+	const auto pipePixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+		adjust(c.controller,fb,path,true,nullptr);
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
-		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
+		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders,
+		dualWM ? 1440U : 0U
 	};
 	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
 	return Display13WM::latch(io,expected);

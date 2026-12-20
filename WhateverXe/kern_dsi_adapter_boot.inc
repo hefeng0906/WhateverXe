@@ -11,6 +11,21 @@ void XE::publishDSIBindReceipt() {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBindReceipt",dsiBindReceipt,sizeof(dsiBindReceipt));
 }
 
+// G11: copy under the receipt spinlock, setProperty with no locks held
+// (mask bit0 last, bit1 first-failure, bit2 hard-failure).
+void XE::publishDSIUpdateCacheReceipt(unsigned mask) {
+    static const char *names[3]={"WEXDSIUpdateCacheReceipt",
+        "WEXDSIUpdateCacheFirstFailure","WEXDSIUpdateCacheHardFailure"};
+    uint64_t copies[3][112];
+    while(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {}
+    memcpy(copies[0],dsiUpdateCacheReceipt,sizeof(copies[0]));
+    memcpy(copies[1],dsiUpdateCacheFirstFail,sizeof(copies[1]));
+    memcpy(copies[2],dsiUpdateCacheHardFail,sizeof(copies[2]));
+    __sync_lock_release(&dsiUpdateCacheReceiptLock);
+    for(unsigned i=0;i<3;++i)if(mask&(1U<<i))
+        IORegistryEntry::getRegistryRoot()->setProperty(names[i],copies[i],sizeof(copies[i]));
+}
+
 bool XE::prepareDSIFirmware(IOService *provider) {
     ++dsiLiveGate[5];
     auto source=provider ? OSDynamicCast(OSData,provider->getProperty("TGLVBT")) : nullptr;
@@ -117,51 +132,292 @@ bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_ad
     const bool ready=patcher.routeMultiple(index,routes,2,address,size);patcher.clearError();return ready;
 }
 
+// G11 receipt field map (112x uint64, see kern_xe.hpp members):
+// [0]version [1]call [2]result [3]stage [4]firstFail [5]class
+// [6]branch(0 read 1 readActive 2 entry) [7]transport|everOk<<16|adopted<<24
+// [8..11]failures/successes/soft/hard [12..14]firstFail/firstHard/firstOk call
+// [15]entry fault bits [16]entryFail|scope<<8 [17..19]classSizes
+// [20]bound|boundFirstFail<<8 [21]hooks/offline/resources/map|wiring<<8
+// [22]controller eq bits [23..27]binding status/pipe/ddi/fb/plane
+// [28]dsi0Pipe [29]fault/bridge bits [30]port bits [31]portMode [32]path34
+// [33]sameSource bits [34]sameSourceDiffMask [35..37]pipe/ddi/outputHeld
+// [38]htotal|vtotal<<32 [39]size|surface<<32 [40]plane bits|size<<8
+// [41..46]plane addr expected<<32|observed [47]addrMask|result<<8|firstBad<<16
+// [48]scaler bits|size<<8 [49..52]scaler fields [53]shapeMask|scale<<32
+// [54]captureEntry [55]aOk|bOk<<1|memcmp<<2|ok<<3 [56..57]wordFail A/B
+// [58..59]exactMask A/B [60..73]exact expected<<32|observed
+// [74..81]unchanged x4 (kind|sub<<8|reg<<32, expected<<32|observed)
+// [82]diffMask [83]firstDiff|B<<32 [84..94]view A [95..105]view B
+// [106]cachePublished|viewValid<<1 [107]signature [108..111]reserved
+// firstFail codes in expression order: 1 entry 2 hooks 3 offline
+// 4 resources 5 map 6 wiring 7/8 controller 9 bindingStatus 10 pipe
+// 11 ddi 12 dsi0Pipe 13 memoryFaulted 14 clockFaulted 15 bridgeFaulted
+// 16 suspended 17 pathPort 18 portMode 19 path34 20 sameSource
+// 21 outputHeld-pipe 22 outputHeld-ddi 23 planeShape 24 planeAddr
+// 25 scalerShape 26 captureEntry 27/30/31/34 unchanged 28/32 word
+// 29/33 exact 35 memcmp. Class: 0 ok 1 soft-not-ready 2 hard
+// 3 already-faulted. Soft applies only to transport==1 before the
+// first success and before bootAdopted; adopt re-checks independently
+// and latches on its own failure, so soft never admits accepted.
 bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) {
     auto &c=display13FBPower;
-    if(!c.lock || !controller || !fb || !path || fb->getMetaClass()->getClassSize()<0x4B90 ||
-       controller->getMetaClass()->getClassSize()<0x1C20 || path->getMetaClass()->getClassSize()<0x3730)return false;
-    DSIModeScope scope(fb);if(!scope.lock)return false;
+    uint64_t r[112] {};r[0]=1;r[6]=2;
+    const bool everOkBefore=dsiUpdateCacheEverSucceeded;
+    const bool adoptedBefore=c.bridge.bootAdopted;
+    r[7]=dsiProfile.transport|(uint64_t(everOkBefore)<<16)|(uint64_t(adoptedBefore)<<24);
+    r[15]=c.memoryFaulted|(uint64_t(c.clockFaulted)<<1)|
+        (uint64_t(c.bridge.state.faulted)<<2)|(uint64_t(c.bridge.state.suspended)<<3);
+    const auto classSize=[](OSObject *o)->uint64_t {
+        return o ? o->getMetaClass()->getClassSize() : 0;};
+    r[17]=classSize(fb);r[18]=classSize(controller);r[19]=classSize(path);
+    uint32_t entryFail=0;
+    if(!c.lock)entryFail=1;else if(!controller)entryFail=2;
+    else if(!fb)entryFail=3;else if(!path)entryFail=4;
+    else if(r[17]<0x4B90)entryFail=5;else if(r[18]<0x1C20)entryFail=6;
+    else if(r[19]<0x3730)entryFail=7;
+    // Commit a filled local receipt: counters, frozen first/hard copies
+    // and publish throttling under the receipt spinlock. Caller holds
+    // c.lock (or it is null, handled by the entry path below).
+    const auto commit=[&](bool ready,uint32_t firstFail,uint32_t cls)->unsigned {
+        r[1]=++dsiUpdateCacheCalls;r[2]=ready;r[4]=firstFail;r[5]=cls;
+        if(ready) {++dsiUpdateCacheSuccesses;
+            if(!dsiUpdateCacheFirstSuccessCall)dsiUpdateCacheFirstSuccessCall=r[1];
+            dsiUpdateCacheEverSucceeded=true;
+        } else {++dsiUpdateCacheFailures;
+            if(cls==1)++dsiUpdateCacheSoft;else if(cls==2)++dsiUpdateCacheHard;
+            if(!dsiUpdateCacheFirstFailCall)dsiUpdateCacheFirstFailCall=r[1];
+            if(cls==2 && !dsiUpdateCacheFirstHardCall)dsiUpdateCacheFirstHardCall=r[1];
+        }
+        r[8]=dsiUpdateCacheFailures;r[9]=dsiUpdateCacheSuccesses;
+        r[10]=dsiUpdateCacheSoft;r[11]=dsiUpdateCacheHard;
+        r[12]=dsiUpdateCacheFirstFailCall;r[13]=dsiUpdateCacheFirstHardCall;
+        r[14]=dsiUpdateCacheFirstSuccessCall;
+        r[107]=firstFail|(r[3]<<8)|(r[6]<<16)|(uint64_t(ready)<<24)|(uint64_t(cls)<<32);
+        dsiUpdateCacheClass=cls;
+        unsigned mask=0;
+        while(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {}
+        memcpy(dsiUpdateCacheReceipt,r,sizeof(r));
+        if(!ready && dsiUpdateCacheFirstFailCall==r[1]) {
+            memcpy(dsiUpdateCacheFirstFail,r,sizeof(r));mask|=2;
+        }
+        if(cls==2 && dsiUpdateCacheFirstHardCall==r[1]) {
+            memcpy(dsiUpdateCacheHardFail,r,sizeof(r));mask|=4;
+        }
+        if(!dsiUpdateCachePublished || r[107]!=dsiUpdateCachePublishedSignature ||
+           !(r[1]%16) || (ready && dsiUpdateCacheFirstSuccessCall==r[1])) {
+            mask|=1;dsiUpdateCachePublished=true;
+            dsiUpdateCachePublishedSignature=r[107];
+        }
+        __sync_lock_release(&dsiUpdateCacheReceiptLock);
+        return mask;
+    };
+    const auto classify=[&](uint32_t firstFail,bool resourcesReady,bool bridgeBegun)->uint32_t {
+        if(!firstFail)return 0;
+        if(dsiProfile.transport!=1)return 2;
+        if(firstFail>=13 && firstFail<=15)return 3;
+        if(everOkBefore || adoptedBefore)return 2;
+        switch(firstFail) {
+            case 20:case 26:return resourcesReady?2:1;
+            case 21:case 22:return bridgeBegun?2:1;
+            case 29:case 33:return 2;
+            default:return 1;
+        }
+    };
+    if(entryFail) {
+        r[16]=entryFail;
+        if(!c.lock) {
+            __sync_add_and_fetch(&dsiUpdateCacheCalls,1);
+            dsiUpdateCacheClass=dsiProfile.transport==1?1:2;
+            return false;
+        }
+        IOLockLock(c.lock);
+        const auto mask=commit(false,1,classify(1,dsiResourcesReady,c.bridge.begun));
+        IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return false;
+    }
+    DSIModeScope scope(fb);
+    if(!scope.lock) {
+        r[16]=8;
+        IOLockLock(c.lock);
+        const auto mask=commit(false,1,classify(1,dsiResourcesReady,c.bridge.begun));
+        IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return false;
+    }
+    r[16]=1U<<8;
     IOLockLock(c.lock);Display13FBBootIO io{c.map};
     const auto binding=adlnInspectPathBinding(fb,path,adlnPlatform,adlnOutputWiring,false);
-    const bool bound=dsiCacheHooksReady && !display13Offline && dsiResourcesReady && c.map &&
-        adlnOutputWiring.dsi==1 && controller==c.controller && controller==adlnTopologyController &&
-        binding.status==TGLFBBinding::Status::Complete && binding.pipe==0 && binding.ddi==0 &&
-        c.transcoders.dsi0Pipe==0 && !c.memoryFaulted && !c.clockFaulted &&
-        !c.bridge.state.faulted && !c.bridge.state.suspended &&
-        Display13FBMemory::field<OSObject *>(path,0x3648)==c.dsiPort && c.dsiPort &&
-        Display13FBMemory::field<uint32_t>(c.dsiPort,0x550)==1 &&
-        Display13FBMemory::field<uint32_t>(path,0x34)==0x4A480 &&
-        c.bootDSI.sameSource(dsiBoot.source) && c.bridge.outputHeld(io,0,0);
-    bool ready=false;
-    if(bound) {
-        auto plane=Display13FBMemory::field<OSObject *>(path,0x32C8);
-        auto scaler=Display13FBMemory::field<OSObject *>(path,0x32C0);
-        bool addresses=true;
-        for(unsigned i=0;i<6;++i)addresses=addresses &&
-            Display13FBMemory::field<uint32_t>(plane,XELP::DSI::NativeCache::PlaneAddressFields[i])==XELP::DSI::NativeCache::PlaneRegisters[i];
-        uint32_t scale=0;
-        if(scaler) {
-            addresses=addresses && scaler->getMetaClass()->getClassSize()>=0x50;
-            if(addresses) {
-                scale=Display13FBMemory::field<uint32_t>(scaler,0x30);
-                addresses=Display13FBMemory::field<void *>(scaler,0x28)==c.access &&
-                    Display13FBMemory::field<uint32_t>(scaler,0x18)==0 && (scale==0x68180 || scale==0x68280) &&
-                    Display13FBMemory::field<uint32_t>(scaler,0x34)==scale-0x10 &&
-                    Display13FBMemory::field<uint32_t>(scaler,0x38)==scale-0xC;
-            }
-        }
-        XELP::DSI::NativeCache::View view;
-        ready=addresses && (dsiPublishedTarget(fb) ? XELP::DSI::NativeCache::readActive(io,dsiBoot,scale,view) :
-            XELP::DSI::NativeCache::read(io,dsiBoot,xelpMemory,scale,view));
-        if(ready)XELP::DSI::NativeCache::publish(view,path,plane,scaler);
+    auto *pathPort=Display13FBMemory::field<OSObject *>(path,0x3648);
+    const bool portReadable=c.dsiPort && c.dsiPort->getMetaClass()->getClassSize()>=0x554;
+    const uint32_t portMode=portReadable ?
+        Display13FBMemory::field<uint32_t>(c.dsiPort,0x550) : UINT32_MAX;
+    const uint32_t path34=Display13FBMemory::field<uint32_t>(path,0x34);
+    const auto &bs=c.bootDSI,&ds=dsiBoot.source;
+    uint32_t diff=0;
+    diff|=(bs.complete()!=ds.complete())<<0;
+    diff|=(!bs.identity.same(ds.identity))<<1;
+    diff|=(bs.conf!=ds.conf)<<2;diff|=(bs.function!=ds.function)<<3;
+    diff|=(bs.transport!=ds.transport)<<4;diff|=(bs.link!=ds.link)<<5;
+    diff|=(((bs.mux^ds.mux)&0x403U)!=0)<<6;
+    diff|=(bs.cfg0!=ds.cfg0)<<7;diff|=(bs.cfg1!=ds.cfg1)<<8;
+    diff|=(bs.referenceKHz!=ds.referenceKHz)<<9;
+    diff|=(bs.buffer!=ds.buffer)<<10;diff|=(bs.htotal!=ds.htotal)<<11;
+    diff|=(bs.hsync!=ds.hsync)<<12;diff|=(bs.vtotal!=ds.vtotal)<<13;
+    diff|=(bs.vsync!=ds.vsync)<<14;
+    diff|=(bs.transportKind!=ds.transportKind)<<15;
+    diff|=(bs.secondary!=ds.secondary)<<16;
+    diff|=(((bs.command^ds.command)&~1U)!=0)<<17;
+    diff|=(bs.splitter!=ds.splitter)<<18;
+    diff|=(bs.splitter1!=ds.splitter1)<<19;
+    const bool sameSource=bs.sameSource(ds);
+    const uint64_t pipeHeld=c.map ? c.bridge.pipeHeld(io,0) : 2;
+    const uint64_t ddiHeld=c.map ? c.bridge.ddiHeld(io,0) : 2;
+    const bool outputHeld=pipeHeld==1 && ddiHeld==1;
+    struct Gate {uint32_t code;bool ok;};
+    const Gate gates[]={
+        {2,dsiCacheHooksReady},{3,!display13Offline},{4,dsiResourcesReady},
+        {5,c.map!=nullptr},{6,adlnOutputWiring.dsi==1},
+        {7,controller==c.controller},{8,controller==adlnTopologyController},
+        {9,binding.status==TGLFBBinding::Status::Complete},
+        {10,binding.pipe==0},{11,binding.ddi==0},
+        {12,c.transcoders.dsi0Pipe==0},{13,!c.memoryFaulted},
+        {14,!c.clockFaulted},{15,!c.bridge.state.faulted},
+        {16,!c.bridge.state.suspended},
+        {17,pathPort && pathPort==c.dsiPort},{18,portMode==1},
+        {19,path34==0x4A480},{20,sameSource},
+        {21,pipeHeld==1},{22,ddiHeld==1}};
+    bool bound=true;uint32_t boundFail=0;
+    for(auto gate:gates)if(!gate.ok) {bound=false;if(!boundFail)boundFail=gate.code;}
+    r[20]=bound|(uint64_t(boundFail)<<8);
+    r[21]=dsiCacheHooksReady|(uint64_t(display13Offline)<<1)|
+        (uint64_t(dsiResourcesReady)<<2)|(uint64_t(c.map!=nullptr)<<3)|
+        (uint64_t(adlnOutputWiring.dsi)<<8);
+    r[22]=(controller==c.controller)|((controller==adlnTopologyController)<<1)|
+        (uint64_t(c.controller!=nullptr)<<2);
+    r[23]=static_cast<uint32_t>(binding.status);r[24]=binding.pipe;
+    r[25]=binding.ddi;r[26]=binding.framebuffer;r[27]=binding.plane;
+    r[28]=c.transcoders.dsi0Pipe;
+    r[29]=c.memoryFaulted|(uint64_t(c.clockFaulted)<<1)|
+        (uint64_t(c.bridge.state.faulted)<<2)|(uint64_t(c.bridge.state.suspended)<<3)|
+        (uint64_t(c.bridge.begun)<<4)|(uint64_t(c.bridge.bootAdopted)<<5);
+    r[30]=(pathPort!=nullptr)|((pathPort==c.dsiPort)<<1)|
+        (uint64_t(c.dsiPort!=nullptr)<<2)|(uint64_t(portReadable)<<3);
+    r[31]=portMode;r[32]=path34;
+    r[33]=sameSource|(uint64_t(bs.complete())<<1)|(uint64_t(ds.complete())<<2)|
+        (uint64_t(static_cast<uint32_t>(bs.status))<<8)|
+        (uint64_t(static_cast<uint32_t>(ds.status))<<16)|
+        (uint64_t(bs.transportKind)<<24)|(uint64_t(ds.transportKind)<<32);
+    r[34]=diff;r[35]=pipeHeld;r[36]=ddiHeld;r[37]=c.map?outputHeld:2;
+    r[38]=ds.htotal|(uint64_t(ds.vtotal)<<32);
+    r[39]=dsiBoot.size|(uint64_t(dsiBoot.surface)<<32);
+    // Shape: guarded plane/scaler evaluation. A null/undersized plane
+    // previously dereferenced through field<>; now addresses=false.
+    auto plane=Display13FBMemory::field<OSObject *>(path,0x32C8);
+    auto scaler=Display13FBMemory::field<OSObject *>(path,0x32C0);
+    const bool planeShape=plane && plane->getMetaClass()->getClassSize()>=0xC0;
+    uint32_t addrMask=0,firstBadAddr=99;
+    for(unsigned i=0;i<6;++i) {
+        const uint32_t observed=planeShape ?
+            Display13FBMemory::field<uint32_t>(plane,XELP::DSI::NativeCache::PlaneAddressFields[i]) :
+            UINT32_MAX;
+        r[41+i]=(uint64_t(XELP::DSI::NativeCache::PlaneRegisters[i])<<32)|observed;
+        if(observed==XELP::DSI::NativeCache::PlaneRegisters[i])addrMask|=1U<<i;
+        else if(firstBadAddr==99)firstBadAddr=i;
     }
-    IOLockUnlock(c.lock);return ready;
+    const bool scalerPresent=scaler!=nullptr;
+    const bool scalerSize=scalerPresent && scaler->getMetaClass()->getClassSize()>=0x50;
+    uint32_t scalerFields[4]={UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+    if(scalerSize) {
+        scalerFields[0]=Display13FBMemory::field<uint32_t>(scaler,0x18);
+        scalerFields[1]=Display13FBMemory::field<uint32_t>(scaler,0x30);
+        scalerFields[2]=Display13FBMemory::field<uint32_t>(scaler,0x34);
+        scalerFields[3]=Display13FBMemory::field<uint32_t>(scaler,0x38);
+    }
+    const uint32_t scale=scalerFields[1];
+    const bool scaleValid=scale==0x68180 || scale==0x68280;
+    uint32_t shapeMask=0;
+    if(!scalerPresent || scalerSize)shapeMask|=1;
+    if(!scalerPresent || (scalerSize &&
+       Display13FBMemory::field<void *>(scaler,0x28)==c.access))shapeMask|=2;
+    if(!scalerPresent || scalerFields[0]==0)shapeMask|=4;
+    if(!scalerPresent || scaleValid)shapeMask|=8;
+    if(!scalerPresent || (scaleValid && scalerFields[2]==scale-0x10))shapeMask|=16;
+    if(!scalerPresent || (scaleValid && scalerFields[3]==scale-0xC))shapeMask|=32;
+    const bool scalerShape=shapeMask==63;
+    const bool addresses=planeShape && addrMask==63 && scalerShape;
+    const uint32_t scaleChosen=scaleValid ? scale : 0;
+    r[40]=(plane!=nullptr)|(uint64_t(planeShape)<<1)|(classSize(plane)<<8);
+    r[47]=addrMask|(uint64_t(addresses)<<8)|(uint64_t(firstBadAddr)<<16);
+    r[48]=scalerPresent|(uint64_t(scalerSize)<<1)|
+        (uint64_t(scalerSize && Display13FBMemory::field<void *>(scaler,0x28)==c.access)<<2)|
+        (classSize(scaler)<<8);
+    for(unsigned i=0;i<4;++i)r[49+i]=scalerFields[i];
+    r[53]=shapeMask|(uint64_t(scaleChosen)<<32);
+    // Capture is evaluated read-only whenever the map exists, even if
+    // bound/shape already failed, so one cold boot locates every layer.
+    XELP::DSI::NativeCache::View view;
+    XELP::DSI::NativeCache::Detail detail;
+    const bool active=dsiPublishedTarget(fb);
+    r[6]=active?1:0;
+    bool captureOk=false;
+    if(c.map)captureOk=XELP::DSI::NativeCache::readDetail(io,dsiBoot,
+        active?nullptr:&xelpMemory,scaleChosen,view,active,&detail);
+    r[54]=detail.entryOk|(uint64_t(dsiBoot.source.identity.pipe)<<8)|
+        (uint64_t(!scaleChosen || scaleChosen==0x68180 || scaleChosen==0x68280)<<16)|
+        (uint64_t(c.map!=nullptr)<<24);
+    r[55]=detail.aOk|(uint64_t(detail.bOk)<<1)|(uint64_t(detail.memcmpEq)<<2)|
+        (uint64_t(captureOk)<<3);
+    r[56]=detail.wordFail[0];r[57]=detail.wordFail[1];
+    r[58]=detail.exactMask[0];r[59]=detail.exactMask[1];
+    for(unsigned i=0;i<14;++i)
+        r[60+i]=(uint64_t(detail.exactExpected[i])<<32)|detail.exactObserved[i];
+    for(unsigned i=0;i<4;++i) {
+        const auto &u=detail.unchanged[i];
+        r[74+2*i]=u.kind|(uint64_t(u.sub)<<8)|(uint64_t(u.reg)<<32);
+        r[75+2*i]=(uint64_t(u.expected)<<32)|u.observed;
+    }
+    r[82]=detail.diffMask;
+    uint32_t firstDiff=99;
+    for(unsigned i=0;i<21;++i)if(detail.diffMask&(1U<<i)) {firstDiff=i;break;}
+    r[83]=firstDiff|(uint64_t(firstDiff<21 ?
+        XELP::DSI::NativeCache::viewWord(detail.b,firstDiff) : 0)<<32);
+    for(unsigned i=0;i<11;++i) {
+        const uint32_t a0=XELP::DSI::NativeCache::viewWord(detail.a,2*i);
+        const uint32_t a1=2*i+1<21 ? XELP::DSI::NativeCache::viewWord(detail.a,2*i+1) : 0;
+        const uint32_t b0=XELP::DSI::NativeCache::viewWord(detail.b,2*i);
+        const uint32_t b1=2*i+1<21 ? XELP::DSI::NativeCache::viewWord(detail.b,2*i+1) : 0;
+        r[84+i]=a0|(uint64_t(a1)<<32);r[95+i]=b0|(uint64_t(b1)<<32);
+    }
+    const bool ready=bound && addresses && captureOk;
+    if(ready)XELP::DSI::NativeCache::publish(view,path,plane,scaler);
+    r[106]=ready|(uint64_t(captureOk)<<1);
+    uint32_t firstFail=boundFail;
+    if(!firstFail && !planeShape)firstFail=23;
+    if(!firstFail && addrMask!=63)firstFail=24;
+    if(!firstFail && !scalerShape)firstFail=25;
+    if(!firstFail && !captureOk) {
+        const uint32_t requiredMask=active?0x7FU:0x3FFFU;
+        const auto unchangedFail=[&](unsigned slot)->bool {
+            const auto &u=detail.unchanged[slot];
+            return u.kind && u.sub;};
+        if(!detail.entryOk)firstFail=26;
+        else if(unchangedFail(0))firstFail=27;
+        else if(detail.wordFail[0])firstFail=28;
+        else if(detail.exactMask[0]!=requiredMask)firstFail=29;
+        else if(unchangedFail(1))firstFail=30;
+        else if(unchangedFail(2))firstFail=31;
+        else if(detail.wordFail[1])firstFail=32;
+        else if(detail.exactMask[1]!=requiredMask)firstFail=33;
+        else if(unchangedFail(3))firstFail=34;
+        else firstFail=35;
+    }
+    r[3]=ready?4:!bound?1:!addresses?2:3;
+    const auto mask=commit(ready,firstFail,
+        classify(firstFail,dsiResourcesReady,c.bridge.begun));
+    IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return ready;
 }
 
 void XE::wrapDSIUpdateCache(IOService *controller,IOService *fb,OSObject *path) {
     if(callbackXE->adlnOutputWiring.dsi && dsiCachePath(path)) {
-        if(!callbackXE->updateDSIBootCache(controller,fb,path)) {
+        if(!callbackXE->updateDSIBootCache(controller,fb,path) &&
+           callbackXE->dsiUpdateCacheClass==2) {
             auto &c=display13FBPower;
             if(c.lock){IOLockLock(c.lock);adlnFault(c.memoryFaulted,__LINE__);IOLockUnlock(c.lock);}
         }

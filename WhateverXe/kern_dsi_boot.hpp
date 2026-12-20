@@ -52,10 +52,6 @@ template<class IO> bool bootPeers(IO &io,uint32_t poweredPipes,uint32_t transpor
     }
     return true;
 }
-inline uint32_t effectiveHtotal(const Readout &s) {
-    // Dual-link: per-link 1280 active / 1440 total -> full 2560 / 2880.
-    return s.transportKind==1 ? 0x0B3F09FFU : s.htotal;
-}
 // First failing sub-check of bootUnchanged, for the prefix receipt below.
 // sub: 1 usable/memory, 2 source, 3 peers, 4 plane register (reg/expected/
 // observed exact), 5 clipped canvas, 6 final source recheck.
