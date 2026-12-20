@@ -292,6 +292,44 @@ int main() {
     assert(dual.status==Status::Complete && dual.htotal==2880 && dual.pixelHz==397550000);
     auto dualShadow=plan(2560,4060,397550000,2008,latency,true,true,1600);
     assert(dualShadow.status==Status::Complete && dualShadow.htotal==4060);
+    // G16 pre-veto dual evaluation: both plans from identical
+    // inputs at the real allocation (2048) and actual CDCLK
+    // 307.2MHz (nativeHz 614.4M). Plans may Complete while both
+    // primary clockFits are false: that is insufficient CDCLK,
+    // not WM plan failure, and 2880 vs 4060 cannot change it.
+    auto g16=evaluateDual(2560,1600,397550000,2048,latency,true,
+        true,2880,4060,614400000,true);
+    assert(g16.canonical.status==Status::Complete &&
+           g16.shadow.status==Status::Complete);
+    assert(g16.canonical.htotal==2880 && g16.shadow.htotal==4060);
+    assert(g16.fitsValid && !g16.bareFits &&
+           !g16.canonicalFits && !g16.shadowFits);
+    // Sufficient CDCLK (556.8MHz tier, nativeHz 1113.6M) fits
+    // both; canonical stays adopted, shadow computability alone
+    // is not a switch justification.
+    auto g16Fast=evaluateDual(2560,1600,397550000,2048,latency,
+        true,true,2880,4060,1113600000,true);
+    assert(g16Fast.bareFits && g16Fast.canonicalFits &&
+           g16Fast.shadowFits);
+    // Canonical failure still computes/records the shadow
+    // (width beyond the 2880 canonical total fails WM0 while
+    // the 4060 shadow completes; production width is 2560,
+    // this proves shadow is not gated on canonical success).
+    auto g16CanonicalFails=evaluateDual(3000,1600,397550000,2048,
+        latency,true,true,2880,4060,614400000,true);
+    assert(g16CanonicalFails.canonical.status!=Status::Complete &&
+           g16CanonicalFails.shadow.status==Status::Complete);
+    assert(g16CanonicalFails.shadow.htotal==4060 &&
+           !g16CanonicalFails.canonicalFits &&
+           !g16CanonicalFails.shadowFits);
+    // Clock readout not Complete: plans still evaluate, fits
+    // are unavailable (fitsValid false), never reported false.
+    auto g16NoClock=evaluateDual(2560,1600,397550000,2048,latency,
+        true,true,2880,4060,0,false);
+    assert(g16NoClock.canonical.status==Status::Complete &&
+           g16NoClock.shadow.status==Status::Complete);
+    assert(!g16NoClock.fitsValid && !g16NoClock.bareFits &&
+           !g16NoClock.canonicalFits && !g16NoClock.shadowFits);
     assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
     LatchIO dualIO(dual);dualIO.clock=960000000;
     dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;

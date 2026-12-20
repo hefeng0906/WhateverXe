@@ -45,6 +45,12 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
     memcpy(dsiGateStaging,dsiGateReceipt,sizeof(dsiGateStaging));
     memcpy(dsiGateStagingExt,dsiGateReceiptExt,sizeof(dsiGateStagingExt));
     memcpy(dsiG15TraceStaging,dsiG15Trace,sizeof(dsiG15TraceStaging));
+    // G16 receipt is one-shot and immutable once valid (release
+    // store after the fill), so this copy needs no extra lock.
+    const bool g16Valid=__atomic_load_n(&dsiG16Valid,
+        __ATOMIC_ACQUIRE)!=0;
+    if(g16Valid)
+        memcpy(dsiG16Staging,dsiG16Receipt,sizeof(dsiG16Staging));
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -67,6 +73,11 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         dsiG15TraceStaging[0]=1;
         root->setProperty("WEXDSIG15Trace",dsiG15TraceStaging,
             sizeof(dsiG15TraceStaging));
+    }
+    if(g16Valid) {
+        dsiG16Staging[0]=1;
+        root->setProperty("WEXDSIG16WMReceipt",dsiG16Staging,
+            sizeof(dsiG16Staging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
@@ -430,6 +441,394 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     return !stop;
 }
 
+// G16 pre-veto WM observation. Donor order is allocate -> IRQ ->
+// heartbeat -> adopt -> latency -> accepted -> WM/DBUF/scanout, so
+// at L2 the accepted veto left both WM plans unsampled (G15r
+// all-zero groups: missing data, not plan failure). This one-shot
+// helper runs after the pre-veto snapshot and before the veto
+// poisons memory/clock/watermark/DBUF state. It re-proves the
+// strict pipe0 identity under the established FB mutex -> owner
+// lock order, reads the real plane/DDB/latency inputs exactly as
+// adlnWMSetup would, evaluates canonical 2880/58 plus shadow
+// 4060/82 (shadow even when canonical fails) and primary-only
+// clockFits at the freshly read CDCLK, and records everything in
+// WEXDSIG16WMReceipt plus the ext WM-shadow words. It writes no
+// register, plane WM field or pipe WM state, calls no donor org,
+// latches no fault, and its result cannot change the veto: a
+// missing sample records its first reason and the veto proceeds.
+__attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
+        IOService *that) {
+    using namespace XELP::DSI::Gate;
+    if(!dsiGateDual() || dsiGateEffectiveLevel()!=2)return;
+    if(__atomic_exchange_n(&dsiG16Done,1U,__ATOMIC_ACQ_REL))return;
+    auto &c=display13FBPower;
+    uint64_t *r=dsiG16Receipt;
+    r[0]=1;
+    const uint32_t bit2Before=
+        (__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&4)?1:0;
+    uint64_t prereq=1ULL<<0; // dual-link effective L2
+    uint32_t outcome=G16Unavailable,reason=G16None,source=G16AllocNone;
+    auto finish=[&]() {
+        const uint32_t bit2After=
+            (__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&4)?1:0;
+        r[1]=uint64_t(outcome)|(uint64_t(reason)<<8)|
+            (uint64_t(source)<<16)|(uint64_t(bit2Before)<<24)|
+            (uint64_t(bit2After)<<32)|
+            (uint64_t(dsiGateEffectiveLevel())<<40)|
+            (uint64_t(dsiGateLevel)<<48);
+        r[2]=prereq;
+        __atomic_store_n(&dsiG16Valid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    };
+    if(!that || that!=c.controller ||
+       that->getMetaClass()->getClassSize()<0x1C20) {
+        reason=G16Controller;finish();return;
+    }
+    prereq|=1ULL<<1;
+    auto fb=__atomic_load_n(&c.pipe[0].memoryFramebuffer,
+        __ATOMIC_ACQUIRE);
+    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {
+        reason=G16Framebuffer;finish();return;
+    }
+    prereq|=1ULL<<2;
+    fb->retain();
+    auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+    if(!mutex || !c.lock) {
+        reason=G16LockObject;fb->release();finish();return;
+    }
+    // Established order: FB recursive mutex, then owner lock
+    // (adlnWMEnable -> adlnWMSetup). Identity is revalidated
+    // inside; nothing here publishes or takes the IRQ lock.
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    do {
+        uint64_t identity=0;
+        if(__atomic_load_n(&c.pipe[0].memoryFramebuffer,
+               __ATOMIC_ACQUIRE)==fb)identity|=1ULL<<0;
+        if(Display13FBMemory::boundPipe(c.pipe,fb)==0) {
+            identity|=1ULL<<1;prereq|=1ULL<<3;
+        }
+        auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+        if(path && path->getMetaClass()->getClassSize()>=0x3730) {
+            identity|=1ULL<<2;prereq|=1ULL<<4;
+        }
+        auto plane=path && (prereq&(1ULL<<4)) ?
+            Display13FBMemory::field<OSObject *>(path,0x32C8) : nullptr;
+        auto port=path && (prereq&(1ULL<<4)) ?
+            Display13FBMemory::field<OSObject *>(path,0x3648) : nullptr;
+        if(plane && plane->getMetaClass()->getClassSize()>=0x1C8 &&
+           Display13FBMemory::field<IOService *>(plane,0x68)==fb)
+            identity|=1ULL<<3;
+        if(port && c.dsiPort && port==c.dsiPort)identity|=1ULL<<4;
+        if(Display13FBMemory::field<void *>(fb,0x1D0)==c.controller)
+            identity|=1ULL<<5;
+        if(c.transcoders.dsi0Pipe==0)identity|=1ULL<<6;
+        if(path && (prereq&(1ULL<<4)) &&
+           Display13FBMemory::field<uint32_t>(path,0x3640)==0 &&
+           Display13FBMemory::field<uint32_t>(path,0x3644)==2)
+            identity|=1ULL<<7;
+        r[4]=identity;
+        r[44]=Display13FBMemory::field<uint32_t>(fb,0x1DC)|
+            (uint64_t(dsiLogicalSurface(fb)!=0)<<32);
+        if(!(prereq&(1ULL<<3))) {reason=G16BoundPipe;break;}
+        if(!(prereq&(1ULL<<4))) {reason=G16SinglePath;break;}
+        const auto binding=adlnInspectPathBinding(fb,path,
+            adlnPlatform,adlnOutputWiring,true);
+        r[3]=uint64_t(static_cast<uint32_t>(binding.status))|
+            (uint64_t(binding.pipe&0xFF)<<16)|
+            (uint64_t(binding.ddi&0xFF)<<24)|
+            (uint64_t(binding.plane&0xFFFF)<<32)|
+            (uint64_t(binding.framebuffer&0xFFFF)<<48);
+        if(binding.status!=TGLFBBinding::Status::Complete ||
+           binding.pipe!=0 || binding.ddi!=0) {
+            reason=G16Binding;break;
+        }
+        prereq|=1ULL<<5;
+        if(!(identity&(1ULL<<3)) || !port ||
+           port->getMetaClass()->getClassSize()<0x580) {
+            reason=G16PlanePort;break;
+        }
+        prereq|=1ULL<<6;
+        if(c.pipe[0].destroyingPath || c.pipe[0].wmProgramming ||
+           c.pipe[0].wmCommitting || c.pipe[0].wmPending) {
+            reason=G16PipeBusy;break;
+        }
+        prereq|=1ULL<<7;
+        if(display13FBWatermarkHooksReady)prereq|=1ULL<<8;
+        if(c.engineEnabled)prereq|=1ULL<<9;
+        if(c.dbuf.begun && !c.dbuf.faulted && !(c.dbuf.updating&1))
+            prereq|=1ULL<<10;
+        const uint64_t faults=
+            uint64_t(c.bridge.state.faulted)|
+            (uint64_t(c.clockFaulted)<<1)|
+            (uint64_t(c.memoryFaulted)<<2)|
+            (uint64_t(c.watermarkFaulted)<<3)|
+            (uint64_t(c.dbuf.faulted)<<4);
+        r[46]=faults;
+        r[47]=uint64_t(display13FBWatermarkHooksReady)|
+            (uint64_t(c.bridge.begun)<<8)|
+            (uint64_t(c.bridge.bootAdopted)<<16)|
+            (uint64_t(c.engineEnabled)<<24);
+        if(!faults)prereq|=1ULL<<11;
+        if(c.latency.status==Display13WM::Status::Complete)
+            prereq|=1ULL<<12;
+        const bool mapValid=c.map && c.map->getLength()==0x1000000 &&
+            c.map->getVirtualAddress();
+        if(mapValid)prereq|=1ULL<<13;
+        // Latency and DBUF state are recorded even when a later
+        // prerequisite stops the evaluation.
+        r[22]=uint64_t(static_cast<uint32_t>(c.latency.status))|
+            (uint64_t(c.latency.sagvUs)<<32);
+        uint64_t latencyUs=0;
+        for(unsigned i=0;i<6;++i)
+            latencyUs|=uint64_t(c.latency.us[i]&0xFF)<<(8*i);
+        r[23]=latencyUs;
+        r[24]=uint64_t(c.latency.raw[0])|
+            (uint64_t(c.latency.raw[1])<<32);
+        r[25]=uint64_t(c.dbuf.requested)|
+            (uint64_t(c.dbuf.powered)<<32);
+        r[26]=uint64_t(c.dbuf.consumers)|
+            (uint64_t(c.dbuf.owned)<<32)|
+            (uint64_t(c.dbuf.selected&0xFFFF)<<48)|
+            (uint64_t(c.dbuf.updating&0xFF)<<56);
+        r[45]=c.dbuf.initialRequests;
+        const auto &tracked=c.dbuf.pipe[0];
+        r[11]=uint64_t(tracked.cursor.start&0xFFFF)<<16|
+            (uint64_t(tracked.cursor.end&0xFFFF)<<32)|
+            (uint64_t(tracked.consumers&0xFFFF)<<48);
+        r[12]=uint64_t(tracked.primary.start&0xFFFF)|
+            (uint64_t(tracked.primary.end&0xFFFF)<<16)|
+            (uint64_t(tracked.cursor.start&0xFFFF)<<32)|
+            (uint64_t(tracked.cursor.end&0xFFFF)<<48);
+        r[13]=tracked.pendingRaw;
+        // Plane inputs exactly as adlnWMSetup reads them.
+        const uint32_t planeSize=
+            Display13FBMemory::field<uint32_t>(plane,0x11C);
+        const uint32_t width=(planeSize&0x1FFF)+1;
+        const uint32_t height=((planeSize>>16)&0x1FFF)+1;
+        const uint32_t ctl=
+            Display13FBMemory::field<uint32_t>(plane,0x100);
+        const uint32_t pendingRaw=
+            Display13FBMemory::field<uint32_t>(plane,0x10C);
+        const uint32_t rawHtotal=
+            (Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
+        r[6]=uint64_t(width)|(uint64_t(height)<<32);
+        r[7]=ctl;
+        r[8]=rawHtotal;
+        r[43]=planeSize;
+        r[10]=pendingRaw;
+        const auto pendingRange=
+            Display13DBUF::hardwareRange(c.dbuf,0,pendingRaw);
+        if(pendingRange.start!=UINT32_MAX)
+            r[10]|=(uint64_t(pendingRange.start&0xFFFF)<<32);
+        r[11]|=uint64_t(pendingRange.end==UINT32_MAX ? 0 :
+            pendingRange.end&0xFFFF);
+        // Fresh actual CDCLK via the verified read-only path;
+        // never adlnClockReadout (its failure latches clockFaulted
+        // and overwrites c.clock) and never ClockSet.
+        Display13Clock::Readout clock;
+        uint32_t wells=0,hwCtl=0,ipcRaw=UINT32_MAX;
+        uint32_t hwPrimaryRaw=0,hwCursorRaw=0;
+        bool powered=false;
+        if(mapValid) {
+            const uintptr_t base=c.map->getVirtualAddress();
+            auto read=[&](uint32_t reg) {
+                return *reinterpret_cast<volatile uint32_t *>(
+                    base+reg);
+            };
+            struct ClockIO {
+                uintptr_t base;
+                bool readable(uint32_t reg) const {
+                    return reg==Display13Clock::DSSM ||
+                        reg==Display13Clock::PLL ||
+                        reg==Display13Clock::Control ||
+                        reg==Display13Clock::Squash;
+                }
+                uint32_t read(uint32_t reg) const {
+                    return *reinterpret_cast<volatile uint32_t *>(
+                        base+reg);
+                }
+            } clockIO {base};
+            clock=Display13Clock::read(clockIO,
+                display13ClockVariant());
+            wells=read(0x45404);
+            powered=Display13FBIRQ::powered(wells,0);
+            if(powered) {
+                // Unpowered banks are never read (adlnWMSetup
+                // gates IPC the same way).
+                hwCtl=read(0x70180);
+                ipcRaw=read(0x45004);
+                hwPrimaryRaw=read(0x7027C);
+                hwCursorRaw=read(0x7017C);
+                r[27]=uint64_t(read(0x4438C))|
+                    (uint64_t(read(0x45270))<<32);
+                r[45]|=uint64_t(read(0x45270))<<32;
+            }
+        }
+        r[5]=uint64_t(wells)|(uint64_t(powered)<<32)|
+            (uint64_t(c.engineEnabled)<<40)|
+            (uint64_t(c.dbuf.begun)<<48)|
+            (uint64_t(c.dbuf.joined)<<56);
+        r[7]|=uint64_t(hwCtl)<<32;
+        r[8]|=uint64_t(ipcRaw)<<32;
+        r[13]|=uint64_t(hwPrimaryRaw)<<32;
+        r[14]=hwCursorRaw;
+        r[28]=uint64_t(static_cast<uint32_t>(clock.status))|
+            (uint64_t(clock.refIndex&0xFF)<<8)|
+            (uint64_t(clock.ratio&0xFF)<<16)|
+            (uint64_t(clock.divider&0xFF)<<24)|
+            (uint64_t(clock.refKHz)<<32);
+        r[29]=uint64_t(clock.cdclkKHz)|
+            (uint64_t(clock.maxKHz)<<32);
+        r[30]=clock.nativeHz();r[31]=clock.nativeMaxHz();
+        r[32]=uint64_t(clock.dssm)|(uint64_t(clock.pll)<<32);
+        r[33]=uint64_t(clock.control)|(uint64_t(clock.squash)<<32);
+        const uint32_t decimal=clock.cdclkKHz ?
+            (2*clock.cdclkKHz+500)/1000-2 : 0;
+        r[48]=uint64_t(decimal)|
+            (uint64_t(clock.control&0x7FF)<<32);
+        if(powered)prereq|=1ULL<<14;
+        const bool rgb=Display13WM::supportedRGBControl(ctl);
+        const bool yTiled=((ctl>>10)&7)==4;
+        const uint32_t controllerIPC=
+            Display13FBMemory::field<uint8_t>(that,0x1B4C);
+        const bool ipc=powered &&
+            ((ipcRaw&8) || controllerIPC);
+        const bool dualWM=Display13WM::dualLinkWM(
+            dsiProfile.transport,adlnOutputWiring.dsi,0,
+            c.transcoders.dsi0Pipe,dsiLifecycleTarget(fb,path),
+            binding.status==TGLFBBinding::Status::Complete &&
+                binding.pipe==0 && binding.ddi==0);
+        r[9]=uint64_t(ipc)|(uint64_t(rgb)<<8)|
+            (uint64_t(yTiled)<<16)|
+            (uint64_t(controllerIPC&0xFF)<<24)|
+            (uint64_t(dualWM)<<32);
+        if(rgb)prereq|=1ULL<<15;
+        if(dualWM)prereq|=1ULL<<17;
+        if(clock.status==Display13Clock::Status::Complete)
+            prereq|=1ULL<<18;
+        // Allocation sources: pending (donor input) first, then
+        // tracked primary, then hardware register; fallback only
+        // over an empty source, malformed present source stops.
+        const auto rangeState=[&](Display13DBUF::Range range,
+                bool present) -> uint32_t {
+            if(!present)return 0;
+            return Display13DBUF::valid(range) &&
+                !(Display13DBUF::slices(range)&
+                    ~Display13DBUF::allowed(c.dbuf,0)) &&
+                !Display13DBUF::overlap(range,tracked.cursor) ?
+                1 : 2;
+        };
+        const auto hwRange=Display13DBUF::hardwareRange(c.dbuf,0,
+            hwPrimaryRaw);
+        const uint32_t pendingState=rangeState(pendingRange,
+            pendingRaw!=0);
+        const uint32_t trackedState=rangeState(tracked.primary,
+            tracked.primary.end!=0 || tracked.primary.start!=0);
+        const uint32_t hwState=rangeState(hwRange,
+            powered && hwPrimaryRaw!=0);
+        source=g16AllocSource(pendingState,trackedState,hwState);
+        const Display13DBUF::Range allocationRange=
+            source==G16AllocPending ? pendingRange :
+            source==G16AllocTracked ? tracked.primary :
+            source==G16AllocHardware ? hwRange :
+            Display13DBUF::Range {};
+        if(source!=G16AllocNone) {
+            prereq|=1ULL<<16;
+            r[14]|=uint64_t(allocationRange.start&0xFFFF)<<32;
+            r[15]=uint64_t(allocationRange.end-
+                allocationRange.start)|
+                (uint64_t(allocationRange.end&0xFFFF)<<32);
+        }
+        if(!(prereq&(1ULL<<8))) {reason=G16Hooks;break;}
+        if(!(prereq&(1ULL<<9))) {reason=G16Engine;break;}
+        if(!(prereq&(1ULL<<10))) {reason=G16DBUF;break;}
+        if(!(prereq&(1ULL<<11))) {reason=G16Fault;break;}
+        if(!(prereq&(1ULL<<12))) {reason=G16Latency;break;}
+        if(!(prereq&(1ULL<<13))) {reason=G16Map;break;}
+        if(!(prereq&(1ULL<<14))) {reason=G16Power;break;}
+        if(!(prereq&(1ULL<<15))) {reason=G16RGBControl;break;}
+        if(!(prereq&(1ULL<<17))) {reason=G16DualWMIdentity;break;}
+        if(!(prereq&(1ULL<<16))) {reason=G16Allocation;break;}
+        const uint64_t pixelHz=
+            uint64_t(dsiProfile.mode.clockKHz)*1000;
+        const uint32_t canonicalHtotal=dsiProfile.wmHtotal();
+        const auto evaluation=Display13WM::evaluateDual(width,
+            height,pixelHz,
+            allocationRange.end-allocationRange.start,c.latency,
+            ipc,yTiled,canonicalHtotal,4060,clock.nativeHz(),
+            clock.status==Display13Clock::Status::Complete);
+        prereq|=1ULL<<19;
+        r[16]=pixelHz;
+        r[17]=uint64_t(canonicalHtotal)|
+            (uint64_t(Display13WM::pipeLineTime(canonicalHtotal,
+                pixelHz))<<32);
+        r[18]=uint64_t(4060)|
+            (uint64_t(Display13WM::pipeLineTime(4060,pixelHz))<<32);
+        r[19]=uint64_t(static_cast<uint32_t>(
+                evaluation.canonical.status))|
+            (uint64_t(static_cast<uint32_t>(
+                evaluation.shadow.status))<<32);
+        r[20]=uint64_t(evaluation.canonical.allocation)|
+            (uint64_t(evaluation.shadow.allocation)<<32);
+        r[21]=uint64_t(evaluation.bareFits)|
+            (uint64_t(evaluation.canonicalFits)<<1)|
+            (uint64_t(evaluation.shadowFits)<<2)|
+            (uint64_t(clock.status==
+                Display13Clock::Status::Complete)<<3)|
+            (uint64_t(evaluation.canonical.status==
+                Display13WM::Status::Complete)<<4)|
+            (uint64_t(evaluation.shadow.status==
+                Display13WM::Status::Complete)<<5)|
+            (uint64_t(evaluation.fitsValid)<<6);
+        const Display13WM::Plan *plans[2]=
+            {&evaluation.canonical,&evaluation.shadow};
+        uint64_t enabledMasks=0;
+        for(unsigned i=0;i<2;++i) {
+            const auto &plan=*plans[i];
+            uint32_t maxMinimum=0,enabledMask=0;
+            for(unsigned level=0;level<6;++level) {
+                if(plan.normal[level].enable)
+                    enabledMask|=1U<<level;
+                if(plan.normal[level].minimum>maxMinimum)
+                    maxMinimum=plan.normal[level].minimum;
+            }
+            if(plan.transition.enable)enabledMask|=1U<<6;
+            if(plan.sagv.enable)enabledMask|=1U<<7;
+            if(plan.sagvTransition.enable)enabledMask|=1U<<8;
+            if(plan.transition.minimum>maxMinimum)
+                maxMinimum=plan.transition.minimum;
+            if(plan.sagv.minimum>maxMinimum)
+                maxMinimum=plan.sagv.minimum;
+            uint64_t *out=&r[34+4*i];
+            out[0]=uint64_t(plan.normal[0].encoded())|
+                (uint64_t(plan.normal[0].minimum)<<32);
+            out[1]=uint64_t(plan.transition.encoded())|
+                (uint64_t(plan.transition.minimum)<<32);
+            out[2]=uint64_t(plan.sagv.encoded())|
+                (uint64_t(plan.sagv.minimum)<<32);
+            out[3]=uint64_t(maxMinimum)|
+                (uint64_t(uint32_t(int32_t(plan.allocation)-
+                    int32_t(maxMinimum)))<<32);
+            enabledMasks|=uint64_t(enabledMask)<<(32*i);
+        }
+        r[42]=enabledMasks;
+        // Fill ext[26..49] + evidence bit2 regardless of
+        // canonical status; first pair still wins.
+        dsiGateWMShadow(evaluation.canonical,evaluation.shadow);
+        if(evaluation.fitsValid) {
+            outcome=G16Evaluated;reason=G16None;
+        } else {
+            outcome=G16EvaluatedClockUnavailable;
+            reason=G16ClockUnavailable;
+        }
+    } while(false);
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    fb->release();
+    finish();
+}
+
 // G13 accepted veto (effective level<4, dual-link only; always in
 // G14): accepted=true is the irreversible point with no 15MB
 // fallback, so below L4 it is forced false. Snapshot the pre-veto
@@ -484,6 +883,11 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         if(__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&8)
             dsiGateCaptureRegs(irq.base);
     }
+    // G16: read-only WM dual-plan/CDCLK sample while the chain
+    // is still unpoisoned. No locks are held here; the helper
+    // takes FB mutex -> owner lock itself and cannot change
+    // accepted or the veto below.
+    if(veto)dsiGateCapturePreVetoWM(that);
     if(veto) {
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(irqEnabled)wrapDisplay13FBDisableIRQ(that);

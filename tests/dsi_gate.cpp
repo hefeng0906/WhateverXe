@@ -260,5 +260,19 @@ int main() {
     // Ownership never cleared by later marks.
     assert(trace[2]==(OwnNativeAllocReturned|OwnMemoryInspected|
                       OwnIRQAdmitted));
+
+    // G16 allocation source selection: valid pending (donor
+    // input) wins; fallback only over an empty source; a
+    // malformed present source stops instead of being silently
+    // replaced. States: 0 empty, 1 valid, 2 malformed.
+    assert(g16AllocSource(1,1,1)==G16AllocPending);
+    assert(g16AllocSource(1,2,2)==G16AllocPending);
+    assert(g16AllocSource(0,1,1)==G16AllocTracked);
+    assert(g16AllocSource(0,0,1)==G16AllocHardware);
+    assert(g16AllocSource(2,1,1)==G16AllocNone);
+    assert(g16AllocSource(0,2,1)==G16AllocNone);
+    assert(g16AllocSource(0,0,2)==G16AllocNone);
+    assert(g16AllocSource(0,0,0)==G16AllocNone);
+    assert(G16Words==64);
     return 0;
 }

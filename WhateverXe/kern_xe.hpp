@@ -236,6 +236,17 @@ private:
     // kern_dsi_gate.hpp). Member storage only; mark never publishes,
     // flushDSIGateReceipt publishes it at the same lock-free points.
     uint64_t dsiG15Trace[80] {},dsiG15TraceStaging[80] {};
+    // G16 pre-veto WM observation (WEXDSIG16WMReceipt, 64 words;
+    // layout in kern_dsi_gate.hpp). One-shot, member storage only:
+    // the helper fills the receipt under FB mutex + owner lock,
+    // release-stores dsiG16Valid, and flushDSIGateReceipt copies
+    // to staging and publishes at its lock-free points. Valid is
+    // never cleared, so a concurrent flush cannot tear the copy.
+    uint64_t dsiG16Receipt[64] {},dsiG16Staging[64] {};
+    volatile uint32_t dsiG16Done {},dsiG16Valid {};
+    // Read-only WM dual-plan/CDCLK evaluation before the accepted
+    // veto poisons state. Result cannot change the veto.
+    void dsiGateCapturePreVetoWM(IOService *that);
     void flushDSIGateReceipt();
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
                     uint32_t ownershipAdd=0);

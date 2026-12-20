@@ -307,6 +307,43 @@ inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
             s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
 }
+// G16 read-only dual-plan evaluation: canonical and shadow plans
+// from identical inputs, shadow computed even when canonical is
+// not Complete (the G15r shadow path only recorded on canonical
+// success, losing exactly the failure comparison). Primary-only
+// clockFits per plan with that plan's own linetime; when the
+// CDCLK readout is not Complete, fitsValid is false and the fits
+// booleans must be read as unavailable, not false. bareFits is
+// the raw pixelHz<=nativeHz/2 comparison, kept separate so a
+// non-Complete plan is never confused with insufficient CDCLK.
+// CPU only: no register, plane or pipe state is touched.
+struct DualEvaluation {
+    Plan canonical,shadow;
+    bool bareFits {},canonicalFits {},shadowFits {},fitsValid {};
+};
+inline DualEvaluation evaluateDual(uint32_t width,uint32_t height,
+        uint64_t pixelHz,uint32_t allocation,const Latency &latency,
+        bool ipc,bool yTiled,uint32_t canonicalHtotal,
+        uint32_t shadowHtotal,uint64_t nativeHz,bool clockComplete) {
+    DualEvaluation r;
+    r.canonical=plan(width,canonicalHtotal,pixelHz,allocation,
+        latency,ipc,yTiled,height);
+    r.shadow=plan(width,shadowHtotal,pixelHz,allocation,
+        latency,ipc,yTiled,height);
+    r.fitsValid=clockComplete && nativeHz;
+    if(r.fitsValid) {
+        r.bareFits=pixelHz && pixelHz<=nativeHz/2;
+        const Plan *plans[2]={&r.canonical,&r.shadow};
+        bool *fits[2]={&r.canonicalFits,&r.shadowFits};
+        for(unsigned i=0;i<2;++i) {
+            Snapshot s;s.primary=plans[i];s.pipePixelHz=pixelHz;
+            s.pipeLineTime=pipeLineTime(plans[i]->htotal,pixelHz);
+            s.cursorActive=false;
+            *fits[i]=clockFits(s,nativeHz);
+        }
+    }
+    return r;
+}
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
     Status status {Status::Unavailable};

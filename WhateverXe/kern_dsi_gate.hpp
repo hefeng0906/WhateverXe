@@ -348,5 +348,81 @@ inline uint32_t traceMark(uint64_t trace[80],Stage stage,
 inline void traceOwn(uint64_t trace[80],uint32_t ownershipAdd) {
     trace[0]=1;trace[2]|=ownershipAdd;
 }
+
+// G16 pre-veto WM observation (WEXDSIG16WMReceipt, 64x uint64).
+// Donor order runs WM setup after accepted, so at L2 the veto made
+// both WM plans unsampled (G15r all-zero groups were missing data,
+// not plan failure). Before the veto poisons state, one read-only
+// evaluation records the real plane/DDB/latency inputs, both plans
+// (canonical 2880/58, shadow 4060/82) and primary-only clockFits at
+// the freshly read CDCLK. It never writes a register, a plane WM
+// field or pipe WM state, never calls donor org, and its result
+// cannot change the veto. Layout (decoder: decode_diag_g16.py):
+//   [0]=1 version
+//   [1]=outcome | reason<<8 | allocSource<<16 | bit2Before<<24 |
+//       bit2After<<32 | effective<<40 | configured<<48
+//   [2]=prerequisite bitmap  [3]=binding status/pipe/ddi/plane/slot
+//   [4]=identity bitmap      [5]=wells|powered/engine/dbuf/joined
+//   [6]=width|height<<32     [7]=planeCtl|hwPlaneCtl<<32
+//   [8]=rawHtotal|ipcRaw<<32 [9]=ipc/rgb/yTiled/dualWM
+//   [10]=pendingRaw|pendingStart<<32
+//   [11]=pendingEnd|cursorStart<<16|cursorEnd<<32|consumers<<48
+//   [12]=tracked primary/cursor ranges (16-bit fields)
+//   [13]=trackedPendingRaw|hwPrimaryRaw<<32
+//   [14]=hwCursorRaw|allocStart<<32  [15]=allocation|allocEnd<<32
+//   [16]=pixelHz  [17]=canonical htotal|linetime<<32
+//   [18]=shadow htotal|linetime<<32
+//   [19]=canonical status|shadow status<<32
+//   [20]=canonical allocation|shadow allocation<<32
+//   [21]=fits bitmap (bare, canonical, shadow, clockComplete,
+//        canonicalComplete, shadowComplete, fitsValid)
+//   [22]=latency status|sagvUs<<32  [23]=latency us[0..5] bytes
+//   [24]=latency raw0|raw1<<32
+//   [25]=dbuf requested|powered<<32
+//   [26]=dbuf consumers|owned<<32|selected<<48|updating<<56
+//   [27]=0x4438C|0x45270<<32
+//   [28]=clock status/refIndex/ratio/divider|refKHz<<32
+//   [29]=cdclkKHz|maxKHz<<32  [30]=nativeHz  [31]=nativeMaxHz
+//   [32]=DSSM|PLL<<32  [33]=Control|Squash<<32
+//   [34..37]=canonical normal0/transition/sagv enc|minimum<<32,
+//            maxMinimum|margin<<32 (signed)
+//   [38..41]=same for shadow  [42]=enabled masks
+//   [43]=plane size raw  [44]=fb index|logical surface<<32
+//   [45]=dbuf initialRequests|hwLinetime<<32
+//   [46]=fault bitmap  [47]=hooks/bridge/engine state bits
+//   [48]=clock decimal|controlDecimal<<32  [49..63]=reserved
+enum G16Outcome : uint32_t {
+    G16Unavailable=0,G16Evaluated=1,G16EvaluatedClockUnavailable=2
+};
+enum G16Reason : uint32_t {
+    G16None=0,G16NotDualL2=1,G16Controller=2,G16Framebuffer=3,
+    G16BoundPipe=4,G16SinglePath=5,G16Binding=6,G16PlanePort=7,
+    G16PipeBusy=8,G16Hooks=9,G16Engine=10,G16DBUF=11,G16Fault=12,
+    G16Latency=13,G16Map=14,G16Power=15,G16RGBControl=16,
+    G16Allocation=17,G16DualWMIdentity=18,G16LockObject=19,
+    G16ClockUnavailable=20
+};
+enum G16AllocSource : uint32_t {
+    G16AllocNone=0,G16AllocPending=1,G16AllocTracked=2,
+    G16AllocHardware=3
+};
+// Allocation input selection. Each source is 0=empty/unfilled,
+// 1=valid, 2=present but malformed. Donor WM setup consumes the
+// plane pending DDB, so a valid pending range wins. Fallback to
+// the tracked primary, then the hardware register, only when the
+// higher source is empty (pre-veto the donor DBUF write path may
+// never have filled pending); a malformed present source is a
+// missing-sample reason, never silently replaced. The receipt
+// records all three sources plus the chosen one.
+constexpr uint32_t g16AllocSource(uint32_t pending,uint32_t tracked,
+                                  uint32_t hardware) {
+    if(pending==1)return G16AllocPending;
+    if(pending==2)return G16AllocNone;
+    if(tracked==1)return G16AllocTracked;
+    if(tracked==2)return G16AllocNone;
+    if(hardware==1)return G16AllocHardware;
+    return G16AllocNone;
+}
+constexpr unsigned G16Words=64;
 } } }
 #endif
