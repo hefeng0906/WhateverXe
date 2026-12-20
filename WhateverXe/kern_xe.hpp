@@ -244,6 +244,13 @@ private:
     // never cleared, so a concurrent flush cannot tear the copy.
     uint64_t dsiG16Receipt[64] {},dsiG16Staging[64] {};
     volatile uint32_t dsiG16Done {},dsiG16Valid {};
+    // G17 read-only hardware WM/latch verification
+    // (WEXDSIG17WMHardwareReceipt, 80 words; layout in
+    // kern_dsi_gate.hpp). Filled by the same one-shot pre-veto
+    // helper as G16, published the same way; never read back
+    // for a decision and never fills program/latch state.
+    uint64_t dsiG17Receipt[80] {},dsiG17Staging[80] {};
+    volatile uint32_t dsiG17Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
     void dsiGateCapturePreVetoWM(IOService *that);

@@ -330,6 +330,52 @@ int main() {
            g16NoClock.shadow.status==Status::Complete);
     assert(!g16NoClock.fitsValid && !g16NoClock.bareFits &&
            !g16NoClock.canonicalFits && !g16NoClock.shadowFits);
+    // G17 hardware comparison: observed registers built from
+    // each plan match that plan completely (linetime included)
+    // and not the other; a neither-match snapshot reports the
+    // first mismatch register/expected/observed exactly.
+    uint32_t hwShadow[HardwareWMEntries],hwCanonical[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i) {
+        hwShadow[i]=expectedHardwareWM(g16.shadow,i,82);
+        hwCanonical[i]=expectedHardwareWM(g16.canonical,i,58);
+    }
+    const auto matchShadow=compareHardwareWM(g16.shadow,hwShadow,82);
+    assert(matchShadow.complete && matchShadow.matchMask==0x3FF &&
+           !matchShadow.mismatchMask &&
+           matchShadow.firstIndex==UINT32_MAX);
+    const auto shadowVsCanonical=
+        compareHardwareWM(g16.canonical,hwShadow,58);
+    assert(!shadowVsCanonical.complete &&
+           shadowVsCanonical.mismatchMask);
+    const auto matchCanonical=
+        compareHardwareWM(g16.canonical,hwCanonical,58);
+    assert(matchCanonical.complete && matchCanonical.matchMask==0x3FF);
+    // Firmware linetime 82 alone never proves a shadow match:
+    // canonical registers with linetime 82 mismatch only there.
+    uint32_t hwMixed[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)hwMixed[i]=hwCanonical[i];
+    hwMixed[9]=82;
+    const auto mixed=compareHardwareWM(g16.canonical,hwMixed,58);
+    assert(!mixed.complete && mixed.mismatchMask==(1U<<9) &&
+           mixed.firstIndex==9 && mixed.firstRegister==0x45270 &&
+           mixed.firstExpected==58 && mixed.firstObserved==82);
+    const auto mixedShadow=compareHardwareWM(g16.shadow,hwMixed,82);
+    assert(!mixedShadow.complete && mixedShadow.mismatchMask);
+    // First mismatch is the earliest differing entry.
+    hwMixed[2]^=1;
+    const auto firstMixed=compareHardwareWM(g16.canonical,hwMixed,58);
+    assert(firstMixed.firstIndex==2 &&
+           firstMixed.firstRegister==0x70248 &&
+           firstMixed.firstExpected==hwCanonical[2] &&
+           firstMixed.firstObserved==hwMixed[2]);
+    // A non-Complete plan never reports a complete match even
+    // when every register equals its encoded values.
+    uint32_t hwFailed[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)
+        hwFailed[i]=expectedHardwareWM(
+            g16CanonicalFails.canonical,i,58);
+    assert(!compareHardwareWM(g16CanonicalFails.canonical,
+        hwFailed,58).complete);
     assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
     LatchIO dualIO(dual);dualIO.clock=960000000;
     dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;

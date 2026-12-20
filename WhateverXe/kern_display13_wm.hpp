@@ -344,6 +344,57 @@ inline DualEvaluation evaluateDual(uint32_t width,uint32_t height,
     }
     return r;
 }
+// G17 read-only hardware WM comparison. Observed order mirrors
+// program(): normal0..5, transition, SAGV, SAGV transition, then
+// PIPE_WM_LINETIME. Pure CPU comparison of values the caller read;
+// it writes nothing and a full match is evidence about the
+// inherited firmware state only, never a program/latch certificate
+// (those still require the real program + latch retirement proof).
+constexpr unsigned HardwareWMEntries=10;
+inline uint32_t hardwareWMRegister(unsigned index,unsigned pipeIndex=0) {
+    const uint32_t bank=0x1000*pipeIndex;
+    if(index<6)return 0x70240+bank+4*index;
+    if(index==6)return 0x70268+bank;
+    if(index==7)return 0x70258+bank;
+    if(index==8)return 0x7025C+bank;
+    return 0x45270+4*pipeIndex;
+}
+inline uint32_t expectedHardwareWM(const Plan &p,unsigned index,
+                                   uint32_t linetime) {
+    if(index<6)return p.normal[index].encoded();
+    if(index==6)return p.transition.encoded();
+    if(index==7)return p.sagv.encoded();
+    if(index==8)return p.sagvTransition.encoded();
+    return linetime;
+}
+struct HardwareMatch {
+    uint32_t matchMask {},mismatchMask {};
+    uint32_t firstIndex {UINT32_MAX},firstRegister {};
+    uint32_t firstExpected {},firstObserved {};
+    bool complete {};
+};
+inline HardwareMatch compareHardwareWM(const Plan &p,
+        const uint32_t observed[HardwareWMEntries],uint32_t linetime,
+        unsigned pipeIndex=0) {
+    HardwareMatch r;
+    if(pipeIndex>=3)return r;
+    for(unsigned i=0;i<HardwareWMEntries;++i) {
+        const auto expected=expectedHardwareWM(p,i,linetime);
+        if(observed[i]==expected) {
+            r.matchMask|=1U<<i;
+        } else {
+            r.mismatchMask|=1U<<i;
+            if(r.firstIndex==UINT32_MAX) {
+                r.firstIndex=i;
+                r.firstRegister=hardwareWMRegister(i,pipeIndex);
+                r.firstExpected=expected;
+                r.firstObserved=observed[i];
+            }
+        }
+    }
+    r.complete=p.status==Status::Complete && !r.mismatchMask;
+    return r;
+}
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
     Status status {Status::Unavailable};

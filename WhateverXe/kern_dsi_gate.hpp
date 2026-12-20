@@ -424,5 +424,102 @@ constexpr uint32_t g16AllocSource(uint32_t pending,uint32_t tracked,
     return G16AllocNone;
 }
 constexpr unsigned G16Words=64;
+
+// G17 read-only hardware WM/latch verification
+// (WEXDSIG17WMHardwareReceipt, 80x uint64). Same one-shot
+// pre-veto capture as G16 (same identity proof and lock order);
+// additionally reads the real primary/cursor WM registers and
+// compares them against both encoded plans, evaluates fits at
+// the current CDCLK and at the next table tier, and inventories
+// the active-clock certificates still missing (program, latch,
+// watermarkClockHz, pending work, live surface). It writes no
+// register, fills no program/latch state, and cannot change the
+// veto. A full hardware match is inherited-state evidence only.
+// Layout (decoder: decode_diag_g17.py):
+//   [0]=1 version
+//   [1]=verdict | g16Reason<<8 | effective<<16 |
+//       configured<<24 | sampled<<32 | powered<<40
+//   [2]=prerequisite bitmap  [3]=identity bitmap
+//   [4]=binding status/pipe/ddi/plane/slot
+//   [5]=wells|powered/engine/dbuf/joined (as G16 [5])
+//   [6]=width|height<<32     [7]=planeCtl|hwPlaneCtl<<32
+//   [8]=rawHtotal|ipcRaw<<32 [9]=pixelHz
+//   [10]=currentNativeHz     [11]=targetNativeHz
+//   [12]=currentCdclkKHz|targetCdclkKHz<<32
+//   [13]=refKHz | ratio<<32 | divider<<40 | targetRatio<<48 |
+//        targetDivider<<56
+//   [14]=fits bitmap (cur bare/can/shadow, target bare/can/
+//        shadow, fitsValid, targetValid)
+//   [15]=canonical htotal|linetime<<32
+//   [16]=shadow htotal|linetime<<32
+//   [17]=canonical status|shadow status<<32
+//   [18]=canonical matchMask|shadow matchMask<<32
+//   [19]=canonical mismatchMask|shadow mismatchMask<<32
+//   [20]=canonical firstMismatch index|register<<32
+//   [21]=canonical first expected|observed<<32
+//   [22]=shadow firstMismatch index|register<<32
+//   [23]=shadow first expected|observed<<32
+//   [24..28]=hardware primary WM regs paired (normal0..5,
+//        transition, sagv, sagvTransition, linetime)
+//   [29..33]=hardware cursor WM regs paired (same order,
+//        linetime slot repeats pipe linetime)
+//   [34]=hwLinetime|0x4438C<<32
+//   [35]=hwPrimaryDDB raw|hwCursorDDB raw<<32
+//   [36]=plane size reg| cursor control<<32
+//   [37]=programmed surface|live surface<<32
+//   [38]=framecount|pipe control reg<<32
+//   [39]=DSB0 control|DSB1 control<<32
+//   [40]=DSB2 control|other plane1 control<<32
+//   [41]=wmProgram[0] status|writes<<8|readbacks<<16|
+//        lastReg<<32
+//   [42]=wmProgram[0] expected|observed<<32
+//   [43]=wmProgram[1] status|writes<<8|readbacks<<16|
+//        lastReg<<32
+//   [44]=wmProgram[1] expected|observed<<32
+//   [45]=wmLatch status|check<<32  [46]=wmLatch clockHz
+//   [47]=watermarkClockHz
+//   [48]=wmPending|programming<<8|committing<<16|
+//        destroying<<24|wm0Only0<<32|wm0Only1<<40
+//   [49]=dbuf updating|faulted<<8|begun<<16|joined<<24|
+//        consumers<<32|owned<<48
+//   [50]=active-clock gap bitmap (G17Gap bits)
+//   [51]=fault bitmap (as G16 [46])
+//   [52]=latency status|sagvUs<<32
+//   [53]=allocation start|end<<32
+//   [54..58]=canonical expected WM paired (as [24..28])
+//   [59..63]=shadow expected WM paired
+//   [64..79]=reserved
+enum G17Verdict : uint32_t {
+    G17NotReady=0,G17Power=1,G17Identity=2,
+    G17HardwareMismatch=3,G17MissingProgram=4,
+    G17MissingLatch=5,G17ClockDoesNotFit=6,
+    G17ReadyForLaterReview=7,G17ClockUnavailable=8
+};
+enum G17Gap : uint32_t {
+    G17GapProgram=1U<<0,G17GapLatch=1U<<1,
+    G17GapWatermarkClock=1U<<2,G17GapWMPending=1U<<3,
+    G17GapWMBusy=1U<<4,G17GapDBUF=1U<<5,
+    G17GapLiveSurface=1U<<6,G17GapTargetClock=1U<<7,
+    G17GapTargetFits=1U<<8,G17GapHardwareMatch=1U<<9
+};
+// Verdict precedence for a sampled capture: hardware match
+// first (neither plan matching ends the inheritance question),
+// then target-clock availability/fits, then the program and
+// latch certificates. ReadyForLaterReview only means the
+// read-only evidence is complete enough to design a later
+// single-variable experiment; it never authorizes a clock write.
+constexpr uint32_t g17Verdict(bool sampled,bool hardwareMatch,
+        bool targetValid,bool targetFits,bool programComplete,
+        bool latchComplete,bool watermarkClockCurrent) {
+    if(!sampled)return G17NotReady;
+    if(!hardwareMatch)return G17HardwareMismatch;
+    if(!targetValid)return G17ClockUnavailable;
+    if(!targetFits)return G17ClockDoesNotFit;
+    if(!programComplete)return G17MissingProgram;
+    if(!latchComplete || !watermarkClockCurrent)
+        return G17MissingLatch;
+    return G17ReadyForLaterReview;
+}
+constexpr unsigned G17Words=80;
 } } }
 #endif

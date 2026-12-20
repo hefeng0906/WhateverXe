@@ -274,5 +274,26 @@ int main() {
     assert(g16AllocSource(0,0,2)==G16AllocNone);
     assert(g16AllocSource(0,0,0)==G16AllocNone);
     assert(G16Words==64);
+    // G17 verdict precedence: missing sample, then hardware
+    // match, target clock, program, latch. ReadyForLaterReview
+    // requires every read-only certificate; it is not a clock
+    // write authorization.
+    assert(G17Words==80);
+    assert(g17Verdict(false,true,true,true,true,true,true)==
+           G17NotReady);
+    assert(g17Verdict(true,false,true,true,true,true,true)==
+           G17HardwareMismatch);
+    assert(g17Verdict(true,true,false,false,true,true,true)==
+           G17ClockUnavailable);
+    assert(g17Verdict(true,true,true,false,true,true,true)==
+           G17ClockDoesNotFit);
+    assert(g17Verdict(true,true,true,true,false,true,true)==
+           G17MissingProgram);
+    assert(g17Verdict(true,true,true,true,true,false,true)==
+           G17MissingLatch);
+    assert(g17Verdict(true,true,true,true,true,true,false)==
+           G17MissingLatch);
+    assert(g17Verdict(true,true,true,true,true,true,true)==
+           G17ReadyForLaterReview);
     return 0;
 }

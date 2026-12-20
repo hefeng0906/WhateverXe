@@ -51,6 +51,10 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         __ATOMIC_ACQUIRE)!=0;
     if(g16Valid)
         memcpy(dsiG16Staging,dsiG16Receipt,sizeof(dsiG16Staging));
+    const bool g17Valid=__atomic_load_n(&dsiG17Valid,
+        __ATOMIC_ACQUIRE)!=0;
+    if(g17Valid)
+        memcpy(dsiG17Staging,dsiG17Receipt,sizeof(dsiG17Staging));
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -78,6 +82,11 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         dsiG16Staging[0]=1;
         root->setProperty("WEXDSIG16WMReceipt",dsiG16Staging,
             sizeof(dsiG16Staging));
+    }
+    if(g17Valid) {
+        dsiG17Staging[0]=1;
+        root->setProperty("WEXDSIG17WMHardwareReceipt",
+            dsiG17Staging,sizeof(dsiG17Staging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
@@ -452,7 +461,11 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
 // adlnWMSetup would, evaluates canonical 2880/58 plus shadow
 // 4060/82 (shadow even when canonical fails) and primary-only
 // clockFits at the freshly read CDCLK, and records everything in
-// WEXDSIG16WMReceipt plus the ext WM-shadow words. It writes no
+// WEXDSIG16WMReceipt plus the ext WM-shadow words. G17 rides
+// the same capture: real hardware WM registers compared with
+// both encoded plans, current/next-tier fits, and the missing
+// active-clock certificates, in WEXDSIG17WMHardwareReceipt.
+// It writes no
 // register, plane WM field or pipe WM state, calls no donor org,
 // latches no fault, and its result cannot change the veto: a
 // missing sample records its first reason and the veto proceeds.
@@ -463,7 +476,10 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
     if(__atomic_exchange_n(&dsiG16Done,1U,__ATOMIC_ACQ_REL))return;
     auto &c=display13FBPower;
     uint64_t *r=dsiG16Receipt;
-    r[0]=1;
+    uint64_t *r17=dsiG17Receipt;
+    r[0]=1;r17[0]=1;
+    uint32_t g17VerdictValue=UINT32_MAX;
+    bool g17Sampled=false,g17Powered=false;
     const uint32_t bit2Before=
         (__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&4)?1:0;
     uint64_t prereq=1ULL<<0; // dual-link effective L2
@@ -477,7 +493,26 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             (uint64_t(dsiGateEffectiveLevel())<<40)|
             (uint64_t(dsiGateLevel)<<48);
         r[2]=prereq;
+        // G17 shares this capture: on an early stop it records
+        // the missing-sample class only (Power/Identity/
+        // NotReady), never a hardware verdict.
+        if(g17VerdictValue==UINT32_MAX) {
+            g17VerdictValue=reason==G16Power ? G17Power :
+                (reason==G16Controller || reason==G16Framebuffer ||
+                 reason==G16BoundPipe || reason==G16SinglePath ||
+                 reason==G16Binding || reason==G16PlanePort ||
+                 reason==G16DualWMIdentity ||
+                 reason==G16LockObject) ? G17Identity :
+                G17NotReady;
+            r17[2]=prereq;r17[3]=r[4];r17[4]=r[3];r17[5]=r[5];
+            r17[51]=r[46];
+        }
+        r17[1]=uint64_t(g17VerdictValue)|(uint64_t(reason)<<8)|
+            (uint64_t(dsiGateEffectiveLevel())<<16)|
+            (uint64_t(dsiGateLevel)<<24)|
+            (uint64_t(g17Sampled)<<32)|(uint64_t(g17Powered)<<40);
         __atomic_store_n(&dsiG16Valid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiG17Valid,1U,__ATOMIC_RELEASE);
         __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     };
     if(!that || that!=c.controller ||
@@ -629,6 +664,10 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
         Display13Clock::Readout clock;
         uint32_t wells=0,hwCtl=0,ipcRaw=UINT32_MAX;
         uint32_t hwPrimaryRaw=0,hwCursorRaw=0;
+        // G17 hardware snapshot (powered bank only, read-only).
+        uint32_t hwWM[Display13WM::HardwareWMEntries] {};
+        uint32_t hwCursorWM[Display13WM::HardwareWMEntries] {};
+        uint32_t hwLinetime=0,hw4438C=0;
         bool powered=false;
         if(mapValid) {
             const uintptr_t base=c.map->getVirtualAddress();
@@ -660,9 +699,36 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
                 ipcRaw=read(0x45004);
                 hwPrimaryRaw=read(0x7027C);
                 hwCursorRaw=read(0x7017C);
-                r[27]=uint64_t(read(0x4438C))|
-                    (uint64_t(read(0x45270))<<32);
-                r[45]|=uint64_t(read(0x45270))<<32;
+                hw4438C=read(0x4438C);
+                hwLinetime=read(0x45270);
+                r[27]=uint64_t(hw4438C)|(uint64_t(hwLinetime)<<32);
+                r[45]|=uint64_t(hwLinetime)<<32;
+                // G17: real primary/cursor WM registers plus the
+                // live-surface/frame/DSB evidence the latch proof
+                // would consume. Reads only; no posting write, no
+                // surface trigger, no frame wait.
+                for(unsigned i=0;i<9;++i) {
+                    hwWM[i]=read(Display13WM::hardwareWMRegister(i));
+                    hwCursorWM[i]=read(0x70140+
+                        (Display13WM::hardwareWMRegister(i)-0x70240));
+                }
+                hwWM[9]=hwLinetime;hwCursorWM[9]=hwLinetime;
+                r17[34]=uint64_t(hwLinetime)|(uint64_t(hw4438C)<<32);
+                r17[35]=uint64_t(hwPrimaryRaw)|
+                    (uint64_t(hwCursorRaw)<<32);
+                r17[36]=uint64_t(read(0x70190))|
+                    (uint64_t(read(0x70080))<<32);
+                r17[37]=uint64_t(read(0x7019C))|
+                    (uint64_t(read(0x701AC))<<32);
+                r17[38]=uint64_t(read(0x70040))|
+                    (uint64_t(read(0x70008))<<32);
+                r17[39]=uint64_t(read(
+                        Display13FBIRQ::DSBControl(0,0)))|
+                    (uint64_t(read(
+                        Display13FBIRQ::DSBControl(0,1)))<<32);
+                r17[40]=uint64_t(read(
+                        Display13FBIRQ::DSBControl(0,2)))|
+                    (uint64_t(read(0x70280))<<32);
             }
         }
         r[5]=uint64_t(wells)|(uint64_t(powered)<<32)|
@@ -813,6 +879,158 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             enabledMasks|=uint64_t(enabledMask)<<(32*i);
         }
         r[42]=enabledMasks;
+        // G17 hardware comparison + active-clock gap inventory,
+        // from the same identity/lock context. Read-only: the
+        // pipe program/latch/watermark fields are recorded as
+        // found, never completed here.
+        {
+            g17Sampled=true;g17Powered=powered;
+            const auto variant=display13ClockVariant();
+            const uint32_t targetKHz=
+                clock.status==Display13Clock::Status::Complete ?
+                Display13Clock::nextFrequency(clock.refKHz,
+                    clock.cdclkKHz,variant) : 0;
+            const uint64_t targetNativeHz=uint64_t(targetKHz)*2000;
+            uint32_t targetRatio=0,targetDivider=0,targetControl=0;
+            const bool targetValid=targetKHz &&
+                Display13Clock::plan(clock.refKHz,targetNativeHz,
+                    targetRatio,targetDivider,targetControl,variant);
+            const auto canMatch=Display13WM::compareHardwareWM(
+                evaluation.canonical,hwWM,
+                Display13WM::pipeLineTime(canonicalHtotal,pixelHz));
+            const auto shadowMatch=Display13WM::compareHardwareWM(
+                evaluation.shadow,hwWM,
+                Display13WM::pipeLineTime(4060,pixelHz));
+            bool targetFits[2]={},targetBare=false;
+            if(targetValid) {
+                targetBare=pixelHz<=targetNativeHz/2;
+                for(unsigned i=0;i<2;++i) {
+                    Display13WM::Snapshot s;
+                    s.primary=plans[i];s.pipePixelHz=pixelHz;
+                    s.pipeLineTime=Display13WM::pipeLineTime(
+                        plans[i]->htotal,pixelHz);
+                    targetFits[i]=Display13WM::clockFits(s,
+                        targetNativeHz);
+                }
+            }
+            const auto &pipe=c.pipe[0];
+            const bool programComplete=
+                pipe.wmProgram[0].status==
+                    Display13WM::Status::Complete;
+            const bool latchComplete=
+                pipe.wmLatch.status==Display13WM::Status::Complete;
+            const bool watermarkCurrent=clock.nativeHz() &&
+                pipe.watermarkClockHz==clock.nativeHz();
+            const bool liveMatch=
+                uint32_t(r17[37])==uint32_t(r17[37]>>32) &&
+                uint32_t(r17[37])!=0;
+            uint32_t gaps=0;
+            if(!programComplete)gaps|=G17GapProgram;
+            if(!latchComplete)gaps|=G17GapLatch;
+            if(!watermarkCurrent)gaps|=G17GapWatermarkClock;
+            if(pipe.wmPending)gaps|=G17GapWMPending;
+            if(pipe.wmProgramming || pipe.wmCommitting)
+                gaps|=G17GapWMBusy;
+            if(c.dbuf.faulted || (c.dbuf.updating&1))
+                gaps|=G17GapDBUF;
+            if(!liveMatch)gaps|=G17GapLiveSurface;
+            if(!targetValid)gaps|=G17GapTargetClock;
+            else if(!(targetFits[0] || targetFits[1]))
+                gaps|=G17GapTargetFits;
+            if(!canMatch.complete && !shadowMatch.complete)
+                gaps|=G17GapHardwareMatch;
+            // Matched-plan target fits drives the verdict; with
+            // no match the verdict stops at HardwareMismatch.
+            const bool matchedTargetFits=
+                (canMatch.complete && targetFits[0]) ||
+                (shadowMatch.complete && targetFits[1]);
+            g17VerdictValue=g17Verdict(true,
+                canMatch.complete || shadowMatch.complete,
+                targetValid,matchedTargetFits,programComplete,
+                latchComplete,watermarkCurrent);
+            r17[2]=prereq;r17[3]=identity;r17[4]=r[3];r17[5]=r[5];
+            r17[6]=r[6];r17[7]=r[7];r17[8]=r[8];r17[9]=pixelHz;
+            r17[10]=clock.nativeHz();r17[11]=targetNativeHz;
+            r17[12]=uint64_t(clock.cdclkKHz)|
+                (uint64_t(targetKHz)<<32);
+            r17[13]=uint64_t(clock.refKHz)|
+                (uint64_t(clock.ratio&0xFF)<<32)|
+                (uint64_t(clock.divider&0xFF)<<40)|
+                (uint64_t(targetRatio&0xFF)<<48)|
+                (uint64_t(targetDivider&0xFF)<<56);
+            r17[14]=uint64_t(evaluation.bareFits)|
+                (uint64_t(evaluation.canonicalFits)<<1)|
+                (uint64_t(evaluation.shadowFits)<<2)|
+                (uint64_t(targetBare)<<3)|
+                (uint64_t(targetFits[0])<<4)|
+                (uint64_t(targetFits[1])<<5)|
+                (uint64_t(evaluation.fitsValid)<<6)|
+                (uint64_t(targetValid)<<7);
+            r17[15]=r[17];r17[16]=r[18];r17[17]=r[19];
+            r17[18]=uint64_t(canMatch.matchMask)|
+                (uint64_t(shadowMatch.matchMask)<<32);
+            r17[19]=uint64_t(canMatch.mismatchMask)|
+                (uint64_t(shadowMatch.mismatchMask)<<32);
+            r17[20]=uint64_t(canMatch.firstIndex)|
+                (uint64_t(canMatch.firstRegister)<<32);
+            r17[21]=uint64_t(canMatch.firstExpected)|
+                (uint64_t(canMatch.firstObserved)<<32);
+            r17[22]=uint64_t(shadowMatch.firstIndex)|
+                (uint64_t(shadowMatch.firstRegister)<<32);
+            r17[23]=uint64_t(shadowMatch.firstExpected)|
+                (uint64_t(shadowMatch.firstObserved)<<32);
+            for(unsigned i=0;i<5;++i) {
+                r17[24+i]=uint64_t(hwWM[2*i])|
+                    (uint64_t(hwWM[2*i+1])<<32);
+                r17[29+i]=uint64_t(hwCursorWM[2*i])|
+                    (uint64_t(hwCursorWM[2*i+1])<<32);
+                r17[54+i]=uint64_t(Display13WM::expectedHardwareWM(
+                        evaluation.canonical,2*i,
+                        Display13WM::pipeLineTime(
+                            canonicalHtotal,pixelHz)))|
+                    (uint64_t(Display13WM::expectedHardwareWM(
+                        evaluation.canonical,2*i+1,
+                        Display13WM::pipeLineTime(
+                            canonicalHtotal,pixelHz)))<<32);
+                r17[59+i]=uint64_t(Display13WM::expectedHardwareWM(
+                        evaluation.shadow,2*i,
+                        Display13WM::pipeLineTime(4060,pixelHz)))|
+                    (uint64_t(Display13WM::expectedHardwareWM(
+                        evaluation.shadow,2*i+1,
+                        Display13WM::pipeLineTime(4060,pixelHz)))<<32);
+            }
+            for(unsigned i=0;i<2;++i) {
+                const auto &program=pipe.wmProgram[i];
+                r17[41+2*i]=uint64_t(static_cast<uint32_t>(
+                        program.status))|
+                    (uint64_t(program.writes&0xFF)<<8)|
+                    (uint64_t(program.readbacks&0xFF)<<16)|
+                    (uint64_t(program.lastReg)<<32);
+                r17[42+2*i]=uint64_t(program.expected)|
+                    (uint64_t(program.observed)<<32);
+            }
+            r17[45]=uint64_t(static_cast<uint32_t>(
+                    pipe.wmLatch.status))|
+                (uint64_t(static_cast<uint32_t>(
+                    pipe.wmLatch.check))<<32);
+            r17[46]=pipe.wmLatch.clockHz;
+            r17[47]=pipe.watermarkClockHz;
+            r17[48]=uint64_t(pipe.wmPending&0xFF)|
+                (uint64_t(pipe.wmProgramming)<<8)|
+                (uint64_t(pipe.wmCommitting)<<16)|
+                (uint64_t(pipe.destroyingPath)<<24)|
+                (uint64_t(pipe.wm0Only[0])<<32)|
+                (uint64_t(pipe.wm0Only[1])<<40);
+            r17[49]=uint64_t(c.dbuf.updating&0xFF)|
+                (uint64_t(c.dbuf.faulted)<<8)|
+                (uint64_t(c.dbuf.begun)<<16)|
+                (uint64_t(c.dbuf.joined)<<24)|
+                (uint64_t(c.dbuf.consumers&0xFFFF)<<32)|
+                (uint64_t(c.dbuf.owned&0xFFFF)<<48);
+            r17[50]=gaps;r17[51]=faults;r17[52]=r[22];
+            r17[53]=uint64_t(allocationRange.start&0xFFFF)|
+                (uint64_t(allocationRange.end&0xFFFF)<<32);
+        }
         // Fill ext[26..49] + evidence bit2 regardless of
         // canonical status; first pair still wins.
         dsiGateWMShadow(evaluation.canonical,evaluation.shadow);
