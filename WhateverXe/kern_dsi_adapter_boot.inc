@@ -166,11 +166,11 @@ void XE::dsiGateCaptureRegs(uintptr_t base) {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// WM dual-canonical shadow evidence. The adopted plan keeps the
-// frozen 2880 canonical; the 4060 plan is computed by the caller
-// with identical width/pixel/allocation/latency and recorded here
-// only, so one diag decides the canonical question together with
-// the 0x45270 readback (58 vs 82). First complete pair wins.
+// WM dual-canonical shadow evidence. G15: the adopted plan is the
+// 4060 canonical (firmware 0x45270=82 proved it in G14); the 2880
+// plan is computed by the caller with identical width/pixel/
+// allocation/latency and recorded here only, keeping one A/B diag
+// round against the retired inherited-raw domain. First pair wins.
 void XE::dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow) {
     if(!dsiGateDual())return;

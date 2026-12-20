@@ -253,9 +253,9 @@ struct Snapshot {
     uint64_t pipePixelHz {};
     unsigned pipeIndex {}; // Display pipe, not physical HDMI DDI or framebuffer index.
     Display13Transcoder::Bindings transcoders;
-    // G11: dual-link transcoder timing register holds the per-link total
-    // (1440) while the plan carries the full-width canonical htotal
-    // (2880). 0 = register total must equal plan htotal (all legacy
+    // G15: dual-link transcoder timing register holds the per-link total
+    // (1440) while the plan carries the logical-pipe canonical htotal
+    // (4060). 0 = register total must equal plan htotal (all legacy
     // callers). Nonzero also requires register active == plan width/2.
     uint32_t registerHtotal {};
 };
@@ -356,9 +356,11 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=registerTotal ||
        (s.registerHtotal && ((s.primary->width&1) || (ht&0x3FFF)+1!=s.primary->width/2)) ||
        !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
-    // Frame period from the plan (canonical full-width) htotal: with the
-    // per-link register total the budget would be ~19ms against a ~17ms
-    // command-mode frame, inviting CommitTimeout false faults.
+    // Frame period from the plan (canonical logical-pipe) htotal: with
+    // the per-link register total the budget would be ~19ms against a
+    // ~17ms command-mode frame, inviting CommitTimeout false faults.
+    // 4060 with the register vtotal (1666) overestimates the period
+    // slightly, which only widens the budget (safe direction).
     const auto period=ceilDiv(uint64_t(s.primary->htotal)*vtotal*1000000,s.pipePixelHz);
     if(period<1000 || period>100000) {r.status=Status::Input;return r;}
     r.budgetUs=static_cast<uint32_t>(3*period+1000);

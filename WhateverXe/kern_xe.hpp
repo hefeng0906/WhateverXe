@@ -260,7 +260,7 @@ private:
     // Read-only evidence capture (0x45270/0x4438C/DDB) from a caller
     // that already proved pipe0 powered; first capture wins.
     void dsiGateCaptureRegs(uintptr_t base);
-    // WM dual-canonical shadow plans (2880 adopted vs 4060 shadow):
+    // WM dual-canonical shadow plans (4060 adopted vs 2880 shadow):
     // levels/minimum/allocation margin recorded only, never used.
     void dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow);

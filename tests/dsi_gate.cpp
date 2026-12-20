@@ -1,4 +1,4 @@
-// G14 graded-gate contract: parse, L2 hard cap, target/shared
+// G15 graded-gate contract: parse, L2 hard cap, target/shared
 // classification, deferred-publication state machine, heartbeat
 // verdicts, receipt/ext recording and single-link invariance. Pure
 // logic only; donor/org behavior is covered by the adapter fixtures.
@@ -30,10 +30,11 @@ int main() {
            requiredLevel(FixedMode)==1);
     assert(requiredLevel(Latency)==2 && requiredLevel(WMSetup)==2 &&
            requiredLevel(DBUFLayout)==2 && requiredLevel(ClockRecord)==2 &&
-           requiredLevel(Mailbox)==2);
+           requiredLevel(Mailbox)==2 &&
+           requiredLevel(ScanoutAllocate)==2);
     assert(requiredLevel(WMProgram)==3 && requiredLevel(ArmUpdate)==3 &&
            requiredLevel(DBUFWrite)==3 && requiredLevel(ClockSet)==3 &&
-           requiredLevel(Scanout)==3);
+           requiredLevel(ScanoutSetup)==3);
     assert(requiredLevel(Accepted)==4 && requiredLevel(ModeNoop)==4);
     assert(requiredLevel(Backing)==5);
     assert(requiredLevel(FlipOrg)==6);
@@ -43,7 +44,7 @@ int main() {
                      Accepted})
         assert(scope(action)==Scope::Shared);
     for(auto action:{Adopt,FixedMode,WMSetup,DBUFLayout,WMProgram,
-                     ArmUpdate,DBUFWrite,Scanout,ModeNoop,Backing,
+                     ArmUpdate,DBUFWrite,ScanoutSetup,ScanoutAllocate,ModeNoop,Backing,
                      FlipOrg})
         assert(scope(action)==Scope::Target);
 
@@ -57,7 +58,7 @@ int main() {
 
     const Action all[]={IrqEnable,Adopt,FixedMode,Latency,WMSetup,
         DBUFLayout,ClockRecord,Mailbox,WMProgram,ArmUpdate,DBUFWrite,
-        ClockSet,Scanout,Accepted,ModeNoop,Backing,FlipOrg};
+        ClockSet,ScanoutSetup,Accepted,ModeNoop,Backing,FlipOrg,ScanoutAllocate};
     // Dual-link target admission follows the effective level, so
     // gate3..gate6 admit exactly the L2 set and nothing above it.
     for(uint32_t level=0;level<7;++level)
@@ -94,12 +95,12 @@ int main() {
            (ext[1]&(1ULL<<16)));
     // gate6 executes as L2: true-write/accepted/backing/flip held.
     blocked=false;
-    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,Scanout,
+    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,ScanoutSetup,
                      Accepted,ModeNoop,Backing,FlipOrg})
         assert(!enter(receipt,ext,6,true,action,blocked));
     assert(blocked && receipt[2]==0 && receipt[3]==0);
     for(auto action:{IrqEnable,Adopt,FixedMode,Latency,WMSetup,
-                     DBUFLayout,ClockRecord,Mailbox}) {
+                     DBUFLayout,ClockRecord,Mailbox,ScanoutAllocate}) {
         assert(enter(receipt,ext,6,true,action,blocked));
         complete(receipt,true,action);
     }
@@ -141,17 +142,19 @@ int main() {
     assert(!blocked && !memcmp(receiptBefore,receipt,sizeof(receipt)) &&
            !memcmp(extBefore,ext,sizeof(ext)));
 
-    // L2 default: latency/WM setup/DBUF layout/clock record enter
-    // and complete; WM program/arm/DBUF write/clock set/scanout and
-    // accepted/backing/flip are intercepted.
+    // L2 default: latency/WM setup/DBUF layout/clock record and
+    // scanout allocation enter and complete; WM program/arm/DBUF
+    // write/clock set/scanout setup and accepted/backing/flip are
+    // intercepted. G15: allocation at L2 lets donor start reach
+    // setupWorkLoop/IRQ enable/adopt/heartbeat (G14 blocked it).
     present(flags,2);configure(receipt,ext,2,flags);blocked=false;
     for(auto action:{IrqEnable,Adopt,FixedMode,Latency,WMSetup,
-                     DBUFLayout,ClockRecord,Mailbox}) {
+                     DBUFLayout,ClockRecord,Mailbox,ScanoutAllocate}) {
         assert(enter(receipt,ext,2,true,action,blocked));
         complete(receipt,true,action);
     }
     assert(receipt[2]==2 && receipt[3]==2 && !blocked);
-    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,Scanout,
+    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,ScanoutSetup,
                      Accepted,Backing,FlipOrg})
         assert(!enter(receipt,ext,2,true,action,blocked));
     assert(blocked && receipt[5]==8);

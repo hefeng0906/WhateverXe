@@ -30,8 +30,13 @@
 //       (replicates the G10 safe fallback).
 //   L1  + IRQ enable, adopt, bindFixedMode.
 //   L2  + latency mailbox, WM setup/plan, DBUF layout, clock
-//       init/calculate recording. WM program, armUpdate flush, DBUF
-//       writes, clock set and scanout org stay intercepted.
+//       init/calculate recording, scanout allocation. WM program,
+//       armUpdate flush, DBUF writes, clock set and scanout setup
+//       (backing switch) stay intercepted. G15 split allocation from
+//       setup: G14 proved blocking allocation aborts donor start
+//       before setupWorkLoop, so IRQ enable/adopt/heartbeat were
+//       unreachable; allocation alone is the G10-proven safe step
+//       (publishes the pipe0 memory FB identity, switches nothing).
 //   L3+ defined for the later unlock rounds; capped to L2 in G14.
 //
 // Receipt (WEXDSIGateReceipt, 16x uint64, member storage):
@@ -68,12 +73,12 @@
 //   [25]=evidence valid bits (bit0 heartbeat, bit1 regs, bit2 WM
 //        shadow, bit3 veto IRQ snapshot; the enable IRQ snapshot
 //        lives in WEXDSIIRQLive v2 words [51..58])
-//   [26..37]=WM shadow canonical 2880: htotal, linetime,
+//   [26..37]=WM adopted canonical 4060: htotal, linetime,
 //        status|allocation<<32, normal0 encoded, normal0 minimum,
 //        transition encoded, transition minimum, sagv encoded,
 //        sagv minimum, maxMinimum, allocation-maxMinimum (signed),
 //        enabled-level mask
-//   [38..49]=same for the 4060 shadow plan (record only, never used)
+//   [38..49]=same for the 2880 shadow plan (record only, never used)
 //   [50..57]=typed noop counts: cursorImage, cursorState, flip,
 //        gamma, csc, planeGamma, gammaTable, mode
 //   [58]=flipTxn entry [59]=flipTxn exit [60]=mode entry
@@ -91,10 +96,10 @@ namespace XELP { namespace DSI { namespace Gate {
 enum Action : uint32_t {
     IrqEnable=1, Adopt=2, FixedMode=3,
     Latency=4, WMSetup=5, DBUFLayout=6, ClockRecord=7, Mailbox=17,
-    WMProgram=8, ArmUpdate=9, DBUFWrite=10, ClockSet=11, Scanout=12,
+    WMProgram=8, ArmUpdate=9, DBUFWrite=10, ClockSet=11, ScanoutSetup=12,
     Accepted=13, ModeNoop=14,
     Backing=15,
-    FlipOrg=16
+    FlipOrg=16, ScanoutAllocate=18
 };
 enum class Scope : uint32_t {Target,Shared};
 // Shared actions act on controller-global state and cannot be
@@ -113,9 +118,9 @@ constexpr uint32_t requiredLevel(Action action) {
     switch(action) {
         case IrqEnable: case Adopt: case FixedMode: return 1;
         case Latency: case WMSetup: case DBUFLayout:
-        case ClockRecord: case Mailbox: return 2;
+        case ClockRecord: case Mailbox: case ScanoutAllocate: return 2;
         case WMProgram: case ArmUpdate: case DBUFWrite:
-        case ClockSet: case Scanout: return 3;
+        case ClockSet: case ScanoutSetup: return 3;
         case Accepted: case ModeNoop: return 4;
         case Backing: return 5;
         case FlipOrg: return 6;

@@ -92,7 +92,7 @@ struct XE {
  bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};
  struct {unsigned dsi{};operator unsigned()const{return dsi;}}adlnOutputWiring;
  struct {unsigned transport{};struct{unsigned clockKHz{};}mode;
-  unsigned wmHtotal()const{return transport==1?2880U:0U;}}dsiProfile;
+  unsigned wmHtotal()const{return transport==1?4060U:0U;}}dsiProfile;
  uintptr_t adlnAdjustPixelClock{},adlnWMWrite32{},adlnWMPrepareTrigger{},adlnWMArmUpdate{};
  bool dsiFirstWakeLatch{};
  uintptr_t orgDisplay13WMArmUpdate{};
@@ -281,8 +281,8 @@ int main(){
  }
  Map map;setup(map,0,0x10000027,256);display13FBPower.dbuf.pipe[0].cursor={0,0};
  XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,true);assert(display13FBPower.watermarkFaulted);
- // G11 dual-link canonical WM: donor raw htotal 1440 in path+0x13A must
- // not fork the plan; canonical (2880, 397.55MHz) and adjust is bypassed
+ // G15 dual-link canonical WM: donor raw htotal 1440 in path+0x13A must
+ // not fork the plan; canonical (4060, 397.55MHz) and adjust is bypassed
  // (expectCursor=false makes the adjust stub assert if called).
  {Map dual;setup(dual,0,0x10000027,64);
   state.dsiProfile.transport=1;state.dsiProfile.mode.clockKHz=397550;
@@ -292,14 +292,14 @@ int main(){
   XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,true);
   const auto &cp=display13FBPower.pipe[0].wm[1];
   assert(!display13FBPower.watermarkFaulted && cp.status==Display13WM::Status::Complete);
-  assert(cp.htotal==2880 && cp.pixelHz==397550000);
+  assert(cp.htotal==4060 && cp.pixelHz==397550000);
   // Primary: yTiled 2560x1600, DDB raw 40..2048.
   put(plane,0x100,0x94001008U);put(plane,0x10C,0x07FF0028U);
   put(plane,0x11C,(1599U<<16)|2559);
   XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,false);
   const auto &pp=display13FBPower.pipe[0].wm[0];
   assert(!display13FBPower.watermarkFaulted && pp.status==Display13WM::Status::Complete);
-  assert(pp.width==2560 && pp.htotal==2880 && pp.pixelHz==397550000 && pp.yTiled);
+  assert(pp.width==2560 && pp.htotal==4060 && pp.pixelHz==397550000 && pp.yTiled);
   state.dsiProfile.transport=0;state.adlnOutputWiring.dsi=0;lifecycleTarget=false;
   expectCursor=true;}
  assert(!locks);puts("production WM concurrent programming and frame retirement passed");

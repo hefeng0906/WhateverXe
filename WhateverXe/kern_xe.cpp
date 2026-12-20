@@ -9902,14 +9902,18 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 
 bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
-	// G13: scanout org allocation is L3; below that fail benignly
-	// (existing suppression semantics) with no memory fault latch.
-	// G14: only the strict DSI identity is gated/recorded; peer
-	// scanout allocation is admitted untouched.
+	// G15: scanout allocation is L2, setup (backing switch) stays
+	// L3. G14 blocked both as one Scanout action and donor start
+	// aborted here, before setupWorkLoop/IRQ enable/adopt, so the
+	// heartbeat window was unreachable. Allocation alone publishes
+	// the pipe0 memory-FB identity and switches no surface; it is
+	// the step G10 already proved safe with a 15MB fallback.
+	// Only the strict DSI identity is gated/recorded; peer scanout
+	// allocation is admitted untouched.
 	const bool gateTarget=dsiGateStrictTarget(fb,
 		Display13FBMemory::singlePath<OSObject *>(fb));
 	if(callbackXE->dsiGateDual() &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout,gateTarget))
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::ScanoutAllocate,gateTarget))
 		return false;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
 	IORecursiveLockLock(mutex);
@@ -9988,17 +9992,19 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);record[1]=2;
 	adlnPublishMemory("N97FBScanoutAllocate",pipe,record,sizeof(record));
 	adlnPublishMemory(bootScanout ? "N97FBMemory" : "N97FBBacking",pipe,&r,sizeof(r));
-	if(gateTarget && allocated)callbackXE->dsiGateComplete(XELP::DSI::Gate::Scanout,gateTarget);
-	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::Scanout,static_cast<uint32_t>(r.status),gateTarget);
+	if(gateTarget && allocated)callbackXE->dsiGateComplete(XELP::DSI::Gate::ScanoutAllocate,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::ScanoutAllocate,static_cast<uint32_t>(r.status),gateTarget);
 	return allocated;
 }
 XE::ScanoutResult XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 	auto &c=display13FBPower;if(!c.lock)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
-	// G13 L3, with the same benign success the pending/shared-stop
-	// suppression below already returns. G14 strict target only.
+	// G13 L3 scanout setup (backing switch), with the same benign
+	// success the pending/shared-stop suppression below already
+	// returns. G14 strict target only; G15 keeps setup at L3 while
+	// allocation moved to L2.
 	if(callbackXE->dsiGateDual() && fb &&
 	   fb->getMetaClass()->getClassSize()>=0x4B90 &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout,
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::ScanoutSetup,
 	       dsiGateStrictTarget(fb,
 	           Display13FBMemory::singlePath<OSObject *>(fb))))
 		return {0,Display13FBMemory::field<IOService *>(fb,0x1D0)};
@@ -10908,8 +10914,8 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		const bool yTiled=!cursor && ((ctl>>10)&7)==4;
 		const uint32_t width=cursor ? Display13FBMemory::field<uint32_t>(fb,0x4278) : (Display13FBMemory::field<uint32_t>(plane,0x11C)&0x1FFF)+1;
 		const auto rawHtotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
-		// G11: dual-link WM uses the canonical full-width pair
-		// (2880, mode clock) everywhere; donor path htotal and
+		// G15: dual-link WM uses the canonical logical-pipe pair
+		// (4060, mode clock) everywhere; donor path htotal and
 		// adjustPixelClock semantics are unknown for this panel and
 		// would silently fork plan/linetime/latch. Raw stays in
 		// inputs[20] so diag shows the donor value beside canonical.
@@ -10937,11 +10943,13 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(dualWM && !cursor &&
 			   p.status==Display13WM::Status::Complete) {
-				// G14 evidence only: 4060 shadow plan with
+				// G15 evidence only: 2880 shadow plan with
 				// identical inputs, plus the read-only
 				// 0x45270/0x4438C/DDB snapshot. The adopted
-				// 2880 canonical plan above is unchanged.
-				const auto shadow=Display13WM::plan(width,4060,pixel,
+				// 4060 canonical plan above is what WM setup,
+				// PipeWMSetup linetime and latch all consume;
+				// the shadow keeps one A/B diag round.
+				const auto shadow=Display13WM::plan(width,2880,pixel,
 					range.end-range.start,c.latency,
 					(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),
 					yTiled,((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
@@ -11024,7 +11032,7 @@ void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject 
 		// true excludes the primary plane's extra downscale multiplier, as in
 		// the original pipe calculation (distinct from plane WM computation).
 		auto crtc=params ? params : reinterpret_cast<uint8_t *>(path)+0x128;
-		// G11 dual-link canonical pair (see adlnWMSetup). This entry can
+		// G15 dual-link canonical pair (see adlnWMSetup). This entry can
 		// run before binding completes, so identity is the config record
 		// (config[0]==0) plus pipe field 0, not a Complete binding.
 		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,

@@ -84,7 +84,7 @@ struct XE {
 
  bool display13FBDBUFHooksReady=true,display13FBWatermarkHooksReady=true;struct {unsigned dsi=0;operator unsigned()const{return 0x78;}}adlnOutputWiring;void *adlnPlatform{};
  struct {unsigned transport{};struct{unsigned clockKHz{};}mode;
-  unsigned wmHtotal()const{return transport==1?2880U:0U;}}dsiProfile;
+  unsigned wmHtotal()const{return transport==1?4060U:0U;}}dsiProfile;
  bool dsiStopAttempted=false;
  uintptr_t adlnAdjustPixelClock=0;
  static bool dsiSharedWriterStopped(IOService*,unsigned);
@@ -206,7 +206,7 @@ int main(){
   if(fault==5)badBinding=true;
   XE::adlnSetupDBUFPipe(c.controller,(IOService*)fb[0],0,false);assert(c.dbuf.faulted);
  }
- // G11 dual-link PipeWMSetup: canonical (2880,397.55MHz) -> linetime 58
+ // G15 dual-link PipeWMSetup: canonical (4060,397.55MHz) -> linetime 82
  // in crtc+0x84, adjust bypassed (null would crash). External config
  // record keeps donor htotal/adjust even with transport=1.
  {Map map;setup(map);auto &c=display13FBPower;
@@ -225,7 +225,7 @@ int main(){
   XE::wrapAlderLakeNPipeWMSetup(c.controller,(IOService*)fb[0],(OSObject*)paths[0],nullptr);
   IORecursiveLockUnlock(&frameMutex);
   assert(!c.watermarkFaulted);
-  assert(Display13FBMemory::field<uint32_t>(paths[0],0x128+0x84)==58);
+  assert(Display13FBMemory::field<uint32_t>(paths[0],0x128+0x84)==82);
   lifecycleTarget=false;}
  assert(!ownerDepth&&!fbDepth);puts("production DBUF setup: deferred retirement and failure guards passed");
 }
