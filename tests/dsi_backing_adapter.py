@@ -56,7 +56,7 @@ struct OSObject {
 };
 using IOService=OSObject;using IOMemoryDescriptor=OSObject;
 #define OSDynamicCast(T,p) static_cast<T *>(p)
-uint64_t receipt[16]{};
+uint64_t receipt[18]{};
 struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry root;return &root;}
  void setProperty(const char *name,const void *p,unsigned n){assert(!strcmp(name,"WEXDSIBackingTrial") && n==sizeof(receipt));memcpy(receipt,p,n);}};
 OSObject nativeMapping,nativeMemory,nativeDescriptor;
@@ -70,7 +70,7 @@ struct Map {uintptr_t getVirtualAddress(){return 1;}uint64_t getLength(){return 
 struct {IOLock *lock;IOService *controller;Map *map;unsigned dsiNativeWriters=0;bool memoryFaulted=false,clockFaulted=false;}display13FBPower;
 struct {uint32_t sharedPoolPrefix=0x6192000;}display13FBGTT;
 XELPMemory::Layout xelpMemory=XELPMemory::decode(0x03C1,0x7A800001,0);
-bool binding=true,source=true,available=true,badPTE=false,failAllocate=false,failFree=false,dropMap=false,changePipe=false,detachAfterAllocate=false;
+bool binding=true,source=true,available=true,badPTE=false,failAllocate=false,failFree=false,dropMap=false,changePipe=false,detachAfterAllocate=false,armOnSwitch=false;
 OSObject *nativePipe=nullptr,*alternatePipe=nullptr;
 uintptr_t display13FBExpectedOwner(IOService *controller){return field<uintptr_t>(controller,0xC0);}
 bool adlnSharedBinding(void *controller,void *owner){return binding && controller==display13FBPower.controller && field<void*>(controller,0xC0)==owner;}
@@ -103,10 +103,10 @@ struct XE {
  static uint32_t wrapDSIBackingFree(OSObject*,void*,uint32_t);
  bool initializeDSINativeBacking();Session dsiSession;
  bool publishDSINativeBacking(){assert(gpuDepth==1 && fbDepth && !ownerDepth);return true;}
- bool switchDSINativeSurface(){assert(gpuDepth==1 && fbDepth && !ownerDepth);return true;}
+ bool switchDSINativeSurface(){assert(gpuDepth==1 && fbDepth && !ownerDepth);if(armOnSwitch)dsiPendingBacking.armed=true;return true;}
  bool probeDSIModeGeometry(IOService*){assert(fbDepth && !ownerDepth && !gpuDepth);return true;}
  bool prepareDSINativeBacking(IOService*);bool validateDSINativeBacking();bool discardDSINativeBacking(IOService*);
- void probeDSINativeBacking(IOService*);bool dsiBackingAttempted=false;uint32_t dsiBackingStage=0;
+ void probeDSINativeBacking(IOService*);bool dsiBackingAttempted=false;uint32_t dsiBackingStage=0,dsiBackingAttempts=0;
 }*callbackXE;
 uint32_t OSObject::callPlatformFunction(const char *name,bool wait,void *record,void *index,void *flags,void *extra){
  assert(fbDepth && !ownerDepth && !gpuDepth && !wait && !extra && *static_cast<uint32_t*>(index)==0);
@@ -120,7 +120,7 @@ struct Case {
  IOService fb,owner,controller,machine,pipe,other;IOLock lock;IORecursiveLock fbLock;Map map;XE xe;
  Case(){
   assert(!dsiPendingBacking.framebuffer && !buffers && !cpuMaps);failCPUMap=false;put(&nativeMemory,0xD0,&nativeDescriptor);callbackXE=&xe;modeFB=&fb;nativePipe=&pipe;alternatePipe=&other;
-  binding=source=available=true;badPTE=failAllocate=failFree=dropMap=changePipe=detachAfterAllocate=false;thread=1;
+  binding=source=available=true;badPTE=failAllocate=failFree=dropMap=changePipe=detachAfterAllocate=armOnSwitch=false;thread=1;
   display13FBPower={&lock,&controller,&map};display13FBGTT.sharedPoolPrefix=0x6192000;
   xe.dsiProfile.status=ProfileStatus::Valid;xe.dsiProfile.mode={135255,1080,46,22,2,1920,82,40,2,86,154};
   owner.size=0x1600;machine.kind="IGAccelDisplayMachine";pipe.kind="IGAccelDisplayPipe";
@@ -141,14 +141,22 @@ int main(){
   c.discard();assert(!dsiPendingBacking.initialized);}
 
  {Case c;const auto a=allocCalls,f=freeCalls;DSIModeScope scope(&c.fb);
-  available=false;c.xe.probeDSINativeBacking(&c.fb);assert(!c.xe.dsiBackingAttempted && allocCalls==a && receipt[2]==1);
+  available=false;c.xe.probeDSINativeBacking(&c.fb);assert(!c.xe.dsiBackingAttempted && allocCalls==a && receipt[2]==1 && receipt[16]==1 && receipt[17]==1);
   available=true;c.xe.probeDSINativeBacking(&c.fb);
-  assert(c.xe.dsiBackingAttempted && allocCalls==a+1 && freeCalls==f+1 && !dsiPendingTarget(&c.fb));
-  assert(receipt[1]==3 && receipt[2]==6 && receipt[3] && receipt[11]==2040 && receipt[13] && !receipt[14]);
-  c.xe.probeDSINativeBacking(&c.fb);assert(allocCalls==a+1 && freeCalls==f+1);
+  // G12: never-armed pending discarded cleanly re-arms the probe.
+  assert(!c.xe.dsiBackingAttempted && allocCalls==a+1 && freeCalls==f+1 && !dsiPendingTarget(&c.fb));
+  assert(receipt[1]==3 && receipt[2]==6 && receipt[3] && receipt[11]==2040 && receipt[13] && !receipt[14] && receipt[16]==1 && receipt[17]==2);
+  c.xe.probeDSINativeBacking(&c.fb);assert(allocCalls==a+2 && freeCalls==f+2 && receipt[17]==3);
   assert(!field<uintptr_t>(&c.fb,0x4348));}
+ {Case c;armOnSwitch=true;const auto a=allocCalls,f=freeCalls;{DSIModeScope scope(&c.fb);
+  c.xe.probeDSINativeBacking(&c.fb);
+  // Armed backing stays one-shot: retained, no discard, no retry.
+  assert(c.xe.dsiBackingAttempted && dsiPendingTarget(&c.fb) && dsiPendingBacking.armed);
+  assert(receipt[14] && !receipt[13] && !receipt[16] && freeCalls==f);
+  c.xe.probeDSINativeBacking(&c.fb);assert(allocCalls==a+1 && freeCalls==f);}
+  dsiPendingBacking.armed=false;c.discard();}
  {Case c;failFree=true;const auto a=allocCalls;{DSIModeScope scope(&c.fb);c.xe.probeDSINativeBacking(&c.fb);
-  assert(c.xe.dsiBackingAttempted && receipt[14] && receipt[15] && !receipt[13]);
+  assert(c.xe.dsiBackingAttempted && receipt[14] && receipt[15] && !receipt[13] && !receipt[16]);
   c.xe.probeDSINativeBacking(&c.fb);assert(allocCalls==a+1);}
   failFree=false;c.discard();}
 

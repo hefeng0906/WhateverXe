@@ -486,5 +486,35 @@ int main() {
      assert(!quiescent(a,state,128,0));}
     {IO b;State state;b.r[0x70008]=0;assert(quiescent(b,state,32,0));
      for(auto reg:b.reads)assert(reg!=0x64000);}
+    // G12 storm mask: below threshold collect is unchanged; at the
+    // cumulative threshold only underrun+DSB-error sources mask,
+    // vblank/flip and DSB program completion stay live, and a later
+    // enable accepts (and preserves) the masked state.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     s.underruns[0]=StormThreshold-2;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<21;
+     auto e=collect(io,s);assert(e.pipe==64 && s.underruns[0]==StormThreshold-1);
+     assert(!s.stormMasked && (io.r[PipeIIR(0)+4]&StormBits)==StormBits);
+     io.r[PipeIIR(0)]=1|8|(1U<<21);
+     e=collect(io,s);assert(e.pipe==(1|8|64) && s.underruns[0]==StormThreshold);
+     assert(s.stormMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)-4]&StormBits)==StormBits);
+     assert((io.r[PipeIIR(0)+4]&9)==9 && !(io.r[PipeIIR(0)-4]&9)); // vblank+flip live
+     for(unsigned d=0;d<3;++d)assert((io.r[DSBInterrupt(0,d)]&0xF0000)==0x10000);
+     // Masked underrun is no longer delivered or counted; vblank is.
+     io.r[PipeIIR(0)]=1|(1U<<21);e=collect(io,s);
+     assert(e.pipe==1 && s.underruns[0]==StormThreshold);
+     // Disable/enable preserves the mask instead of resurrecting it.
+     assert(disable(io,s)==Status::Complete);
+     assert(enable(io,s)==Status::Complete && s.stormMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);
+     for(unsigned d=0;d<3;++d)assert((io.r[DSBInterrupt(0,d)]&0xF0000)==0x10000);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // DSB errors count toward the same per-pipe threshold.
+     s.dsbErrors[0]=StormThreshold-1;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<13;io.r[DSBInterrupt(0,0)]|=1|8;
+     auto e=collect(io,s);assert(s.dsbErrors[0]==StormThreshold && s.stormMasked==1);
+     assert((e.pipe&64) && (io.r[DSBInterrupt(0,0)]&0xF)==1); // completion status kept
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }

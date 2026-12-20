@@ -5211,7 +5211,7 @@ static void adlnIRQRecord(uint64_t (&r)[32],unsigned event) {
 	r[10]=s.interrupts;
 	for(unsigned p=0;p<3;++p) {r[11+p]=s.vblanks[p];r[14+p]=s.flips[p];r[17+p]=s.underruns[p];r[20+p]=s.dsbErrors[p];r[23+p]=s.raw[p];}
 	r[26]=s.lastPCH;r[27]=s.lastDDI;r[28]=reinterpret_cast<uintptr_t>(c.controller);
-	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(c.softwareHandlers)<<32);
+	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(s.stormMasked)<<16)|(uint64_t(c.softwareHandlers)<<32);
 }
 
 

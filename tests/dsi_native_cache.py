@@ -5,7 +5,7 @@ from production_source import read_source
 import hashlib,re,subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[1]
 s=read_source(root/'WhateverXe/kern_xe.cpp')
-names=['updateDSIBootCache','wrapDSIUpdateCache','wrapDSIGetCRTC']
+names=['publishDSIUpdateCacheReceipt','updateDSIBootCache','wrapDSIUpdateCache','wrapDSIGetCRTC']
 functions='\n'.join(re.search(r'(?:bool|void) XE::'+n+r'\([^;{]*\{.*?\n\}',s,re.S)[0] for n in names)
 functions=re.search(r'static bool dsiCachePath\([^;{]*\{.*?\n\}',s,re.S)[0]+'\n'+functions
 binding=re.search(r'static TGLFBBinding::Readout adlnInspectPathBinding\([^;{]*\{.*?\n\}',s,re.S)[0]
@@ -48,7 +48,8 @@ struct IOLock{};struct IORecursiveLock{};
 void IOLockLock(IOLock*){assert(level==0 || level==1);level+=2;}void IOLockUnlock(IOLock*){assert(level>=2);level-=2;}
 void adlnFault(bool &flag,unsigned){assert(level>=2);flag=true;++faults;}
 struct DSIModeScope {IORecursiveLock *lock;explicit DSIModeScope(IOService *fb):lock(Display13FBMemory::field<IORecursiveLock*>(fb,0x4220)){assert(level==0);if(lock)level=1;}
- ~DSIModeScope(){assert(level==(lock?1U:0U));level=0;}};
+ ~DSIModeScope(){release();}
+ void release(){if(lock){assert(level==1);level=0;lock=nullptr;}}};
 struct Display13FBBootIO {IO *map;bool readable(uint32_t r){return map && map->readable(r);}uint32_t read(uint32_t r){return map->read(r);}};
 struct {IOLock *lock;IOService *controller;OSObject *access,*dsiPort;IO *map;
  Display13Transcoder::Bindings transcoders;Readout bootDSI;Display13Power::NativeBridge bridge;
@@ -61,22 +62,23 @@ void originalCache(IOService*,IOService*,OSObject*){++nativeCache;}
 void originalCRTC(IOService*,IOService*,OSObject*){++nativeCRTC;}
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 bool publishedBacking=false;bool dsiPublishedTarget(IOService*){return publishedBacking;}
-unsigned publishCalls=0,publishMask=0;
+unsigned propertyWrites=0;
+struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry root;return &root;}
+ // G12: publication must run with c.lock and the DSIModeScope level dropped.
+ void setProperty(const char*,const void*,unsigned n){assert(level==0 && n==112*8);++propertyWrites;}};
 struct XE {
  bool dsiCacheHooksReady=true,dsiResourcesReady=true;IOService *adlnTopologyController;
  struct {uint32_t transport=0;} dsiProfile;
  uint64_t dsiUpdateCacheReceipt[112]{},dsiUpdateCacheFirstFail[112]{},dsiUpdateCacheHardFail[112]{};
  uint64_t dsiUpdateCacheCalls=0,dsiUpdateCacheFailures=0,dsiUpdateCacheSuccesses=0,
   dsiUpdateCacheSoft=0,dsiUpdateCacheHard=0,dsiUpdateCacheFirstFailCall=0,
-  dsiUpdateCacheFirstHardCall=0,dsiUpdateCacheFirstSuccessCall=0,
-  dsiUpdateCachePublishedSignature=0;
- bool dsiUpdateCacheEverSucceeded=false,dsiUpdateCachePublished=false;
+  dsiUpdateCacheFirstHardCall=0,dsiUpdateCacheFirstSuccessCall=0;
+ bool dsiUpdateCacheEverSucceeded=false;
  uint32_t dsiUpdateCacheClass=0;volatile uint32_t dsiUpdateCacheReceiptLock=0;
  uint64_t dsiUpdateCachePublish[3][112]{};volatile uint32_t dsiUpdateCachePublishLock=0;
  uint64_t dsiUpdateCacheScratch[112]{};
  NativeCache::Detail dsiUpdateCacheDetail;NativeCache::View dsiUpdateCacheView;
- void publishDSIUpdateCacheReceipt(unsigned mask){
-  assert(level<=1);++publishCalls;publishMask|=mask;}
+ void publishDSIUpdateCacheReceipt(unsigned mask);
  Display13OutputWiring adlnOutputWiring;alignas(8) uint8_t adlnPlatform[0x1C0]{};
  uintptr_t orgDSICache[2]{reinterpret_cast<uintptr_t>(originalCache),reinterpret_cast<uintptr_t>(originalCRTC)};Boot dsiBoot;
  bool updateDSIBootCache(IOService *,IOService *,OSObject *);
@@ -118,7 +120,7 @@ int main(){
  assert(xe.dsiUpdateCacheReceipt[4]==22 && xe.dsiUpdateCacheReceipt[5]==2);
  assert(xe.dsiUpdateCacheFirstFail[4]==22 && xe.dsiUpdateCacheFirstFail[1]==1);
  xe.dsiResourcesReady=false;unchanged();xe.dsiResourcesReady=true;
- assert(xe.dsiUpdateCacheReceipt[4]==4 && xe.dsiUpdateCacheReceipt[55]&8);
+ assert(xe.dsiUpdateCacheReceipt[4]==4 && (xe.dsiUpdateCacheReceipt[55]&(1<<5)) && !(xe.dsiUpdateCacheReceipt[55]&(3<<3))); // G12 capture skipped on bound failure
  assert(xe.dsiUpdateCacheFirstFail[4]==22); // frozen root cause
  put(&path,0x34,0x64000U);unchanged();put(&path,0x34,0x4A480U);
  put(&plane,0x9C,0x70184U);unchanged();put(&plane,0x9C,0x701CCU);
@@ -180,8 +182,57 @@ int main(){
  assert(!xe.updateDSIBootCache(&controller,&fb,&path));
  assert(!(xe.dsiUpdateCacheReceipt[40]&1) && xe.dsiUpdateCacheReceipt[5]==1);
  put(&path,0x32C8,&plane);
- assert(publishCalls>0 && (publishMask&1) && (publishMask&2) && (publishMask&4));
+ assert(propertyWrites>0);
  assert(io.writes.empty() && !level);for(auto reg:io.reads)assert(reg<0xC7200 || reg>0xC8258);
+ // G12 publish isolation: logarithmic throttle, trylock drops, mask 0.
+ xe.dsiProfile.transport=1;xe.dsiResourcesReady=false;c.memoryFaulted=false;
+ xe.dsiUpdateCacheCalls=xe.dsiUpdateCacheFailures=xe.dsiUpdateCacheSuccesses=0;
+ xe.dsiUpdateCacheSoft=xe.dsiUpdateCacheHard=0;
+ xe.dsiUpdateCacheFirstFailCall=xe.dsiUpdateCacheFirstHardCall=0;
+ xe.dsiUpdateCacheFirstSuccessCall=0;xe.dsiUpdateCacheEverSucceeded=false;
+ const unsigned expectWrites[10]={2,1,0,1,0,0,0,1,0,0}; // calls 1..10
+ for(unsigned i=0;i<10;++i){const unsigned before=propertyWrites;
+  assert(!xe.updateDSIBootCache(&controller,&fb,&path));
+  assert(propertyWrites-before==expectWrites[i]);}
+ assert(xe.dsiUpdateCacheReceipt[4]==4 && (xe.dsiUpdateCacheReceipt[55]&(1<<5)));
+ // Commit trylock contention: copy/publish dropped, counters/class intact.
+ xe.dsiUpdateCacheReceipt[1]=777;xe.dsiUpdateCacheReceiptLock=1;
+ {const unsigned before=propertyWrites;
+  assert(!xe.updateDSIBootCache(&controller,&fb,&path));
+  assert(propertyWrites==before && xe.dsiUpdateCacheReceipt[1]==777);}
+ assert(xe.dsiUpdateCacheCalls==11 && xe.dsiUpdateCacheFailures==11 &&
+  xe.dsiUpdateCacheClass==1);
+ xe.dsiUpdateCacheReceiptLock=0;
+ // Publish trylocks: contended publish/receipt locks drop, never spin.
+ xe.dsiUpdateCachePublishLock=1;
+ {const unsigned before=propertyWrites;xe.publishDSIUpdateCacheReceipt(1);
+  assert(propertyWrites==before && xe.dsiUpdateCachePublishLock==1);}
+ xe.dsiUpdateCachePublishLock=0;xe.dsiUpdateCacheReceiptLock=1;
+ {const unsigned before=propertyWrites;xe.publishDSIUpdateCacheReceipt(7);
+  assert(propertyWrites==before && !xe.dsiUpdateCachePublishLock);}
+ xe.dsiUpdateCacheReceiptLock=0;
+ // mask==0: no lock, no staging copy, no registry write.
+ xe.dsiUpdateCachePublish[0][0]=999;
+ {const unsigned before=propertyWrites;xe.publishDSIUpdateCacheReceipt(0);
+  assert(propertyWrites==before && xe.dsiUpdateCachePublish[0][0]==999 &&
+   !xe.dsiUpdateCachePublishLock && !xe.dsiUpdateCacheReceiptLock);}
+ // First success publishes even off a power of two; the next success not.
+ xe.dsiResourcesReady=true;xe.dsiUpdateCacheCalls=10;
+ xe.dsiUpdateCacheFirstSuccessCall=0;xe.dsiUpdateCacheEverSucceeded=false;
+ {const unsigned before=propertyWrites;
+  assert(xe.updateDSIBootCache(&controller,&fb,&path));
+  assert(propertyWrites-before==1 && (xe.dsiUpdateCacheReceipt[55]&(1<<4)));}
+ {const unsigned before=propertyWrites;
+  assert(xe.updateDSIBootCache(&controller,&fb,&path));
+  assert(propertyWrites==before);}
+ // First hard failure publishes (last+hard) off a power of two.
+ xe.dsiProfile.transport=0;xe.dsiResourcesReady=false;
+ xe.dsiUpdateCacheCalls=20;xe.dsiUpdateCacheFirstHardCall=0;
+ xe.dsiUpdateCacheEverSucceeded=false;
+ {const unsigned before=propertyWrites;
+  assert(!xe.updateDSIBootCache(&controller,&fb,&path));
+  assert(propertyWrites-before==2 && xe.dsiUpdateCacheClass==2);}
+ xe.dsiProfile.transport=1;xe.dsiResourcesReady=true;
  puts("PASS production DSI cache: native object binding, split timing/pipe fields, coherent snapshots, no partial publication, no PWM, failure latch and external fallback");
 }
 '''.replace('IO_FIXTURE',io).replace('BINDING',binding).replace('FUNCTIONS',functions)

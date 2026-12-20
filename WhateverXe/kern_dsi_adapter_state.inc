@@ -81,7 +81,10 @@ struct DSIModeScope {
     explicit DSIModeScope(IOService *fb):lock(Display13FBMemory::field<IORecursiveLock *>(fb,0x4220)) {
         if(lock)IORecursiveLockLock(lock);
     }
-    ~DSIModeScope(){if(lock)IORecursiveLockUnlock(lock);}
+    ~DSIModeScope(){release();}
+    // G12: explicit early release so diagnostic publication can run
+    // after this scope's recursive level is dropped, not inside it.
+    void release(){if(lock){IORecursiveLockUnlock(lock);lock=nullptr;}}
 };
 static bool dsiModeCoherent(IOService *fb) {
     const auto &o=dsiFixedMode;

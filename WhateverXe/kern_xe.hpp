@@ -210,8 +210,8 @@ private:
     uint64_t dsiUpdateCacheCalls {},dsiUpdateCacheFailures {},
         dsiUpdateCacheSuccesses {},dsiUpdateCacheSoft {},dsiUpdateCacheHard {},
         dsiUpdateCacheFirstFailCall {},dsiUpdateCacheFirstHardCall {},
-        dsiUpdateCacheFirstSuccessCall {},dsiUpdateCachePublishedSignature {};
-    bool dsiUpdateCacheEverSucceeded {},dsiUpdateCachePublished {};
+        dsiUpdateCacheFirstSuccessCall {};
+    bool dsiUpdateCacheEverSucceeded {};
     uint32_t dsiUpdateCacheClass {}; // 0 ok 1 soft 2 hard 3 already-faulted
     volatile uint32_t dsiUpdateCacheReceiptLock {};
     // Publish staging and capture scratch live in members, not on the
@@ -404,7 +404,7 @@ private:
     bool discardDSINativeBacking(IOService *);
     void probeDSINativeBacking(IOService *);
     bool dsiBackingAttempted {};
-    uint32_t dsiBackingStage {};
+    uint32_t dsiBackingStage {},dsiBackingAttempts {};
     static uint32_t wrapDSIBackingAllocate(OSObject *,void *,uint32_t);
     static uint32_t wrapDSIBackingFree(OSObject *,void *,uint32_t);
 

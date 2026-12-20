@@ -17,14 +17,24 @@ void XE::publishDSIBindReceipt() {
 // cannot overwrite staging mid-read (mask bit0 last, bit1
 // first-failure, bit2 hard-failure). Commit never takes the publish
 // lock, so this cannot deadlock against the receipt lock.
+// G12 publish isolation: both spinlocks are single trylocks. A
+// contended or reentrant publish is dropped, never spun on: this
+// diagnostic must not livelock the mode path it observes, and
+// setProperty under a held publish flag can then only block other
+// publishers into dropping, not into spinning. mask==0 returns
+// before touching any lock or staging. Callers publish only after
+// releasing c.lock and their DSIModeScope level.
 void XE::publishDSIUpdateCacheReceipt(unsigned mask) {
     static const char *names[3]={"WEXDSIUpdateCacheReceipt",
         "WEXDSIUpdateCacheFirstFailure","WEXDSIUpdateCacheHardFailure"};
-    while(__sync_lock_test_and_set(&dsiUpdateCachePublishLock,1)) {}
-    while(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {}
-    memcpy(dsiUpdateCachePublish[0],dsiUpdateCacheReceipt,sizeof(dsiUpdateCachePublish[0]));
-    memcpy(dsiUpdateCachePublish[1],dsiUpdateCacheFirstFail,sizeof(dsiUpdateCachePublish[1]));
-    memcpy(dsiUpdateCachePublish[2],dsiUpdateCacheHardFail,sizeof(dsiUpdateCachePublish[2]));
+    if(!mask)return;
+    if(__sync_lock_test_and_set(&dsiUpdateCachePublishLock,1))return;
+    if(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {
+        __sync_lock_release(&dsiUpdateCachePublishLock);return;
+    }
+    if(mask&1)memcpy(dsiUpdateCachePublish[0],dsiUpdateCacheReceipt,sizeof(dsiUpdateCachePublish[0]));
+    if(mask&2)memcpy(dsiUpdateCachePublish[1],dsiUpdateCacheFirstFail,sizeof(dsiUpdateCachePublish[1]));
+    if(mask&4)memcpy(dsiUpdateCachePublish[2],dsiUpdateCacheHardFail,sizeof(dsiUpdateCachePublish[2]));
     __sync_lock_release(&dsiUpdateCacheReceiptLock);
     for(unsigned i=0;i<3;++i)if(mask&(1U<<i))
         IORegistryEntry::getRegistryRoot()->setProperty(names[i],
@@ -150,7 +160,8 @@ bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_ad
 // [38]htotal|vtotal<<32 [39]size|surface<<32 [40]plane bits|size<<8
 // [41..46]plane addr expected<<32|observed [47]addrMask|result<<8|firstBad<<16
 // [48]scaler bits|size<<8 [49..52]scaler fields [53]shapeMask|scale<<32
-// [54]captureEntry [55]aOk|bOk<<1|memcmp<<2|ok<<3 [56..57]wordFail A/B
+// [54]captureEntry [55]aOk|bOk<<1|memcmp<<2|ok<<3|evaluated<<4|skippedBound<<5
+// [56..57]wordFail A/B
 // [58..59]exactMask A/B [60..73]exact expected<<32|observed
 // [74..81]unchanged x4 (kind|sub<<8|reg<<32, expected<<32|observed)
 // [82]diffMask [83]firstDiff|B<<32 [84..94]view A [95..105]view B
@@ -165,6 +176,14 @@ bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_ad
 // 3 already-faulted. Soft applies only to transport==1 before the
 // first success and before bootAdopted; adopt re-checks independently
 // and latches on its own failure, so soft never admits accepted.
+// G12: version 2. Capture is evaluated only when bound passes (a
+// bound failure already names the stop; the full capture under
+// ModeLock+c.lock was pure cost there), marked in [55] bits 4/5.
+// Publication is logarithmic: call number a power of two, first
+// failure, first hard failure or first success only; no signature
+// jitter and no 16-call heartbeat can make it per-call. Commit and
+// publish spinlocks are single trylocks that drop the diagnostic
+// copy/publish under contention; counters and class are unaffected.
 bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) {
     auto &c=display13FBPower;
     // Member scratch, not a 112-word stack array (frame budget).
@@ -178,7 +197,7 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
     const uint64_t csFb=classSize(fb),csController=classSize(controller),
         csPath=classSize(path);
     const auto initScratch=[&](uint64_t entryField) {
-        memset(r,0,sizeof(r));r[0]=1;r[6]=2;r[16]=entryField;
+        memset(r,0,sizeof(r));r[0]=2;r[6]=2;r[16]=entryField;
         r[7]=dsiProfile.transport|(uint64_t(everOkBefore)<<16)|
             (uint64_t(adoptedBefore)<<24);
         r[15]=c.memoryFaulted|(uint64_t(c.clockFaulted)<<1)|
@@ -210,8 +229,11 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         r[14]=dsiUpdateCacheFirstSuccessCall;
         r[107]=firstFail|(r[3]<<8)|(r[6]<<16)|(uint64_t(ready)<<24)|(uint64_t(cls)<<32);
         dsiUpdateCacheClass=cls;
+        // G12: single trylock. On contention skip every receipt copy
+        // and return mask 0 (publishing would expose stale words);
+        // counters/class above already carry the decision semantics.
+        if(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1))return 0;
         unsigned mask=0;
-        while(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {}
         memcpy(dsiUpdateCacheReceipt,r,sizeof(r));
         if(!ready && dsiUpdateCacheFirstFailCall==r[1]) {
             memcpy(dsiUpdateCacheFirstFail,r,sizeof(r));mask|=2;
@@ -219,11 +241,9 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         if(cls==2 && dsiUpdateCacheFirstHardCall==r[1]) {
             memcpy(dsiUpdateCacheHardFail,r,sizeof(r));mask|=4;
         }
-        if(!dsiUpdateCachePublished || r[107]!=dsiUpdateCachePublishedSignature ||
-           !(r[1]%16) || (ready && dsiUpdateCacheFirstSuccessCall==r[1])) {
-            mask|=1;dsiUpdateCachePublished=true;
-            dsiUpdateCachePublishedSignature=r[107];
-        }
+        // Logarithmic publication only (see header comment).
+        if(!(r[1]&(r[1]-1)) || mask ||
+           (ready && dsiUpdateCacheFirstSuccessCall==r[1]))mask|=1;
         __sync_lock_release(&dsiUpdateCacheReceiptLock);
         return mask;
     };
@@ -240,6 +260,9 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         }
     };
     if(entryFail) {
+        // G12 choice: keep the entry receipt (it can be the frozen
+        // first failure) under the same trylock/log-throttle rules;
+        // neither entry path holds a DSIModeScope level here.
         if(!c.lock) {
             __sync_add_and_fetch(&dsiUpdateCacheCalls,1);
             dsiUpdateCacheClass=dsiProfile.transport==1?1:2;
@@ -375,21 +398,28 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         (classSize(scaler)<<8);
     for(unsigned i=0;i<4;++i)r[49+i]=scalerFields[i];
     r[53]=shapeMask|(uint64_t(scaleChosen)<<32);
-    // Capture is evaluated read-only whenever the map exists, even if
-    // bound/shape already failed, so one cold boot locates every layer.
-    // Member scratch (c.lock held here) keeps Detail/View off the stack.
+    // G12: capture is evaluated only when bound passes. A bound
+    // failure already names the stop (firstFail keeps bound
+    // precedence), and the full two-snapshot capture under
+    // ModeLock+c.lock was pure cost on that path. Shape above stays
+    // evaluated (cheap object fields). [55] bit4/bit5 mark
+    // evaluated vs skipped-for-bound so a zeroed detail is never
+    // misread as a capture failure. Member scratch (c.lock held
+    // here) keeps Detail/View off the stack.
     auto &view=dsiUpdateCacheView;view={};
     auto &detail=dsiUpdateCacheDetail;detail={};
     const bool active=dsiPublishedTarget(fb);
     r[6]=active?1:0;
     bool captureOk=false;
-    if(c.map)captureOk=XELP::DSI::NativeCache::readDetail(io,dsiBoot,
+    const bool captureEvaluated=bound && c.map;
+    if(captureEvaluated)captureOk=XELP::DSI::NativeCache::readDetail(io,dsiBoot,
         active?nullptr:&xelpMemory,scaleChosen,view,active,&detail);
     r[54]=detail.entryOk|(uint64_t(dsiBoot.source.identity.pipe)<<8)|
         (uint64_t(!scaleChosen || scaleChosen==0x68180 || scaleChosen==0x68280)<<16)|
         (uint64_t(c.map!=nullptr)<<24);
     r[55]=detail.aOk|(uint64_t(detail.bOk)<<1)|(uint64_t(detail.memcmpEq)<<2)|
-        (uint64_t(captureOk)<<3);
+        (uint64_t(captureOk)<<3)|(uint64_t(captureEvaluated)<<4)|
+        (uint64_t(!bound)<<5);
     r[56]=detail.wordFail[0];r[57]=detail.wordFail[1];
     r[58]=detail.exactMask[0];r[59]=detail.exactMask[1];
     for(unsigned i=0;i<14;++i)
@@ -437,7 +467,11 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
     r[3]=ready?4:!bound?1:!addresses?2:3;
     const auto mask=commit(ready,firstFail,
         classify(firstFail,dsiResourcesReady,c.bridge.begun));
-    IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return ready;
+    // G12: publish only after c.lock and this DSIModeScope level are
+    // both dropped (a caller-held recursive FB level, if any, is the
+    // caller's; the trylock/log throttle bound what publish can do).
+    IOLockUnlock(c.lock);scope.release();
+    publishDSIUpdateCacheReceipt(mask);return ready;
 }
 
 void XE::wrapDSIUpdateCache(IOService *controller,IOService *fb,OSObject *path) {

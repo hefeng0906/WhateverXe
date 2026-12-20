@@ -37,6 +37,9 @@ struct HandlerScopes {
 };
 constexpr uint32_t Driver=0x45404, Master=0x44200, GfxMaster=0x190010;
 constexpr uint32_t Enable=1U<<31, PipeOwned=0x8060E00D, PCHOwned=3U<<16;
+// G12: underrun (bits 21/22/31) + DSB pipe bits (13..15) are the
+// sticky-error sources; bit0 vblank and bit3 flip stay live.
+constexpr uint32_t StormBits=0x8060E000, StormThreshold=64;
 constexpr uint32_t PCHTypeC=0x3F000000, PCHCombo=7U<<16;
 constexpr uint32_t TCControl=0xC4034;
 constexpr uint32_t DDIControl=0xC4030, DDIStatus=0x33, DDIEnable=0x88;
@@ -53,9 +56,24 @@ struct State {
     uint32_t failureRegister {},failureBits {};
     uint32_t excludedPCH {},ports {3},typeC {};
     uint32_t active {},configured {},priorIER[3] {},priorIMR[3] {},priorPCHIER {},priorPCHIMR {};
+    // G12 storm mask: pipes whose underrun+DSB-error sources were
+    // masked after the cumulative threshold (see collect). Sticky
+    // across enable/restore so a re-enable cannot resurrect a storm;
+    // vblank/flip delivery is never part of the mask.
+    uint32_t stormMasked {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
 };
+inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
+    uint32_t bits=PipeOwned&~4U;
+    if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~StormBits;
+    return bits;
+}
+inline uint32_t dsbEnabledBits(const State &s,unsigned pipe) {
+    // Program-completion enable (bit16) always stays; error enables
+    // (bits17..19) drop with the storm mask.
+    return pipe<3 && (s.stormMasked&(1U<<pipe)) ? 0x10000U : 0xF0000U;
+}
 struct Events {uint32_t pipe {},aux {},hotplug {};Status status {Status::Unavailable};};
 struct ActivePipes {Status status {Status::Unavailable};uint32_t active {},allowed {};};
 inline bool powered(uint32_t wells,unsigned pipe) {
@@ -219,7 +237,7 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
     }
     s.excludedPCH=excludedPCH;
     for(unsigned p=0;p<3;++p)if(configured&(1U<<p)) {
-        const auto enabled=(active&(1U<<p)) ? (PipeOwned&~4U) : 0U;
+        const auto enabled=(active&(1U<<p)) ? pipeEnabledBits(s,p) : 0U;
         io.write(PipeIIR(p)-4,(io.read(PipeIIR(p)-4)|PipeOwned)&~enabled);
         io.write(PipeIIR(p)+4,(io.read(PipeIIR(p)+4)&~PipeOwned)|enabled);
         // Clear observed stale owned status twice, as in the native reset.
@@ -231,7 +249,7 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
             if(value==UINT32_MAX)return fail(io,s,Status::Readback);
             if(!s.begun)s.priorDSB[p][dsb]=value&0xF0000;
             // Enable Gen12/13 program/error statuses, never MTL ATS bit20.
-            io.write(reg,(value&~0xF)|0xF0000);
+            io.write(reg,(value&~0xF000FU)|dsbEnabledBits(s,p));
         }
     }
     const auto ddi=io.read(DDIControl);
@@ -250,11 +268,11 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
     const auto stale=io.read(0xC4008)&pchOwned(s);if(stale)io.write(0xC4008,stale);
     // Verify bank masks before admitting the actual PCI interrupt source.
     for(unsigned p=0;p<3;++p)if(configured&(1U<<p)) {
-        const auto expected=(active&(1U<<p)) ? (PipeOwned&~4U) : 0U;
+        const auto expected=(active&(1U<<p)) ? pipeEnabledBits(s,p) : 0U;
         if((io.read(PipeIIR(p)+4)&PipeOwned)!=expected ||
            (io.read(PipeIIR(p)-4)&PipeOwned)!=(PipeOwned&~expected))return fail(io,s,Status::Readback);
         if(active&(1U<<p))for(unsigned d=0;d<3;++d)
-            if((io.read(DSBInterrupt(p,d))&0xF0000)!=0xF0000)return fail(io,s,Status::Readback);
+            if((io.read(DSBInterrupt(p,d))&0xF0000)!=dsbEnabledBits(s,p))return fail(io,s,Status::Readback);
     }
     if((io.read(DDIControl)&ddiMask(s,8))!=ddiMask(s,8) ||
        (io.read(0xC400C)&pchOwned(s))!=pchOwned(s) || (io.read(0xC4004)&pchOwned(s)))return fail(io,s,Status::Readback);
@@ -320,17 +338,17 @@ template<class IO> Status extendActivePipes(IO &io,State &s,uint32_t allowed) {
         }
     }
     for(unsigned p=0;p<3;++p)if(added&(1U<<p)) {
-        constexpr uint32_t enabled=PipeOwned&~4U;
+        const uint32_t enabled=pipeEnabledBits(s,p);
         if(!(s.configured&(1U<<p))) {s.priorIER[p]=ier[p];s.priorIMR[p]=imr[p];}
         io.write(PipeIIR(p)-4,(imr[p]|PipeOwned)&~enabled);
         io.write(PipeIIR(p)+4,(ier[p]&~PipeOwned)|enabled);
         for(unsigned d=0;d<3;++d) {
             if(!(s.configured&(1U<<p)))s.priorDSB[p][d]=dsb[p][d]&0xF0000;
-            io.write(DSBInterrupt(p,d),(dsb[p][d]&~15U)|0xF0000); // lower pending bits are W1C: write zero.
+            io.write(DSBInterrupt(p,d),(dsb[p][d]&~0xF000FU)|dsbEnabledBits(s,p)); // lower pending bits are W1C: write zero.
         }
         if((io.read(PipeIIR(p)+4)&PipeOwned)!=enabled ||
            (io.read(PipeIIR(p)-4)&PipeOwned)!=(PipeOwned&~enabled))return fail(io,s,Status::Readback);
-        for(unsigned d=0;d<3;++d)if((io.read(DSBInterrupt(p,d))&0xF0000)!=0xF0000)return fail(io,s,Status::Readback);
+        for(unsigned d=0;d<3;++d)if((io.read(DSBInterrupt(p,d))&0xF0000)!=dsbEnabledBits(s,p))return fail(io,s,Status::Readback);
         s.configured|=1U<<p;s.active|=1U<<p;
     }
     return Status::Complete;
@@ -575,6 +593,24 @@ template<class IO> Events collect(IO &io,State &s) {
             if(errors) {++s.dsbErrors[p];e.pipe|=1U<<(6+p);io.write(reg,(value&~0xF)|errors);}
             // Program status bit0 stays for the native completion handler,
             // which clears the real path's DSB busy flag and then W1C status.
+        }
+        // G12 storm mask: sticky underrun/DSB-error sources can
+        // re-raise on every Master re-enable below. Once a pipe's
+        // cumulative error count reaches the threshold, mask only
+        // those sources (IMR set, IER clear, DSB error enables
+        // clear); vblank/flip and DSB program completion stay live.
+        // Below the threshold this block never runs and collect is
+        // byte-identical to the pre-G12 path. Master is still 0 and
+        // the caller holds the IRQ lock here.
+        if(!(s.stormMasked&(1U<<p)) &&
+           s.underruns[p]+s.dsbErrors[p]>=StormThreshold) {
+            s.stormMasked|=1U<<p;
+            io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|StormBits);
+            io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~StormBits);
+            for(unsigned dsb=0;dsb<3;++dsb) {
+                const auto reg=DSBInterrupt(p,dsb);
+                io.write(reg,(io.read(reg)&~0xF000FU)|dsbEnabledBits(s,p));
+            }
         }
     }
     if(master&(1U<<23)) {

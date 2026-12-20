@@ -512,13 +512,20 @@ bool XE::retireDSINativeBacking(IOService *fb,OSObject *path) {
 
 // The first real fixed-mode request establishes an identification surface
 // while the native FB mutex is held. Retain any armed backing until stop.
-// Backing publication shares the native allocation serializer. Do this once after allocation starts;
-// an unavailable accelerator may be retried by a later mode request. Never
+// Backing publication shares the native allocation serializer. Never
 // report a WindowServer mode before its subsequent CPU completion succeeds.
+// G12 retry: a never-armed pending backing that was discarded cleanly
+// (or never became pending) re-arms the probe for the next mode
+// request, so a downstream not-ready (e.g. clock fit) cannot leave
+// the panel permanently offline. Armed stays one-shot until stop;
+// a failed discard keeps the one-shot latch with the pending owner.
+// Receipt (WEXDSIBackingTrial, 18x uint64): [13]discard result
+// [14]pending after [15]discard failed with pending retained
+// [16]retry re-armed by this probe [17]probe attempt count.
 void XE::probeDSINativeBacking(IOService *fb) {
     if(dsiBackingAttempted)return;
-    dsiBackingAttempted=true;
-    uint64_t receipt[16] {1,1};
+    dsiBackingAttempted=true;++dsiBackingAttempts;
+    uint64_t receipt[18] {2,1};receipt[17]=dsiBackingAttempts;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
     const bool verified=prepareDSINativeBacking(fb);
     auto &o=dsiPendingBacking;
@@ -532,7 +539,10 @@ void XE::probeDSINativeBacking(IOService *fb) {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
     if(pending && !o.armed)receipt[13]=discardDSINativeBacking(fb);
     receipt[14]=dsiPendingTarget(fb);receipt[15]=pending && !o.armed && !receipt[13];receipt[1]=3;
-    if(!pending)dsiBackingAttempted=false;
+    // Re-arm only when nothing is retained: never pending, or a
+    // never-armed pending backing discarded and fully cleared.
+    if(!receipt[14] && !o.armed) {dsiBackingAttempted=false;receipt[16]=1;}
+    receipt[17]=dsiBackingAttempts;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
 }
 
