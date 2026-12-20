@@ -255,6 +255,7 @@ def main(argv=None):
     report = {'schema':2,'summary':summary,'jobs':dict(sorted(results.items()))}
     (output/'results.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(dict(summary,output=str(output)),indent=2))
+    for name in failed: print('::error::FAILED-TEST '+name)
     return int(bool(failed or required_skips))
 
 
