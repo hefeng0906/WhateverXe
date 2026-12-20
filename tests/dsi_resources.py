@@ -61,6 +61,8 @@ struct XE {
  bool display13FBIRQReady=true,dsiNativeWriterHooksReady=true,dsiResourcesReady=false;IOService *adlnTopologyController;
  Display13OutputWiring adlnOutputWiring;
  Profile dsiProfile;Boot dsiBoot;GGTTMode dsiGGTT;Backlight dsiBacklight;
+ uint64_t dsiBindReceipt[48] {};
+ void publishDSIBindReceipt(){assert(lockLevel==0);assert(dsiBindReceipt[0]==0);}
  void publishDSIBacklight(){assert(lockLevel==0);}
  bool bindDSIResources(IOService *);
 };

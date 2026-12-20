@@ -6,6 +6,11 @@ void XE::publishDSILiveGate() {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSILiveGate",dsiLiveGate,sizeof(dsiLiveGate));
 }
 
+void XE::publishDSIBindReceipt() {
+    dsiBindReceipt[0]=1;
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBindReceipt",dsiBindReceipt,sizeof(dsiBindReceipt));
+}
+
 bool XE::prepareDSIFirmware(IOService *provider) {
     ++dsiLiveGate[5];
     auto source=provider ? OSDynamicCast(OSData,provider->getProperty("TGLVBT")) : nullptr;
@@ -310,8 +315,53 @@ bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
 // Failure retains any already acquired boot power references for cleanup.
 bool XE::bindDSIResources(IOService *controller) {
     auto &c=display13FBPower;auto &clock=comboClockTransaction;auto &irq=display13FBIRQ;
-    if(!controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-       !display13FBIRQReady || !dsiNativeWriterHooksReady || !clock.lock || !c.lock)return false;
+    // G8 bind receipt (WEXDSIBindReceipt, 48x uint64). Diagnostic only:
+    // every sub-condition below is the production expression, evaluated in
+    // the original short-circuit order and recorded verbatim; recording
+    // never changes a decision and adds no register writes. Published only
+    // with no bind locks held. 2 = not evaluated (earlier term failed),
+    // 99 = section not reached.
+    // [0]=1 version [1]=calls [2]=entryFail (0 none 1 controller null
+    // 2 classSize 3 irqReady 4 writerHooks 5 clock.lock 6 c.lock)
+    // [3]=controller classSize [4]=display13FBIRQReady
+    // [5]=dsiNativeWriterHooksReady [6]=clock.lock!=0 [7]=c.lock!=0
+    // [8]=owned [9]=ownedFirstFail (0 none 1 wiring.dsi!=1 2 profile
+    // invalid 3 boot incomplete 4 c.controller!=controller
+    // 5 controller!=topology 6 clock.thread 7 dsiResourcesReady already
+    // 8 dsi0Pipe!=MAX 9 engineEnabled 10 dbuf.begun 11 memoryFaulted
+    // 12 clockFaulted 13 outputHeld 14 bootUnchanged)
+    // [10]=wiring.dsi [11]=profile.valid [12]=boot.complete
+    // [13]=c.controller==controller [14]=controller==topology
+    // [15]=clock.thread!=0 [16]=dsiResourcesReady [17]=c.dsi0Pipe
+    // [18]=engineEnabled [19]=dbuf.begun [20]=memoryFaulted
+    // [21]=clockFaulted [22]=pipeHeld [23]=ddiHeld [24]=bootUnchanged
+    // [25..28]=unchangedFailure sub/reg/expected/observed
+    // [29]=irqLock!=0 [30]=irqPreFail (99 not reached; 0 none
+    // 1 irq.controller 2 handlers 3 softwareHandlers 4 quiescing
+    // 5 admittedPipes 6 irq dsi0Pipe!=MAX 7 begun 8 enabled 9 faulted)
+    // [31]=irq.controller!=0 [32]=handlers [33]=softwareHandlers
+    // [34]=quiescing [35]=admittedPipes [36]=irq dsi0Pipe
+    // [37]=irq begun|enabled<<1|faulted<<2
+    // [38]=retain (0 not called 1 called-false 2 called-true)
+    // [39]=boot PLL identity [40]=snapshot mux[0]
+    // [41]=snapshot enable[0]|enable[1]<<32
+    // [42]=snapshot valid|selected(phy0)<<8|peers(phy0)<<16
+    // [43]=allocation binding[0..2] bytes|external-nonzero bits<<24
+    // [44]=prepareGGTT (0 not called 1 called-false 2 called-true)
+    // [45]=final ready [46]=dsiResourcesReady after
+    // [47]=stage (1 entry 2 owned 3 irq section 4 retain 5 ggtt 6 bound
+    // 7 final)
+    auto &r=dsiBindReceipt;
+    const uint64_t calls=r[1]+1;
+    for(auto &word:r)word=0;
+    r[1]=calls;r[47]=1;
+    r[22]=r[23]=r[24]=2;r[30]=99;
+    r[3]=controller ? controller->getMetaClass()->getClassSize() : 0;
+    r[4]=display13FBIRQReady;r[5]=dsiNativeWriterHooksReady;
+    r[6]=clock.lock!=nullptr;r[7]=c.lock!=nullptr;
+    r[2]=!controller?1:r[3]<0x1C20?2:!display13FBIRQReady?3:
+        !dsiNativeWriterHooksReady?4:!clock.lock?5:!c.lock?6:0;
+    if(r[2]){publishDSIBindReceipt();return false;}
     IORecursiveLockLock(clock.lock);IOLockLock(c.lock);
     struct IO : Display13FBBootIO {
         explicit IO(IOMemoryMap *map):Display13FBBootIO{map} {}
@@ -320,32 +370,83 @@ bool XE::bindDSIResources(IOService *controller) {
                 *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
         }
     } io{c.map};
-    const bool owned=adlnOutputWiring.dsi==1 && dsiProfile.valid() && dsiBoot.complete() &&
+    r[47]=2;
+    r[10]=adlnOutputWiring.dsi;r[11]=dsiProfile.valid();r[12]=dsiBoot.complete();
+    r[13]=c.controller==controller;r[14]=controller==adlnTopologyController;
+    r[15]=clock.thread!=0;r[16]=dsiResourcesReady;r[17]=c.transcoders.dsi0Pipe;
+    r[18]=c.engineEnabled;r[19]=c.dbuf.begun;
+    r[20]=c.memoryFaulted;r[21]=c.clockFaulted;
+    bool owned=adlnOutputWiring.dsi==1 && dsiProfile.valid() && dsiBoot.complete() &&
         c.controller==controller && controller==adlnTopologyController && !clock.thread &&
         !dsiResourcesReady && c.transcoders.dsi0Pipe==UINT32_MAX &&
-        !c.engineEnabled && !c.dbuf.begun && !c.memoryFaulted && !c.clockFaulted &&
-        c.bridge.outputHeld(io,0,0) && XELP::DSI::bootUnchanged(io,dsiBoot,xelpMemory);
+        !c.engineEnabled && !c.dbuf.begun && !c.memoryFaulted && !c.clockFaulted;
+    if(owned) {
+        r[22]=c.bridge.pipeHeld(io,0);r[23]=c.bridge.ddiHeld(io,0);
+        owned=r[22] && r[23];
+    }
+    if(owned) {
+        XELP::DSI::UnchangedFailure failure;
+        r[24]=XELP::DSI::bootUnchangedDetail(io,dsiBoot,xelpMemory,&failure);
+        r[25]=failure.sub;r[26]=failure.reg;
+        r[27]=failure.expected;r[28]=failure.observed;
+        owned=r[24]!=0;
+    }
+    r[8]=owned;
+    r[9]=adlnOutputWiring.dsi!=1?1:!dsiProfile.valid()?2:!dsiBoot.complete()?3:
+        c.controller!=controller?4:controller!=adlnTopologyController?5:
+        clock.thread?6:dsiResourcesReady?7:c.transcoders.dsi0Pipe!=UINT32_MAX?8:
+        c.engineEnabled?9:c.dbuf.begun?10:c.memoryFaulted?11:c.clockFaulted?12:
+        !(r[22]==1 && r[23]==1)?13:r[24]!=1?14:0;
     auto irqLock=Display13FBMemory::field<IOSimpleLock *>(controller,0x90);
+    r[29]=irqLock!=nullptr;
     bool ready=false;
     if(owned && irqLock) {
+        r[47]=3;
         XELPComboClock::ClockSnapshot snapshot;snapshot.layout=XELPComboClock::Layout::Display13;
         snapshot.mux[0]=io.read(0x164280);
         for(unsigned p=0;p<snapshot.pllCount();++p)snapshot.enable[p]=io.read(0x46010+4*p);
+        r[39]=dsiBoot.source.identity.pll;r[40]=snapshot.mux[0];
+        r[41]=uint64_t(snapshot.enable[0])|(uint64_t(snapshot.enable[1])<<32);
+        r[42]=uint64_t(snapshot.valid())|
+            (uint64_t(snapshot.selected(XELPComboClock::Port(0)))<<8)|
+            (uint64_t(snapshot.peers(XELPComboClock::Port(0)))<<16);
+        r[43]=uint64_t(clock.allocation.binding[0])|
+            (uint64_t(clock.allocation.binding[1])<<8)|
+            (uint64_t(clock.allocation.binding[2])<<16)|
+            (uint64_t(clock.allocation.external[0]!=0)<<24)|
+            (uint64_t(clock.allocation.external[1]!=0)<<25)|
+            (uint64_t(clock.allocation.external[2]!=0)<<26);
         const auto saved=IOSimpleLockLockDisableInterrupt(irqLock);
-        if(!irq.controller && !irq.handlers && !irq.softwareHandlers && !irq.quiescing &&
-           !irq.admittedPipes && irq.state.transcoders.dsi0Pipe==UINT32_MAX && !irq.state.begun && !irq.state.enabled && !irq.state.faulted &&
-           clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot)) {
-            // Native X/Y tiled scanout and every external output use GGTT.
-            // The live DSI GOP is linear, so this shared mode can be prepared
-            // without disabling its plane. Retain PLL/power on any failure.
-            if(XELP::DSI::prepareGGTT(io,dsiBoot,xelpMemory,dsiGGTT)) {
-                c.clippedDSIBootSize=dsiBoot.clipped ? dsiBoot.size : 0;
-                c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;
-                irq.state.transcoders=c.transcoders;irq.base=c.map->getVirtualAddress();irq.lock=irqLock;
-                __atomic_store_n(&irq.admittedPipes,1U,__ATOMIC_RELEASE);
-                __atomic_store_n(&irq.controller,controller,__ATOMIC_RELEASE);
-                __atomic_store_n(&dsiResourcesReady,true,__ATOMIC_RELEASE);ready=true;
-            } else adlnFault(c.memoryFaulted,__LINE__);
+        r[31]=irq.controller!=nullptr;r[32]=irq.handlers;
+        r[33]=irq.softwareHandlers;r[34]=irq.quiescing;
+        r[35]=irq.admittedPipes;r[36]=irq.state.transcoders.dsi0Pipe;
+        r[37]=uint64_t(irq.state.begun)|(uint64_t(irq.state.enabled)<<1)|
+            (uint64_t(irq.state.faulted)<<2);
+        r[30]=irq.controller?1:irq.handlers?2:irq.softwareHandlers?3:
+            irq.quiescing?4:irq.admittedPipes?5:
+            irq.state.transcoders.dsi0Pipe!=UINT32_MAX?6:irq.state.begun?7:
+            irq.state.enabled?8:irq.state.faulted?9:0;
+        if(!r[30]) {
+            r[47]=4;
+            const bool retained=clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot);
+            r[38]=retained?2:1;
+            if(retained) {
+                // Native X/Y tiled scanout and every external output use GGTT.
+                // The live DSI GOP is linear, so this shared mode can be prepared
+                // without disabling its plane. Retain PLL/power on any failure.
+                r[47]=5;
+                const bool prepared=XELP::DSI::prepareGGTT(io,dsiBoot,xelpMemory,dsiGGTT);
+                r[44]=prepared?2:1;
+                if(prepared) {
+                    c.clippedDSIBootSize=dsiBoot.clipped ? dsiBoot.size : 0;
+                    c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;
+                    irq.state.transcoders=c.transcoders;irq.base=c.map->getVirtualAddress();irq.lock=irqLock;
+                    __atomic_store_n(&irq.admittedPipes,1U,__ATOMIC_RELEASE);
+                    __atomic_store_n(&irq.controller,controller,__ATOMIC_RELEASE);
+                    __atomic_store_n(&dsiResourcesReady,true,__ATOMIC_RELEASE);ready=true;
+                    r[47]=6;
+                } else adlnFault(c.memoryFaulted,__LINE__);
+            }
         }
         IOSimpleLockUnlockEnableInterrupt(irqLock,saved);
     }
@@ -358,6 +459,7 @@ bool XE::bindDSIResources(IOService *controller) {
         prepareExternalClock=ready && current.nativeHz()!=current.nativeMaxHz();
     }
     IOLockUnlock(c.lock);IORecursiveLockUnlock(clock.lock);
+    r[45]=ready;r[46]=dsiResourcesReady;publishDSIBindReceipt();
     if(ready)dsiPublishIRQLive();
     if(ready && dsiCommandTest)ready=probeDSICommands(controller);
     if(ready && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
@@ -370,5 +472,6 @@ bool XE::bindDSIResources(IOService *controller) {
         }
         IOLockUnlock(c.lock);publishDSIBacklight();
     }
+    r[45]=ready;r[46]=dsiResourcesReady;r[47]=7;publishDSIBindReceipt();
     return ready;
 }

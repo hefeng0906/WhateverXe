@@ -194,6 +194,11 @@ private:
     // inside its stack budget (published as WEXDSIPrefixReceipt/Handoff).
     XELP::DSI::PrefixReceipt dsiPrefixReceipt;
     void publishDSILiveGate();
+    // G8 bind receipt (WEXDSIBindReceipt, 48x uint64, root property).
+    // Diagnostic only: recording a bind gate never changes its decision.
+    // Field map lives in kern_dsi_adapter_boot.inc; keep indices stable.
+    uint64_t dsiBindReceipt[48] {};
+    void publishDSIBindReceipt();
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
     bool dsiResourcesReady {};
