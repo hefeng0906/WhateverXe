@@ -232,5 +232,33 @@ int main() {
     noop(receipt,false);
     assert(!blocked && !memcmp(receiptBefore,receipt,sizeof(receipt)) &&
            !memcmp(extBefore,ext,sizeof(ext)));
+
+    // G15r trace: monotonic sequence, ring wrap, ownership only
+    // gains bits, native-returned != native success.
+    uint64_t trace[TraceWords];traceInit(trace);
+    assert(trace[0]==1 && trace[74]==~0ULL && !trace[1] && !trace[2]);
+    assert(traceMark(trace,StageA0,0)==1);
+    assert(traceMark(trace,StageA1,0,OwnNativeAllocReturned)==2);
+    // Native returned but failed: ownership bit set, result 0 kept.
+    assert(trace[2]==OwnNativeAllocReturned);
+    assert((trace[5+2]==StageA1) && !(trace[5+2]>>32));
+    assert(traceMark(trace,StageA2,7,OwnMemoryInspected)==3);
+    traceOwn(trace,OwnIRQAdmitted);
+    assert(trace[2]==(OwnNativeAllocReturned|OwnMemoryInspected|
+                      OwnIRQAdmitted));
+    assert(trace[3]==((1ULL<<StageA0)|(1ULL<<StageA1)|(1ULL<<StageA2)));
+    assert((trace[1]&0xFFFFFFFF)==StageA2 && (trace[1]>>32)==3);
+    // Wrap the 16-entry ring: lastStage/sequence stay readable and
+    // the oldest slot is deterministically overwritten.
+    for(unsigned i=0;i<20;++i)traceMark(trace,StageH0,i);
+    assert(trace[4]==23 && (trace[1]>>32)==23 &&
+           (trace[1]&0xFFFFFFFF)==StageH0);
+    // seq 17 overwrote slot 0 (seq 1, A0); seq 23 is in slot 6.
+    assert((trace[5]&0xFFFFFFFF)==StageH0 && (trace[5]>>32)==13);
+    assert((trace[5+12]&0xFFFFFFFF)==StageH0 && (trace[5+12]>>32)==19);
+    assert((trace[6+12]&0xFFFFFFFF)==23);
+    // Ownership never cleared by later marks.
+    assert(trace[2]==(OwnNativeAllocReturned|OwnMemoryInspected|
+                      OwnIRQAdmitted));
     return 0;
 }

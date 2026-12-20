@@ -43,16 +43,15 @@ struct Profile {
     Sequences sequences;
     bool valid() const {return status==ProfileStatus::Valid;}
     bool auditOnly() const {return transport==1;}
-    // G15 watermark canonical htotal: the logical pipe mode is the
-    // DTD total 4060 (2560+1500), not twice the per-link register
-    // total (2x1440=2880, inherited raw DSI semantics) and not the
-    // per-link total itself (1440 < plane width 2560, plan() WM0).
-    // G14 read the firmware PIPE_WM_LINETIME (0x45270) back as 82,
-    // which is pipeLineTime(4060,397.55MHz); 2880 would expect 58
-    // and latch-fail deterministically. Hard-coded, not mode.htotal(),
-    // because dual admission pins clock/width/height but not hblank.
-    // Single-link keeps the DTD htotal.
-    uint32_t wmHtotal() const {return transport==1 ? 4060U : mode.htotal();}
+    // G15r watermark canonical htotal stays 2880/58 this round.
+    // G14 read firmware PIPE_WM_LINETIME (0x45270)=82, matching the
+    // logical pipe domain 4060/82, but Kimi review: do not switch
+    // canonical in the same package that unlocks scanout allocate,
+    // or a hang cannot be attributed. 4060 is recorded as the
+    // shadow plan only; the five WM consumers switch together in a
+    // later round once shadow plan + actual CDCLK are in hand.
+    // Plane/source geometry (effectiveHtotal=2880) never moves.
+    uint32_t wmHtotal() const {return transport==1 ? 2880U : mode.htotal();}
 };
 // Strict initial transport subset: single DSI A, RGB888, video sync events,
 // continuous clock, LP VC0 commands and native reset/AVDD/backlight GPIOs.

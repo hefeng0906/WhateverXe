@@ -232,7 +232,22 @@ private:
     uint64_t dsiGateNoopTotal {},dsiGateBlockTotal {},
         dsiGateSharedBlockTotal {};
     volatile uint32_t dsiGateHeartbeatDone {},dsiGateHeartbeatStopped {};
+    // G15r stage trace (WEXDSIG15Trace, 80 words; layout in
+    // kern_dsi_gate.hpp). Member storage only; mark never publishes,
+    // flushDSIGateReceipt publishes it at the same lock-free points.
+    uint64_t dsiG15Trace[80] {},dsiG15TraceStaging[80] {};
     void flushDSIGateReceipt();
+    void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
+                    uint32_t ownershipAdd=0);
+    void dsiG15Own(uint32_t ownershipAdd);
+    void dsiG15Word(unsigned index,uint64_t value);
+    // Read-only CDCLK snapshot into trace slot 0 (allocate) or 1
+    // (heartbeat). Pure MMIO read + decode: deliberately not
+    // adlnClockReadout, whose failure path latches clockFaulted and
+    // overwrites c.clock -- a diagnostic must not fault the chain
+    // it observes. Caller holds no c.lock/native mutex.
+    void dsiG15CaptureClock(unsigned slot,
+                            XELP::DSI::Gate::Stage sampleStage);
     bool dsiGateDual() const {return dsiProfile.transport==1;}
     uint32_t dsiGateEffectiveLevel() const {
         return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);
@@ -260,7 +275,7 @@ private:
     // Read-only evidence capture (0x45270/0x4438C/DDB) from a caller
     // that already proved pipe0 powered; first capture wins.
     void dsiGateCaptureRegs(uintptr_t base);
-    // WM dual-canonical shadow plans (4060 adopted vs 2880 shadow):
+    // WM dual-canonical shadow plans (2880 adopted vs 4060 shadow):
     // levels/minimum/allocation margin recorded only, never used.
     void dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow);

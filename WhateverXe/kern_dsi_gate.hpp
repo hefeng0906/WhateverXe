@@ -35,8 +35,10 @@
 //       (backing switch) stay intercepted. G15 split allocation from
 //       setup: G14 proved blocking allocation aborts donor start
 //       before setupWorkLoop, so IRQ enable/adopt/heartbeat were
-//       unreachable; allocation alone is the G10-proven safe step
-//       (publishes the pipe0 memory FB identity, switches nothing).
+//       unreachable. Allocation is not side-effect free (native org,
+//       binding publish, memory FB retain, admittedPipes); G10
+//       walked it with a 15MB fallback, G15r re-proves that under
+//       veto with the WEXDSIG15Trace stage/ownership receipt.
 //   L3+ defined for the later unlock rounds; capped to L2 in G14.
 //
 // Receipt (WEXDSIGateReceipt, 16x uint64, member storage):
@@ -73,12 +75,12 @@
 //   [25]=evidence valid bits (bit0 heartbeat, bit1 regs, bit2 WM
 //        shadow, bit3 veto IRQ snapshot; the enable IRQ snapshot
 //        lives in WEXDSIIRQLive v2 words [51..58])
-//   [26..37]=WM adopted canonical 4060: htotal, linetime,
+//   [26..37]=WM adopted canonical 2880: htotal, linetime,
 //        status|allocation<<32, normal0 encoded, normal0 minimum,
 //        transition encoded, transition minimum, sagv encoded,
 //        sagv minimum, maxMinimum, allocation-maxMinimum (signed),
 //        enabled-level mask
-//   [38..49]=same for the 2880 shadow plan (record only, never used)
+//   [38..49]=same for the 4060 shadow plan (record only, never used)
 //   [50..57]=typed noop counts: cursorImage, cursorState, flip,
 //        gamma, csc, planeGamma, gammaTable, mode
 //   [58]=flipTxn entry [59]=flipTxn exit [60]=mode entry
@@ -261,10 +263,12 @@ struct Publisher {
     void abandoned() { /* dirty intentionally retained */ }
 };
 // Vblank heartbeat verdict for the enable->adopt window. The window
-// is ~120ms (~7 frames at 60Hz): >=3 delivered vblanks proves the
-// TE->vblank->IRQ chain, 0 delivered vblanks stops the level (the
-// frame counter distinguishes "frames advance, IRQ chain broken"
-// from "nothing advances"), 1-2 is ambiguous and continues.
+// is ~120ms (~7 frames at 60Hz): >=3 delivered vblanks proves pipe
+// vblank reached the counting path (it does not by itself prove
+// the panel TE source), 0 stops the level, 1-2 is ambiguous. Zero
+// vblanks must be read with rawOr/collectFailures/ProcessIRQ/DE/
+// ConfigureVBL deltas and t0/t1 masks in WEXDSIG15Trace; the frame
+// counter is auxiliary evidence only.
 enum class Heartbeat : uint32_t {
     NotRun=0,Pass=1,Ambiguous=2,StopNoVblankFrameAdvances=3,
     StopNoVblankNoFrame=4,Skipped=5
@@ -279,6 +283,70 @@ constexpr Heartbeat heartbeatVerdict(uint64_t deltaVblanks,
 constexpr bool heartbeatStops(Heartbeat verdict) {
     return verdict==Heartbeat::StopNoVblankFrameAdvances ||
            verdict==Heartbeat::StopNoVblankNoFrame;
+}
+
+// G15r stage trace (WEXDSIG15Trace, 80x uint64, member storage).
+// Allocate unlock attribution: lastStage converges a hard hang to
+// one segment of allocate->IRQ->heartbeat->adopt->veto. mark only
+// mutates member words; publication rides flushDSIGateReceipt at
+// known lock-free points. Layout:
+//   [0]=1 version
+//   [1]=lastStage | lastSequence<<32
+//   [2]=ownership bitmap  [3]=stage-seen bitmap
+//   [4]=total marks (sequence source)
+//   [5..36]=ring, 16 entries x2: stage|result<<32,
+//           sequence|ownershipAfter<<32
+//   [37]=dRawOr0 [38]=dCollectFailures [39]=dProcessIRQ
+//   [40]=dProcessDE [41]=dConfigureVBLRequests
+//   [42]=dConfigureVBLSuppressed
+//   [43]=t1 IIR|IER<<32 [44]=t1 IMR|Master<<32
+//   [45]=t0 IIR|IER<<32 [46]=t0 IMR|Master<<32
+//   [47..58]=CDCLK after allocate, [59..70]=CDCLK after heartbeat:
+//     +0 status|sampleStage<<32 +1 DSSM|PLL<<32 +2 Control|Squash<<32
+//     +3 refIndex|refKHz<<32 +4 ratio|divider<<32 +5 cdclkKHz
+//     +6 nativeHz +7 decimal|controlDecimal<<32
+//     +8 pllEnable|pllLock<<8|squashUnsupported<<16|decimalMatch<<24
+//     +9 maxKHz +10..11 reserved
+//   [71]=native allocate result [72]=memory inspect status
+//   [73]=IRQ enable result [74]=adopt result (0/1, ~0 unset)
+//   [75]=veto conditions [76]=admittedPipes|peerOnline<<32
+//   [77]=preAccepted|vetoed<<8|finalAccepted<<16
+//   [78]=heartbeat verdict copy
+//   [79]=valid bits: bit0 heartbeat ext, bit1 CDCLK alloc,
+//        bit2 CDCLK heartbeat, bit3 veto
+enum Stage : uint32_t {
+    StageNone=0,StageA0=1,StageA1=2,StageA2=3,StageA3=4,
+    StageW0=5,StageW1=6,StageI0=7,StageI1=8,StageH0=9,StageH1=10,
+    StageD0=11,StageD1=12,StageV0=13,StageV1=14,StageS=15
+};
+enum Ownership : uint32_t {
+    OwnNativeAllocReturned=1U<<0,OwnMemoryInspected=1U<<1,
+    OwnPowerPathPublished=1U<<2,OwnMemoryFBRetained=1U<<3,
+    OwnIRQAdmitted=1U<<4,OwnIRQEnabled=1U<<5,OwnBootAdopted=1U<<6
+};
+constexpr unsigned TraceWords=80,TraceRingEntries=16;
+inline void traceInit(uint64_t trace[80]) {
+    for(unsigned i=0;i<80;++i)trace[i]=0;
+    trace[0]=1;trace[74]=~0ULL;
+}
+// Record one stage. Sequence is monotonic; ring wraps
+// deterministically, lastStage/lastSequence and ownership/seen
+// bitmaps always stay readable. Ownership only ever gains bits.
+inline uint32_t traceMark(uint64_t trace[80],Stage stage,
+                          uint32_t result,uint32_t ownershipAdd=0) {
+    trace[0]=1;
+    const uint32_t seq=uint32_t(trace[4])+1;
+    trace[4]=seq;
+    trace[2]|=ownershipAdd;
+    trace[3]|=1ULL<<stage;
+    trace[1]=uint64_t(stage)|(uint64_t(seq)<<32);
+    const unsigned slot=(seq-1)%TraceRingEntries;
+    trace[5+2*slot]=uint64_t(stage)|(uint64_t(result)<<32);
+    trace[6+2*slot]=uint64_t(seq)|(trace[2]<<32);
+    return seq;
+}
+inline void traceOwn(uint64_t trace[80],uint32_t ownershipAdd) {
+    trace[0]=1;trace[2]|=ownershipAdd;
 }
 } } }
 #endif

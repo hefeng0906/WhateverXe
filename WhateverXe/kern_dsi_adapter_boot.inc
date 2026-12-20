@@ -44,6 +44,7 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
     __atomic_store_n(&dsiGateDirty,0U,__ATOMIC_RELEASE);
     memcpy(dsiGateStaging,dsiGateReceipt,sizeof(dsiGateStaging));
     memcpy(dsiGateStagingExt,dsiGateReceiptExt,sizeof(dsiGateStagingExt));
+    memcpy(dsiG15TraceStaging,dsiG15Trace,sizeof(dsiG15TraceStaging));
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -62,7 +63,84 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         sizeof(dsiGateStaging));
     root->setProperty("WEXDSIGateReceipt2",dsiGateStagingExt,
         sizeof(dsiGateStagingExt));
+    if(dsiGateDual()) {
+        dsiG15TraceStaging[0]=1;
+        root->setProperty("WEXDSIG15Trace",dsiG15TraceStaging,
+            sizeof(dsiG15TraceStaging));
+    }
     __sync_lock_release(&dsiGatePublishLock);
+}
+
+
+// G15r stage trace helpers. mark/own/word only mutate member words
+// under the gate trylock (contended update still sets dirty; the
+// stage sequence is donor-serial in practice) and never publish.
+void XE::dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result,
+                    uint32_t ownershipAdd) {
+    if(!dsiGateDual())return;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::traceMark(dsiG15Trace,stage,result,ownershipAdd);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+void XE::dsiG15Own(uint32_t ownershipAdd) {
+    if(!dsiGateDual())return;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::traceOwn(dsiG15Trace,ownershipAdd);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+void XE::dsiG15Word(unsigned index,uint64_t value) {
+    if(!dsiGateDual() || index>=80)return;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        dsiG15Trace[0]=1;dsiG15Trace[index]=value;
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+// Read-only CDCLK snapshot (slot 0 after allocate, slot 1 after
+// heartbeat). Pure MMIO read + Display13Clock::decode from the IRQ
+// BAR base; no fault latch, no c.clock overwrite, no setProperty
+// of its own (trace flush publishes). Failure records status only,
+// never a guessed frequency.
+void XE::dsiG15CaptureClock(unsigned slot,
+                            XELP::DSI::Gate::Stage sampleStage) {
+    if(!dsiGateDual() || slot>1)return;
+    if(dsiG15Trace[79]&(1ULL<<(1+slot)))return; // first sample wins
+    Display13Clock::Readout r;
+    const uintptr_t base=display13FBIRQ.base;
+    if(base) {
+        auto read=[&](uint32_t reg) {
+            return *reinterpret_cast<volatile uint32_t *>(base+reg);
+        };
+        r=Display13Clock::decode(read(Display13Clock::DSSM),
+            read(Display13Clock::PLL),read(Display13Clock::Control),
+            read(Display13Clock::Squash),display13ClockVariant());
+    }
+    const unsigned out=47+12*slot;
+    const uint32_t decimal=r.cdclkKHz ?
+        (2*r.cdclkKHz+500)/1000-2 : 0;
+    const uint32_t controlDecimal=r.control&0x7FF;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        uint64_t *w=&dsiG15Trace[out];
+        w[0]=uint64_t(static_cast<uint32_t>(r.status))|
+            (uint64_t(sampleStage)<<32);
+        w[1]=uint64_t(r.dssm)|(uint64_t(r.pll)<<32);
+        w[2]=uint64_t(r.control)|(uint64_t(r.squash)<<32);
+        w[3]=uint64_t(r.refIndex)|(uint64_t(r.refKHz)<<32);
+        w[4]=uint64_t(r.ratio)|(uint64_t(r.divider)<<32);
+        w[5]=r.cdclkKHz;w[6]=r.nativeHz();
+        w[7]=uint64_t(decimal)|(uint64_t(controlDecimal)<<32);
+        w[8]=uint64_t((r.pll>>31)&1)|((uint64_t((r.pll>>30)&1))<<8)|
+            (uint64_t((r.squash>>31)&1)<<16)|
+            (uint64_t(r.cdclkKHz && decimal==controlDecimal)<<24);
+        w[9]=r.maxKHz;w[10]=0;w[11]=0;
+        dsiG15Trace[79]|=1ULL<<(1+slot);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -166,11 +244,11 @@ void XE::dsiGateCaptureRegs(uintptr_t base) {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// WM dual-canonical shadow evidence. G15: the adopted plan is the
-// 4060 canonical (firmware 0x45270=82 proved it in G14); the 2880
-// plan is computed by the caller with identical width/pixel/
-// allocation/latency and recorded here only, keeping one A/B diag
-// round against the retired inherited-raw domain. First pair wins.
+// WM dual-canonical shadow evidence. G15r: adopted plan stays
+// 2880/58; the 4060/82 plan (firmware 0x45270=82 in G14) is
+// computed by the caller with identical width/pixel/allocation/
+// latency and recorded only, so the canonical switch can be a
+// later single-variable round. First pair wins.
 void XE::dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow) {
     if(!dsiGateDual())return;
@@ -226,6 +304,7 @@ void XE::parseDSIGate() {
     if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
         XELP::DSI::Gate::configure(dsiGateReceipt,dsiGateReceiptExt,
             dsiGateLevel,gatePresent);
+        XELP::DSI::Gate::traceInit(dsiG15Trace);
         __sync_lock_release(&dsiGateLock);
     }
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
@@ -236,8 +315,9 @@ void XE::parseDSIGate() {
 // first successful IRQ enable and before adopt, with no owner/FB
 // lock held. It writes no DSI/TE/periodic register and kicks
 // nothing: two short IRQ-lock snapshots bracket a ~120ms unlocked
-// sleep, so delivered vblanks prove the TE->vblank->IRQ chain
-// before the accepted veto freezes the counters. No delivered
+// sleep, so delivered vblanks prove pipe vblank reached the
+// counting path (TE source not separately proven) before the
+// accepted veto freezes the counters. No delivered
 // vblank stops the level: IRQ is disabled, adopt is skipped and
 // the boot falls back to the 15MB GOP desktop with this evidence.
 // The false-stop cost is only that safe fallback.
@@ -255,6 +335,11 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     }
     struct Snapshot {
         uint64_t interrupts,vblanks,flips,dsbCompletions;
+        // G15r zero-vblank layering: hardware event vs collect vs
+        // donor-entry counters, sampled at both window ends.
+        uint64_t collectFailures,processIRQ,processDE;
+        uint64_t configureVBLRequests,configureVBLSuppressed;
+        uint32_t rawOr;
         uint32_t framecount,command,utilPin,iir,ier,imr,master;
         bool powered,enabled;
     };
@@ -265,6 +350,12 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
         s.interrupts=irq.state.interrupts;
         s.vblanks=irq.state.vblanks[0];s.flips=irq.state.flips[0];
         s.dsbCompletions=irq.state.dsbCompletions[0];
+        s.rawOr=irq.state.rawOr[0];
+        s.collectFailures=irq.state.collectFailures;
+        s.processIRQ=irq.processIRQEntries;
+        s.processDE=irq.processDEEntries;
+        s.configureVBLRequests=irq.configureVBLRequests;
+        s.configureVBLSuppressed=irq.configureVBLSuppressed;
         s.enabled=irq.state.enabled && !irq.state.faulted;
         s.powered=Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),0);
         if(s.powered) {
@@ -278,6 +369,7 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
         IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
         return s;
     };
+    dsiG15Mark(XELP::DSI::Gate::StageH0);
     const auto t0=snapshot();
     if(!t0.enabled) {
         dsiGateEvidence[0]=uint64_t(XELP::DSI::Gate::Heartbeat::Skipped);
@@ -297,6 +389,8 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
         uint32_t(t1.framecount-t0.framecount) : 0;
     const auto verdict=XELP::DSI::Gate::heartbeatVerdict(deltaVblanks,
         deltaFrames);
+    dsiG15Mark(XELP::DSI::Gate::StageH1,
+        static_cast<uint32_t>(verdict));
     dsiGateEvidence[0]=uint64_t(verdict);
     dsiGateEvidence[1]=deltaVblanks;
     dsiGateEvidence[2]=t1.flips-t0.flips;
@@ -308,6 +402,22 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     dsiGateEvidence[9]=t0.utilPin;dsiGateEvidence[10]=t1.utilPin;
     dsiGateEvidence[11]=uint64_t(t0.iir)|(uint64_t(t0.ier)<<32);
     dsiGateEvidence[12]=uint64_t(t0.imr)|(uint64_t(t0.master)<<32);
+    // G15r trace heartbeat extension (words 37..46,78,79 bit0).
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        dsiG15Trace[37]=uint32_t(t1.rawOr-t0.rawOr);
+        dsiG15Trace[38]=t1.collectFailures-t0.collectFailures;
+        dsiG15Trace[39]=t1.processIRQ-t0.processIRQ;
+        dsiG15Trace[40]=t1.processDE-t0.processDE;
+        dsiG15Trace[41]=t1.configureVBLRequests-t0.configureVBLRequests;
+        dsiG15Trace[42]=t1.configureVBLSuppressed-t0.configureVBLSuppressed;
+        dsiG15Trace[43]=uint64_t(t1.iir)|(uint64_t(t1.ier)<<32);
+        dsiG15Trace[44]=uint64_t(t1.imr)|(uint64_t(t1.master)<<32);
+        dsiG15Trace[45]=uint64_t(t0.iir)|(uint64_t(t0.ier)<<32);
+        dsiG15Trace[46]=uint64_t(t0.imr)|(uint64_t(t0.master)<<32);
+        dsiG15Trace[78]=uint64_t(verdict);
+        dsiG15Trace[79]|=1ULL;
+        __sync_lock_release(&dsiGateLock);
+    }
     __atomic_fetch_or(&dsiGateEvidenceValid,1U,__ATOMIC_RELEASE);
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     const bool stop=XELP::DSI::Gate::heartbeatStops(verdict);
@@ -315,6 +425,7 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
         __atomic_store_n(&dsiGateHeartbeatStopped,1U,__ATOMIC_RELEASE);
         wrapDisplay13FBDisableIRQ(controller);
     }
+    dsiG15CaptureClock(1,XELP::DSI::Gate::StageH1);
     flushDSIGateReceipt();
     return !stop;
 }
@@ -346,6 +457,7 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         (uint64_t(!power.watermarkFaulted)<<10)|
         (uint64_t(power.latency.status==Display13WM::Status::Complete)<<11);
     const bool veto=dsiGateEffectiveLevel()<4;
+    dsiG15Mark(XELP::DSI::Gate::StageV0,uint32_t(conditions));
     uint64_t admittedPipes=0,peerOnline=0;
     auto &irq=display13FBIRQ;
     if(irq.lock && irq.base && adlnIRQOwner(that)) {
@@ -396,6 +508,15 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             accepted,acceptedReceipt[18],admittedPipes,peerOnline);
         __sync_lock_release(&dsiGateLock);
     }
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        dsiG15Trace[75]=conditions;
+        dsiG15Trace[76]=admittedPipes|(peerOnline<<32);
+        dsiG15Trace[77]=uint64_t(conditions==0xFFF)|
+            (uint64_t(veto)<<8)|(uint64_t(accepted)<<16);
+        dsiG15Trace[79]|=1ULL<<3;
+        __sync_lock_release(&dsiGateLock);
+    }
+    dsiG15Mark(XELP::DSI::Gate::StageV1,uint32_t(accepted));
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     flushDSIGateReceipt();
 }
