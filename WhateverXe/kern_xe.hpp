@@ -190,6 +190,9 @@ private:
     // Diagnostic only: recording a gate never changes its decision.
     // Field map lives in diag-g3 decode notes; keep indices stable.
     uint64_t dsiLiveGate[24] {};
+    // G4 prefix-proof receipt; member storage keeps the bootstrap frame
+    // inside its stack budget (published as WEXDSIPrefixReceipt/Handoff).
+    XELP::DSI::PrefixReceipt dsiPrefixReceipt;
     void publishDSILiveGate();
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);

@@ -4484,13 +4484,12 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(
             result,bootPlan,bootDDI,protocol,bootDDI>=3?&tc:nullptr)),tc.valid()};
         if(!board.dsi)pci->setProperty("N97NativeBootSource",sourceProof,sizeof(sourceProof));
-        XELP::DSI::PrefixReceipt prefixReceipt;
-        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&prefixReceipt) :
+        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&dsiPrefixReceipt) :
             Display13Boot::reservedPrefix(io,result,bootstrapReady,bootDDI,xelpMemory,
                 bootDDI>=3 ? &tc : nullptr,protocol);
         if(board.dsi) {
             pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
-            pci->setProperty("WEXDSIPrefixReceipt",&prefixReceipt,sizeof(prefixReceipt));
+            pci->setProperty("WEXDSIPrefixReceipt",&dsiPrefixReceipt,sizeof(dsiPrefixReceipt));
         }
         // FB can adopt its boot memory without initializing a render engine.
         // Keep the stricter GT certificate for every accelerator consumer.
@@ -9338,10 +9337,9 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     if(adlnOutputWiring.dsi) {
         // Preserve the DSI GOP exactly. Native power/path adoption follows;
         // normal-plane reinitialization would destroy the inherited source.
-        XELP::DSI::PrefixReceipt prefixReceipt;
-        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&prefixReceipt);
+        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&dsiPrefixReceipt);
         pci->setProperty("WEXDSIBootHandoff",&dsiBoot,sizeof(dsiBoot));
-        pci->setProperty("WEXDSIPrefixHandoff",&prefixReceipt,sizeof(prefixReceipt));
+        pci->setProperty("WEXDSIPrefixHandoff",&dsiPrefixReceipt,sizeof(dsiPrefixReceipt));
         map->release();return ready;
     }
     const auto boot=AlderLakeN::readDisplay(io,mapped);
