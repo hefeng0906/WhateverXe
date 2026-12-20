@@ -69,6 +69,12 @@ bool XE::probeDSICommands(IOService *controller) {
 // the optional host trial rebuilds them before panel INIT_OTP. Neither path
 // releases shared resources or enables runtime power transitions.
 bool XE::probeDSIPanel(IOService *controller,bool prepareExternalClock) {
+    // G10: explicit rejection, zero writes. The panel cycle/restart backend
+    // is single-link only (Restart::plan is invalid for transport!=0 and a
+    // single CommandPort cannot drive both links); dual-link adopt-preserve
+    // must never enter it. bindDSIResources does not call this on dual-link,
+    // so this rejection cannot pull bind down.
+    if(dsiProfile.transport!=0)return false;
     const bool restart=dsiHostTest || prepareExternalClock || dsi60HzClockKHz;
     auto &c=display13FBPower;auto &clock=comboClockTransaction;auto &irq=display13FBIRQ;
     if(!controller || !c.lock || !clock.lock || !irq.lock)return false;

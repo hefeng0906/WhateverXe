@@ -454,8 +454,13 @@ bool XE::bindDSIResources(IOService *controller) {
     }
     // External hotplug may request a different CDCLK divider. Prepare it
     // before native display users start; this is not an opt-in host trial.
+    // G10: dual-link adopt-preserve (transport=1) must skip this entirely:
+    // preparation drives the single-link restart probe, whose plan is
+    // invalid for dual-link by design, and external CDCLK is not required
+    // for the internal panel. Equivalent to panel-only for this step only;
+    // global dsiPanelOnly semantics are unchanged.
     bool prepareExternalClock=false;
-    if(ready && !dsiPanelOnly && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
+    if(ready && dsiProfile.transport==0 && !dsiPanelOnly && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
         const auto current=Display13Clock::read(io,display13ClockVariant());
         ready=current.status==Display13Clock::Status::Complete;
         prepareExternalClock=ready && current.nativeHz()!=current.nativeMaxHz();
@@ -464,7 +469,9 @@ bool XE::bindDSIResources(IOService *controller) {
     r[45]=ready;r[46]=dsiResourcesReady;publishDSIBindReceipt();
     if(ready)dsiPublishIRQLive();
     if(ready && dsiCommandTest)ready=probeDSICommands(controller);
-    if(ready && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
+    // G10: panel/host/60Hz test arguments are single-link restart trials;
+    // on dual-link they are explicitly not run and must not pull bind down.
+    if(ready && dsiProfile.transport==0 && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
     if(ready) {
         IOLockLock(c.lock);
         using Light=XELP::DSI::Backlight;

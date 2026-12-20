@@ -109,23 +109,30 @@ int main(){
  assert(b.pgRefs[0]==1 && b.ddiRefs[0]==1); // publication did not acquire/release someone else's lease
  // Actual production dispatch: future hotplug requires preparation even
  // without a host-test argument; panel-only and an already-high clock do not.
- for(unsigned scenario=0;scenario<6;++scenario) {
+ for(unsigned scenario=0;scenario<8;++scenario) {
   clock.allocation={};irq={};c.transcoders={};c.bootDSI={};c.memoryFaulted=false;
   xe.dsiResourcesReady=false;xe.dsiGGTT={};xe.dsiBoot=initialBoot;xe.cycles=0;xe.externalPreparation=false;
   xe.adlnOutputWiring.hdmi=scenario==0?2:0;xe.adlnOutputWiring.ddc[1]=scenario==0?2:0;
   xe.adlnOutputWiring.dp=xe.adlnOutputWiring.typeC=scenario==0?0:8;
-  xe.dsiPanelOnly=scenario==2;xe.cycleOK=scenario!=4;
+  xe.dsiPanelOnly=scenario==2;xe.cycleOK=scenario!=4 && scenario<6;
+  // G10 dual-link (6/7): multi-output wiring plus panel-test (6) or 60Hz
+  // (7) arguments and an invalid/low CDCLK must still bind ready with zero
+  // probe cycles; cycleOK=false proves a probe would have pulled bind down.
+  xe.dsiProfile.transport=scenario>=6?1:0;
+  xe.dsiPanelTest=scenario==6;xe.dsi60HzClockKHz=scenario==7?39755:0;
   map=Map{};map.regs[0x45454]=3;map.regs[0x42000]=0x8E380000;
   map.regs[Display13Clock::DSSM]=2U<<29;map.regs[Display13Clock::Squash]=0;
   map.regs[Display13Clock::PLL]=scenario==3?0xC0000022:0xC000000E;
   map.regs[Display13Clock::Control]=scenario==3?0x380518:0x780164;
-  if(scenario==5)map.regs[Display13Clock::PLL]=UINT32_MAX;
+  if(scenario==5 || scenario==6)map.regs[Display13Clock::PLL]=UINT32_MAX;
+  if(scenario>=6)map.regs[0x164280]=0x01E07005; // dual-link shared-PLL mux
   assert(xe.bindDSIResources(&controller)==(scenario!=4 && scenario!=5));
   const bool needsCycle=scenario==0 || scenario==1 || scenario==4;
   assert(xe.cycles==unsigned(needsCycle) && xe.externalPreparation==needsCycle && !lockLevel);
  }
  xe.adlnOutputWiring.hdmi=xe.adlnOutputWiring.ddc[1]=xe.adlnOutputWiring.dp=xe.adlnOutputWiring.typeC=0;
- xe.dsiPanelOnly=false;xe.cycleOK=true;
+ xe.dsiPanelOnly=false;xe.cycleOK=true;xe.dsiProfile.transport=0;
+ xe.dsiPanelTest=false;xe.dsi60HzClockKHz=0;
  for(bool lost:{false,true}){
   clock.allocation={};irq={};c.transcoders={};c.bootDSI={};c.memoryFaulted=false;
   xe.dsiResourcesReady=false;xe.dsiGGTT={};xe.dsiBoot=initialBoot;
