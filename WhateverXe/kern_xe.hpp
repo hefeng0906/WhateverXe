@@ -256,6 +256,7 @@ private:
     // kern_dsi_gate.hpp). Same one-shot pre-veto helper and
     // publication path as G16/G17; zero register writes.
     uint64_t dsiG18Receipt[96] {},dsiG18Staging[96] {};
+    uint64_t dsiG18Context[32] {};
     volatile uint32_t dsiG18Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.

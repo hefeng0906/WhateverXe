@@ -1495,7 +1495,11 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
         {
             g18Sampled=true;g18Powered=powered;
             g18VerdictValue=G18DryRunSampled;
-            G18DryRunContext x {};
+            // Context lives in member storage, not on the
+            // capture frame (2048-byte budget).
+            auto &x=*reinterpret_cast<G18DryRunContext *>(
+                dsiG18Context);
+            x=G18DryRunContext {};
             x.fb=fb;x.path=path;
             x.canonicalPlan=&evaluation.canonical;
             x.shadowPlan=&evaluation.shadow;
