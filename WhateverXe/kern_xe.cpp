@@ -4484,10 +4484,14 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(
             result,bootPlan,bootDDI,protocol,bootDDI>=3?&tc:nullptr)),tc.valid()};
         if(!board.dsi)pci->setProperty("N97NativeBootSource",sourceProof,sizeof(sourceProof));
-        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory) :
+        XELP::DSI::PrefixReceipt prefixReceipt;
+        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&prefixReceipt) :
             Display13Boot::reservedPrefix(io,result,bootstrapReady,bootDDI,xelpMemory,
                 bootDDI>=3 ? &tc : nullptr,protocol);
-        if(board.dsi)pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
+        if(board.dsi) {
+            pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
+            pci->setProperty("WEXDSIPrefixReceipt",&prefixReceipt,sizeof(prefixReceipt));
+        }
         // FB can adopt its boot memory without initializing a render engine.
         // Keep the stricter GT certificate for every accelerator consumer.
         display13BootReady=prefix && memoryAvailable();
@@ -9334,8 +9338,10 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     if(adlnOutputWiring.dsi) {
         // Preserve the DSI GOP exactly. Native power/path adoption follows;
         // normal-plane reinitialization would destroy the inherited source.
-        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory);
+        XELP::DSI::PrefixReceipt prefixReceipt;
+        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&prefixReceipt);
         pci->setProperty("WEXDSIBootHandoff",&dsiBoot,sizeof(dsiBoot));
+        pci->setProperty("WEXDSIPrefixHandoff",&prefixReceipt,sizeof(prefixReceipt));
         map->release();return ready;
     }
     const auto boot=AlderLakeN::readDisplay(io,mapped);

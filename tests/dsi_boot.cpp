@@ -11,7 +11,8 @@ struct IO {
  std::map<uint32_t,uint32_t> regs;
  std::vector<uint32_t> reads,writes;
  XELPMemory::Layout memory=XELPMemory::decode(0x03C1,0x7A800000,0);
- uint32_t ptes=0,badPTE=UINT32_MAX,missing=UINT32_MAX,changeAt=UINT32_MAX,changeReg=0;
+ uint32_t ptes=0,scanPos=0,badPTE=UINT32_MAX,missing=UINT32_MAX,changeAt=UINT32_MAX,changeReg=0;
+ uint32_t flipOnceAt=UINT32_MAX,flipOnceReg=0;bool flipArmed=false,flipDone=false;
  bool driftOnWrite=false,strict=false;
  IO(){
   assert(XELPMemory::reservation(memory,memory.base+memory.bytes-0x100000));
@@ -22,10 +23,16 @@ struct IO {
    {0x51004,0x40000000},{0x70180,0x94000008},{0x70188,68},{0x70190,0x077F0437}};
  }
  bool readable(uint32_t reg){return reg<0x1000000 && reg!=missing && (!strict || regs.count(reg) || reg>=0x800000);}
- uint32_t read(uint32_t reg){assert(readable(reg));reads.push_back(reg);return regs[reg];}
+ uint32_t read(uint32_t reg){
+  assert(readable(reg));reads.push_back(reg);auto v=regs[reg];
+  if(flipArmed && reg==flipOnceReg){flipArmed=false;flipDone=true;v^=1;} // one transient flip
+  return v;
+ }
  uint64_t readPTE(uint32_t reg){
-  assert(reg==0x800000+8*ptes);const auto index=ptes++;
+  if(reg==0x800000)scanPos=0; // bounded retry rescans from page 0
+  assert(reg==0x800000+8*scanPos);const auto index=scanPos++;++ptes;
   if(index==changeAt)regs[changeReg]^=1;
+  if(index==flipOnceAt && !flipDone)flipArmed=true;
   return memory.pte(uint64_t(index)*4096)^(index==badPTE?4096:0);
  }
  void write(uint32_t reg,uint32_t v){writes.push_back(reg);regs[reg]=v;if(driftOnWrite)regs[0x6B000]^=1;}
@@ -108,6 +115,33 @@ int main(int argc,char **argv){
   IO bad;auto b=capture(bad);bad.changeAt=4;bad.changeReg=reg;bad.reads.clear();
   assert(!verifyBootPrefix(bad,b,bad.memory) && b.status==BootStatus::Changed && bad.writes.empty());
   if(reg==0x45404)assert(bad.reads.back()==0x45404); // no DSI/pipe read after power loss
+ }
+ // G4: one transient flip in the post-PTE window retries the full proof
+ // and passes; a permanent change fails all 3 attempts. Receipt names
+ // phase/sub/register and snapshots the failure state either way.
+ {
+  IO io;auto b=capture(io);io.flipOnceAt=4;io.flipOnceReg=0x70180;PrefixReceipt r;
+  assert(verifyBootPrefix(io,b,io.memory,&r) && b.complete());
+  assert(r.words[0]==1 && r.words[1]==2 && r.words[2]==uint32_t(BootStatus::Complete));
+  assert(r.words[3]==io.memory.bytes/4096 && r.words[4]==1);
+  assert(r.words[5]==3 && r.words[6]==4 && r.words[7]==0x70180);
+  assert(r.words[8]==b.control && r.words[9]==(b.control^1));
+  assert((r.words[10]&0xFFFF)==(3|(4<<8)) && r.words[12]==io.regs[0x45404]);
+  assert(io.writes.empty());
+ }
+ {
+  IO io;auto b=capture(io);io.changeAt=4;io.changeReg=0x70180;PrefixReceipt r;
+  assert(!verifyBootPrefix(io,b,io.memory,&r) && b.status==BootStatus::Changed);
+  assert(r.words[1]==3 && r.words[4]==3 && r.words[3]==io.memory.bytes/4096);
+  assert(r.words[5]==1 && r.words[6]==4 && r.words[7]==0x70180); // retries die at pre-check
+  assert(r.words[8]==b.control && r.words[9]==(b.control^1));
+  assert(io.writes.empty());
+ }
+ {
+  IO io;auto b=capture(io);io.badPTE=9;PrefixReceipt r;
+  assert(!verifyBootPrefix(io,b,io.memory,&r) && b.status==BootStatus::PTE);
+  assert(r.words[1]==1 && r.words[5]==2 && r.words[6]==7 && r.words[7]==0x800000+8*9);
+  assert(r.words[8]==io.memory.pte(9*4096) && r.words[9]==(io.memory.pte(9*4096)^4096));
  }
  for(auto reg:{0x70B08U,0x7B808U,0x701ACU,0x51004U}){IO bad;bad.missing=reg;assert(!capture(bad).usable());}
  IO invalid;invalid.memory.reservationKnown=false;assert(capture(invalid).status==BootStatus::Memory);
