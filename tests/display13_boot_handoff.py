@@ -90,6 +90,7 @@ base=base.replace('struct XE {','''struct XE {
  uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
  uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
  bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+ XELP::DSI::Profile dsiProfile;
  bool tglActive=false;void *tglObservationController=nullptr,*tglPlatformCopy=nullptr;
  XELP::DSI::Quiesce::Result dsiStop;
  XELP::DSI::Panel::Shutdown dsiPanelStop;
