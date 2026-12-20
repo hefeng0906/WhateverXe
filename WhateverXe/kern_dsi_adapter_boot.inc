@@ -47,6 +47,73 @@ void XE::dsiGateNoop() {
     if(publish)publishDSIGateReceipt();
 }
 
+// G13 gate flag parse: boolean flags only (boot_arguments.py asserts
+// every literal starts with -wex). Called from display13BoardWiring
+// before the prepared check, so even a rejected wiring records the
+// level; the gate itself only bites when the profile transport==1.
+void XE::parseDSIGate() {
+    const bool gatePresent[7]={
+        checkKernelArgument("-wex-dsi-gate0"),
+        checkKernelArgument("-wex-dsi-gate1"),
+        checkKernelArgument("-wex-dsi-gate2"),
+        checkKernelArgument("-wex-dsi-gate3"),
+        checkKernelArgument("-wex-dsi-gate4"),
+        checkKernelArgument("-wex-dsi-gate5"),
+        checkKernelArgument("-wex-dsi-gate6")};
+    dsiGateLevel=XELP::DSI::Gate::parseLevel(gatePresent);
+    dsiGateBlocked=false;
+    XELP::DSI::Gate::configure(dsiGateReceipt,dsiGateLevel,gatePresent);
+    publishDSIGateReceipt();
+}
+
+// G13 accepted veto (level<4, dual-link only): accepted=true is the
+// irreversible point with no 15MB fallback, so below L4 it is forced
+// false. Snapshot the pre-veto conditions first, disable IRQ if it
+// was enabled, then latch the memory/clock/watermark/DBUF faults so
+// every donor cleanup hook becomes a no-op and the GOP scanout
+// survives (the G10 poisoned state, deliberate). Flags are set
+// directly, not via adlnFault, so a real first fault keeps its
+// FirstResourceFault record.
+void XE::applyDSIGateAccepted(IOService *that,bool started,
+                              bool irqEnabled,bool &accepted,
+                              uint64_t *acceptedReceipt) {
+    auto &power=display13FBPower;
+    const uint64_t conditions=
+        uint64_t(started)|(uint64_t(irqEnabled)<<1)|
+        (uint64_t(power.bridge.begun)<<2)|
+        (uint64_t(power.bridge.bootAdopted)<<3)|
+        (uint64_t(!power.bridge.state.faulted)<<4)|
+        (uint64_t(!power.clockFaulted)<<5)|
+        (uint64_t(!power.memoryFaulted)<<6)|
+        (uint64_t(power.engineEnabled)<<7)|
+        (uint64_t(!power.dbuf.faulted)<<8)|
+        (uint64_t(!power.dbuf.updating)<<9)|
+        (uint64_t(!power.watermarkFaulted)<<10)|
+        (uint64_t(power.latency.status==Display13WM::Status::Complete)<<11);
+    const bool veto=dsiGateLevel<4;
+    if(veto) {
+        dsiGateEnter(XELP::DSI::Gate::Accepted);
+        if(irqEnabled)wrapDisplay13FBDisableIRQ(that);
+        if(power.lock) {
+            IOLockLock(power.lock);
+            power.memoryFaulted=true;power.clockFaulted=true;
+            power.watermarkFaulted=true;power.dbuf.faulted=true;
+            IOLockUnlock(power.lock);
+        } else {
+            power.memoryFaulted=true;power.clockFaulted=true;
+            power.watermarkFaulted=true;power.dbuf.faulted=true;
+        }
+        accepted=false;acceptedReceipt[17]=accepted;
+    } else {
+        dsiGateEnter(XELP::DSI::Gate::Accepted);
+        if(accepted)dsiGateComplete(XELP::DSI::Gate::Accepted);
+        else dsiGateFail(XELP::DSI::Gate::Accepted,acceptedReceipt[18]);
+    }
+    XELP::DSI::Gate::snapshotAccepted(dsiGateReceipt,conditions,
+        conditions==0xFFF,veto,accepted,acceptedReceipt[18]);
+    publishDSIGateReceipt();
+}
+
 // G11: copy under the receipt spinlock into member staging (three
 // 112-word stack copies would exceed the kernel frame budget), then
 // setProperty with only the publish lock held so a concurrent publish

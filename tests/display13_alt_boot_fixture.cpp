@@ -232,6 +232,8 @@ struct XE {
  void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
  void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
  void publishDSIGateReceipt(){}
+ void parseDSIGate(){}
+ void applyDSIGateAccepted(IOService*,bool,bool,bool&,uint64_t*){}
 
  bool display13FramebufferRequested=true,display13BootReady=false,tglActive=true,adlpDisplaySelected=true;
  bool dsiFreePlane=false,dsiFreeScaler=false,dsiDetachPath=false,dsiRemovePath=false,dsiPipeMap=false;

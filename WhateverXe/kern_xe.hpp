@@ -216,6 +216,12 @@ private:
     void dsiGateComplete(XELP::DSI::Gate::Action action);
     void dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code);
     void dsiGateNoop();
+    // Out-of-line so the parse/veto locals never grow the
+    // display13BoardWiring / framebufferStart stack frames.
+    void parseDSIGate();
+    void applyDSIGateAccepted(IOService *that,bool started,
+                              bool irqEnabled,bool &accepted,
+                              uint64_t *acceptedReceipt);
     // G11 updateCache receipt (WEXDSIUpdateCacheReceipt + FirstFailure +
     // HardFailure, 112x uint64 each, root properties). Last call plus
     // frozen first/hard failures: after a latch every later call fails

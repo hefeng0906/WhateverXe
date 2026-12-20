@@ -4077,24 +4077,7 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
     }
     dsiLiveGate[3]=pack(board);
     const bool adoptDual=checkKernelArgument("-wex-dsi-adopt-dual");
-    // G13 graded gate: boolean flags only (boot_arguments.py asserts
-    // every literal starts with -wex). Parsed here, before the
-    // prepared check, so even a rejected wiring records the level;
-    // the gate itself only bites when the profile transport==1.
-    {
-        const bool gatePresent[7]={
-            checkKernelArgument("-wex-dsi-gate0"),
-            checkKernelArgument("-wex-dsi-gate1"),
-            checkKernelArgument("-wex-dsi-gate2"),
-            checkKernelArgument("-wex-dsi-gate3"),
-            checkKernelArgument("-wex-dsi-gate4"),
-            checkKernelArgument("-wex-dsi-gate5"),
-            checkKernelArgument("-wex-dsi-gate6")};
-        dsiGateLevel=XELP::DSI::Gate::parseLevel(gatePresent);
-        dsiGateBlocked=false;
-        XELP::DSI::Gate::configure(dsiGateReceipt,dsiGateLevel,gatePresent);
-        publishDSIGateReceipt();
-    }
+    parseDSIGate(); // G13 graded gate flags, before prepared check
     if(checkKernelArgument("-wex-dsi-adopt") || adoptDual) {
         if(adoptDual && checkKernelArgument("-wex-dsi-adopt")) {
             dsiLiveGate[2]=2;publishDSILiveGate();return {};
@@ -9561,51 +9544,10 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	acceptedReceipt[23]=display13FBPower.bridge.state.suspended;
 	acceptedReceipt[24]=display13FBPower.bridge.bootPGProtected;
 	acceptedReceipt[25]=display13FBPower.bridge.bootDDIProtected;
-	// G13 accepted veto (level<4, dual-link only): accepted=true is
-	// the irreversible point with no 15MB fallback, so below L4 it is
-	// forced false. Snapshot the pre-veto conditions first, disable
-	// IRQ if it was enabled, then latch the memory/clock/watermark/
-	// DBUF faults so every donor cleanup hook becomes a no-op and
-	// the GOP scanout survives (the G10 poisoned state, deliberate).
-	// Flags are set directly, not via adlnFault, so a real first
-	// fault keeps its FirstResourceFault record.
-	if(s->dsiGateDual()) {
-		const uint64_t conditions=
-			uint64_t(started)|(uint64_t(irqEnabled)<<1)|
-			(uint64_t(display13FBPower.bridge.begun)<<2)|
-			(uint64_t(display13FBPower.bridge.bootAdopted)<<3)|
-			(uint64_t(!display13FBPower.bridge.state.faulted)<<4)|
-			(uint64_t(!display13FBPower.clockFaulted)<<5)|
-			(uint64_t(!display13FBPower.memoryFaulted)<<6)|
-			(uint64_t(display13FBPower.engineEnabled)<<7)|
-			(uint64_t(!display13FBPower.dbuf.faulted)<<8)|
-			(uint64_t(!display13FBPower.dbuf.updating)<<9)|
-			(uint64_t(!display13FBPower.watermarkFaulted)<<10)|
-			(uint64_t(display13FBPower.latency.status==Display13WM::Status::Complete)<<11);
-		const bool veto=s->dsiGateLevel<4;
-		if(veto) {
-			s->dsiGateEnter(XELP::DSI::Gate::Accepted);
-			if(irqEnabled)wrapDisplay13FBDisableIRQ(that);
-			auto &power=display13FBPower;
-			if(power.lock) {
-				IOLockLock(power.lock);
-				power.memoryFaulted=true;power.clockFaulted=true;
-				power.watermarkFaulted=true;power.dbuf.faulted=true;
-				IOLockUnlock(power.lock);
-			} else {
-				power.memoryFaulted=true;power.clockFaulted=true;
-				power.watermarkFaulted=true;power.dbuf.faulted=true;
-			}
-			accepted=false;acceptedReceipt[17]=accepted;
-		} else {
-			s->dsiGateEnter(XELP::DSI::Gate::Accepted);
-			if(accepted)s->dsiGateComplete(XELP::DSI::Gate::Accepted);
-			else s->dsiGateFail(XELP::DSI::Gate::Accepted,acceptedReceipt[18]);
-		}
-		XELP::DSI::Gate::snapshotAccepted(s->dsiGateReceipt,conditions,
-			conditions==0xFFF,veto,accepted,acceptedReceipt[18]);
-		s->publishDSIGateReceipt();
-	}
+	// G13 accepted veto below L4 (dual-link only); see
+	// applyDSIGateAccepted in kern_dsi_adapter_boot.inc.
+	if(s->dsiGateDual())
+		s->applyDSIGateAccepted(that,started,irqEnabled,accepted,acceptedReceipt);
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIAcceptedReceipt",acceptedReceipt,sizeof(acceptedReceipt));
 	if(accepted) {
   s->tglObservationController=that;
