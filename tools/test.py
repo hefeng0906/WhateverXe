@@ -255,9 +255,6 @@ def main(argv=None):
     report = {'schema':2,'summary':summary,'jobs':dict(sorted(results.items()))}
     (output/'results.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(dict(summary,output=str(output)),indent=2))
-    for name in failed:
-        log=(output/name/'test.log').read_text(errors='replace').splitlines()
-        for line in [l for l in log if 'error:' in l][:8]: print('::error::'+name+' '+line[:200])
     return int(bool(failed or required_skips))
 
 

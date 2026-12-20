@@ -4106,7 +4106,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
-    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) {
+    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual")))) {
         pci->setProperty("N97NativeRoutingUnavailable",true);return;
     }
     if(board.dsi && !prepareDSIFirmware(pci))return;
