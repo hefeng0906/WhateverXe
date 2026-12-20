@@ -251,6 +251,12 @@ private:
     // for a decision and never fills program/latch state.
     uint64_t dsiG17Receipt[80] {},dsiG17Staging[80] {};
     volatile uint32_t dsiG17Valid {};
+    // G18a read-only latch dry run
+    // (WEXDSIG18LatchDryRunReceipt, 96 words; layout in
+    // kern_dsi_gate.hpp). Same one-shot pre-veto helper and
+    // publication path as G16/G17; zero register writes.
+    uint64_t dsiG18Receipt[96] {},dsiG18Staging[96] {};
+    volatile uint32_t dsiG18Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
     void dsiGateCapturePreVetoWM(IOService *that);

@@ -521,5 +521,99 @@ constexpr uint32_t g17Verdict(bool sampled,bool hardwareMatch,
     return G17ReadyForLaterReview;
 }
 constexpr unsigned G17Words=80;
+
+// G18a read-only latch dry run (WEXDSIG18LatchDryRunReceipt,
+// 96x uint64). G17 proved the inherited WM state matches neither
+// plan; the donor latch path (adlnVerifyWMLatch -> latch) has
+// several gates before its clockFits/linetime dead points, and
+// their order on this machine was static inference only. This
+// receipt replays that order read-only in the same pre-veto
+// capture, against the hypothetical canonical plan WMSetup would
+// have stored, recording every check (not short-circuiting) so
+// one boot shows the full pass/fail map and the first failing
+// gate. It also samples the controller wm0Only byte directly
+// (the pipe copy is only filled by a real program), the other
+// planes of pipe0, pipes B/C when their banks are powered
+// (unpowered banks are never read), and the DBUF/MBUS
+// neighbourhood. Zero register writes, no arm/flush/wait, no
+// program/latch state filled, veto unchanged. FrameAdvance is
+// two samples with no wait: a zero delta is recorded as not
+// proven, not as a latch failure.
+// Check order mirrors adlnVerifyWMLatch then latch():
+//   0 IdentityPath      binding Complete, pipe0/ddi0
+//   1 ScalerObject      scaler size, fb+0x4A48, path+0x35F0
+//   2 PipeControl       transcoder conf enable pair
+//   3 ProgramComplete   wmProgram[0] Complete (cursor inactive)
+//   4 DDBRawValid       tracked primary/cursor raw encodable
+//   5 ClockFits         canonical plan at current CDCLK
+//   6 PlanComplete      canonical Complete, normal0+sagv enabled
+//   7 PoweredWells      pipe0 bank powered
+//   8 TimingGeometry    ht/vt vs per-link register total 1440
+//   9 Controls          pipe/plane/cursor control words
+//  10 OtherPlanesOff    plane2..5 enable bits clear
+//  11 DSBIdle           DSB0..2 enable/trigger bits clear
+//  12 ClockStable       fresh CDCLK read equals snapshot
+//  13 TimingStable      ht/vt reread equal
+//  14 Linetime          0x45270 vs canonical linetime
+//  15 PlaneSize         0x70190 vs width/height
+//  16 PrimaryDDB        hardware raw vs tracked expectation
+//  17 CursorDDB         hardware raw vs tracked expectation
+//  18 IPCRegister       0x45004 vs snapshot raw
+//  19 PrimarySurface    SURF vs wmSurface[0]
+//  20 WMRegisters       verifyWM set, controller wm0Only applied
+//  21 FrameAdvance      framecount delta over the capture
+//  22 LiveSurface       live surface vs wmSurface[0]
+// Layout (decoder: decode_diag_g18.py):
+//   [0]=1 version
+//   [1]=verdict | g16Reason<<8 | effective<<16 |
+//       configured<<24 | sampled<<32 | powered<<40
+//   [2]=prerequisite bitmap  [3]=identity bitmap
+//   [4]=binding status/pipe/ddi/plane/slot
+//   [5]=wells|poweredMask<<32 (bit per pipe bank powered)
+//   [6]=check pass bitmap    [7]=check fail bitmap
+//   [8]=firstFail index|register<<32
+//   [9]=firstFail expected|observed<<32
+//   [10]=shadow subset: fits|linetime<<1|wm<<2|
+//        wmFirstIndex<<8|wmMismatchMask<<16
+//   [11]=controller wm0Only byte|pipe wm0Only[0]<<8|
+//        pipe wm0Only[1]<<16|stored plan status<<24|
+//        stored plan htotal<<32
+//   [12]=scaler class size|fb+0x4A48 byte<<32|
+//        path+0x35F0<<40 (low 24 bits)
+//   [13]=timing register|ht<<32   [14]=vt|pipe conf<<32
+//   [15]=frameBefore|frameAfter<<32
+//   [16]=nativeHz snapshot   [17]=pixelHz
+//   [18]=primaryDDB expected|hardware<<32
+//   [19]=cursorDDB expected|hardware<<32
+//   [20]=surface expected|hardware SURF<<32
+//   [21]=live surface|ipcRaw<<32
+//   [22]=planeCtl|cursorCtl<<32
+//   [23]=planeSizeReg|hwLinetime<<32|canonicalLinetime<<48
+//   [24]=DSB0|DSB1<<32  [25]=DSB2|otherPlaneEnableMask<<32
+//   [26]=canonical WM firstMismatch index|register<<32
+//   [27]=canonical WM first expected|observed<<32
+//   [28]=shadow WM firstMismatch index|register<<32
+//   [29]=shadow WM first expected|observed<<32
+//   [30]=0x45008|0x44FE8<<32  [31]=0x44300|0x44304<<32
+//   [32]=0x45004|0x4438C<<32  [33]=fault bitmap
+//   [34..57]=pipe0 plane2..5, 6 words each: ctl|ddbRaw<<32,
+//        then WM regs paired (normal0..5, transition, sagv,
+//        sagvTransition; 9 values in 5 words, last high half 0)
+//   [58..73]=pipes B/C, 8 words each: powered|conf<<32,
+//        planeCtl|cursorCtl<<32, primaryDDB|cursorDDB<<32,
+//        wmNormal0|wmSagv<<32, linetime|framecount<<32,
+//        otherPlaneEnableMask|plane2Ctl<<32, plane3Ctl|
+//        plane4Ctl<<32, plane5Ctl|0<<32
+//   [74..95]=reserved
+enum G18Verdict : uint32_t {
+    G18NotReady=0,G18Power=1,G18Identity=2,G18DryRunSampled=3
+};
+constexpr unsigned G18CheckCount=23;
+constexpr uint32_t g18FirstFail(uint32_t passMask) {
+    for(unsigned i=0;i<G18CheckCount;++i)
+        if(!(passMask&(1U<<i)))return i;
+    return UINT32_MAX;
+}
+constexpr unsigned G18Words=96;
 } } }
 #endif

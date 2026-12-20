@@ -295,5 +295,16 @@ int main() {
            G17MissingLatch);
     assert(g17Verdict(true,true,true,true,true,true,true)==
            G17ReadyForLaterReview);
+    // G18a latch dry run: firstFail is the lowest failing check
+    // in latch order (program gate precedes clockFits, which
+    // precedes linetime/WM registers); all-pass has no fail.
+    assert(G18Words==96);
+    assert(G18CheckCount==23);
+    assert(g18FirstFail(0)==0);
+    assert(g18FirstFail((1U<<0)|(1U<<1)|(1U<<2))==3);
+    assert(g18FirstFail(((1U<<G18CheckCount)-1)&~(1U<<5))==5);
+    assert(g18FirstFail(((1U<<G18CheckCount)-1)&
+           ~((1U<<14)|(1U<<20)))==14);
+    assert(g18FirstFail((1U<<G18CheckCount)-1)==UINT32_MAX);
     return 0;
 }
