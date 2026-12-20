@@ -57,13 +57,13 @@ void XE::endDSINativeWriter(int token) {
 // retaining the GOP surface (backing/mode/flip are the suspected
 // no-fallback waits). L6 admits the org calls (G12 behavior).
 // Only the DSI lifecycle target is intercepted; peers keep org.
-static bool dsiGateNoopTarget(IOService *fb) {
+bool XE::dsiGateNoopTarget(IOService *fb) {
     return callbackXE->dsiGateDual() && callbackXE->adlnOutputWiring.dsi &&
         callbackXE->dsiGateLevel>=4 && callbackXE->dsiGateLevel<6 &&
         fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
         dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
 }
-static bool dsiGateFlipOrg(IOService *fb) {
+bool XE::dsiGateFlipOrg(IOService *fb) {
     if(!callbackXE->dsiGateDual() || !callbackXE->adlnOutputWiring.dsi ||
        !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
        !dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)))

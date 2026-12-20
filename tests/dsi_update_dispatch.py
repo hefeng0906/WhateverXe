@@ -89,6 +89,8 @@ struct XE {
  void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
  void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
  void publishDSIGateReceipt(){}
+ static bool dsiGateNoopTarget(IOService*);
+ static bool dsiGateFlipOrg(IOService*);
 
  static bool prepareDisplay13Wake(IOService*){return true;}
  // Native common completion is covered by display13_power_dispatch.py.

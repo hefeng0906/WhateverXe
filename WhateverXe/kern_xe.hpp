@@ -219,6 +219,8 @@ private:
     // Out-of-line so the parse/veto locals never grow the
     // display13BoardWiring / framebufferStart stack frames.
     void parseDSIGate();
+    static bool dsiGateNoopTarget(IOService *fb);
+    static bool dsiGateFlipOrg(IOService *fb);
     void applyDSIGateAccepted(IOService *that,bool started,
                               bool irqEnabled,bool &accepted,
                               uint64_t *acceptedReceipt);
