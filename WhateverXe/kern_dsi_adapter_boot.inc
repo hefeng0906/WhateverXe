@@ -459,6 +459,345 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     return !stop;
 }
 
+// G18a latch dry-run context: plain values/pointers captured
+// under the FB mutex -> owner lock in the pre-veto helper, so
+// the dry run itself can live in its own noinline frame (the
+// capture helper frame budget is 2048 bytes).
+struct G18DryRunContext {
+    IOService *fb;
+    OSObject *path;
+    const Display13WM::Plan *canonicalPlan,*shadowPlan;
+    const uint32_t *hwWM;
+    const uint64_t *r17;
+    uint64_t prereq,identity,faults,pixelHz,clockNativeHz,r3;
+    uint32_t bindingStatus,bindingPipe,bindingDdi;
+    uint32_t wells,width,height,canonicalHtotal;
+    uint32_t ipcRaw,controllerIPC,latency0;
+    uint32_t hwPrimaryRaw,hwCursorRaw,hwLinetime;
+    uint32_t g18TimingHt,g18TimingVt,g18PipeConf;
+    uint32_t g18FrameBefore,g18OtherPlaneMask,g18PoweredMask;
+    uint32_t g18DSB[3];
+    uint32_t g18ControllerWm0Only;
+    Display13DBUF::Range primaryRange,cursorRange;
+    bool powered,mapValid,yTiled,ipc;
+    bool fitsValid,canonicalFits,shadowFits;
+};
+
+__attribute__((noinline)) void XE::dsiGateG18DryRun(
+        const void *contextPtr) {
+    using namespace XELP::DSI::Gate;
+    const auto &x=*static_cast<const G18DryRunContext *>(
+        contextPtr);
+    auto &c=display13FBPower;
+    uint64_t *r18=dsiG18Receipt;
+    IOService *fb=x.fb;
+    OSObject *path=x.path;
+    const Display13WM::Plan *canonicalPlan=x.canonicalPlan;
+    const Display13WM::Plan *shadowPlan=x.shadowPlan;
+    const uint32_t *hwWM=x.hwWM;
+    const uint64_t *r17=x.r17;
+    const uint64_t prereq=x.prereq,identity=x.identity;
+    const uint64_t faults=x.faults,pixelHz=x.pixelHz;
+    const uint64_t clockNativeHz=x.clockNativeHz;
+    const uint64_t r3=x.r3;
+    const uint32_t bindingStatus=x.bindingStatus;
+    const uint32_t bindingPipe=x.bindingPipe;
+    const uint32_t bindingDdi=x.bindingDdi;
+    const uint32_t wells=x.wells,width=x.width,height=x.height;
+    const uint32_t canonicalHtotal=x.canonicalHtotal;
+    const uint32_t ipcRaw=x.ipcRaw;
+    const uint32_t controllerIPC=x.controllerIPC;
+    const uint32_t latency0=x.latency0;
+    const uint32_t hwPrimaryRaw=x.hwPrimaryRaw;
+    const uint32_t hwCursorRaw=x.hwCursorRaw;
+    const uint32_t hwLinetime=x.hwLinetime;
+    const uint32_t g18TimingHt=x.g18TimingHt;
+    const uint32_t g18TimingVt=x.g18TimingVt;
+    const uint32_t g18PipeConf=x.g18PipeConf;
+    const uint32_t g18FrameBefore=x.g18FrameBefore;
+    const uint32_t g18OtherPlaneMask=x.g18OtherPlaneMask;
+    const uint32_t g18PoweredMask=x.g18PoweredMask;
+    const uint32_t *g18DSB=x.g18DSB;
+    const uint32_t g18ControllerWm0Only=x.g18ControllerWm0Only;
+    const auto primaryRange=x.primaryRange;
+    const auto cursorRange=x.cursorRange;
+    const bool powered=x.powered,mapValid=x.mapValid;
+    const bool yTiled=x.yTiled,ipc=x.ipc;
+    const bool fitsValid=x.fitsValid;
+    const bool canonicalFits=x.canonicalFits;
+    const bool shadowFits=x.shadowFits;
+    (void)fb;
+    uint32_t g18ScalerSize=0,g18FbByte=0,g18PathField=0;
+    const auto &pipe=c.pipe[0];
+    auto scaler=Display13FBMemory::field<OSObject *>(
+        path,0x32C0);
+    g18ScalerSize=scaler ?
+        uint32_t(scaler->getMetaClass()->getClassSize()) : 0;
+    g18FbByte=Display13FBMemory::field<uint8_t>(fb,0x4A48);
+    g18PathField=
+        Display13FBMemory::field<uint32_t>(path,0x35F0);
+    const uint32_t primaryRawExpected=
+        Display13DBUF::hardwareRaw(c.dbuf,0,primaryRange);
+    const uint32_t cursorRawExpected=
+        Display13DBUF::hardwareRaw(c.dbuf,0,cursorRange);
+    const uint32_t hwSurf=uint32_t(r17[37]);
+    const uint32_t hwLive=uint32_t(r17[37]>>32);
+    const uint32_t hwPlaneCtl=uint32_t(r17[7]>>32);
+    const uint32_t hwCursorCtl=uint32_t(r17[36]>>32);
+    const uint32_t hwPlaneSize=uint32_t(r17[36]);
+    const uint32_t canonicalLinetime=
+        Display13WM::pipeLineTime(canonicalHtotal,pixelHz);
+    const uint32_t shadowLinetime=
+        Display13WM::pipeLineTime(4060,pixelHz);
+    // Fresh clock + timing + frame rereads for the
+    // stability checks (reads only, same lock context).
+    uint32_t frameAfter=UINT32_MAX,htAgain=UINT32_MAX;
+    uint32_t vtAgain=UINT32_MAX;
+    uint64_t nativeHzAgain=0;
+    if(powered && mapValid) {
+        const uintptr_t base=c.map->getVirtualAddress();
+        struct ClockIO {
+            uintptr_t base;
+            bool readable(uint32_t reg) const {
+                return reg==Display13Clock::DSSM ||
+                    reg==Display13Clock::PLL ||
+                    reg==Display13Clock::Control ||
+                    reg==Display13Clock::Squash;
+            }
+            uint32_t read(uint32_t reg) const {
+                return *reinterpret_cast<volatile uint32_t *>(
+                    base+reg);
+            }
+        } clockIO {base};
+        nativeHzAgain=Display13Clock::read(clockIO,
+            display13ClockVariant()).nativeHz();
+        auto read=[&](uint32_t reg) {
+            return *reinterpret_cast<volatile uint32_t *>(
+                base+reg);
+        };
+        htAgain=read(c.transcoders.timing(0));
+        vtAgain=read(c.transcoders.timing(0)+0xC);
+        frameAfter=read(0x70040);
+    }
+    // verifyWM expectation set with the controller
+    // wm0Only byte applied, per plan.
+    uint32_t wmFirstIndex[2]={UINT32_MAX,UINT32_MAX};
+    uint32_t wmFirstReg[2]={},wmFirstExp[2]={};
+    uint32_t wmFirstObs[2]={},wmMismatch[2]={};
+    for(unsigned i=0;i<2;++i) {
+        for(unsigned level=0;level<9;++level) {
+            uint32_t expected=
+                Display13WM::expectedHardwareWM(
+                    *(i?shadowPlan:canonicalPlan),level,0);
+            if(g18ControllerWm0Only &&
+               ((level>=1 && level<=5) || level==6))
+                expected=0;
+            if(hwWM[level]!=expected) {
+                wmMismatch[i]|=1U<<level;
+                if(wmFirstIndex[i]==UINT32_MAX) {
+                    wmFirstIndex[i]=level;
+                    wmFirstReg[i]=
+                        Display13WM::hardwareWMRegister(
+                            level);
+                    wmFirstExp[i]=expected;
+                    wmFirstObs[i]=hwWM[level];
+                }
+            }
+        }
+    }
+    const uint32_t htTotal=
+        ((g18TimingHt>>16)&0x3FFF)+1;
+    const uint32_t htActive=(g18TimingHt&0x3FFF)+1;
+    const uint32_t vtTotal=
+        ((g18TimingVt>>16)&0x3FFF)+1;
+    const uint64_t periodUs=pixelHz ?
+        (uint64_t(canonicalHtotal)*vtTotal*1000000+
+            pixelHz-1)/pixelHz : 0;
+    const bool cursorActive=(hwCursorCtl&0x27)!=0;
+    uint32_t pass=0;
+    auto check=[&](unsigned index,bool ok) {
+        if(ok)pass|=1U<<index;
+    };
+    check(0,bindingStatus==
+        TGLFBBinding::Status::Complete &&
+        bindingPipe==0 && bindingDdi==0);
+    check(1,g18ScalerSize>=0x58 && !g18FbByte &&
+        !g18PathField);
+    check(2,g18PipeConf!=UINT32_MAX &&
+        (g18PipeConf&0xC0000000U)==0xC0000000U);
+    check(3,pipe.wmProgram[0].status==
+        Display13WM::Status::Complete &&
+        (!cursorActive || pipe.wmProgram[1].status==
+            Display13WM::Status::Complete));
+    check(4,primaryRawExpected!=UINT32_MAX &&
+        cursorRawExpected!=UINT32_MAX);
+    check(5,fitsValid &&
+        *canonicalPlanFits);
+    check(6,*canonicalPlan.status==
+        Display13WM::Status::Complete &&
+        *canonicalPlan.normal[0].enable &&
+        *canonicalPlan.sagv.enable);
+    check(7,powered);
+    check(8,g18TimingHt!=UINT32_MAX &&
+        g18TimingVt!=UINT32_MAX && htTotal==1440 &&
+        htActive==width/2 && !(width&1) &&
+        vtTotal>=height && periodUs>=1000 &&
+        periodUs<=100000);
+    check(9,g18PipeConf!=UINT32_MAX &&
+        (g18PipeConf&0xC0000000U)==0xC0000000U &&
+        hwPlaneCtl!=UINT32_MAX &&
+        (hwPlaneCtl&(1U<<31)) &&
+        Display13WM::supportedRGBControl(hwPlaneCtl) &&
+        (((hwPlaneCtl>>10)&7)==4)==yTiled &&
+        hwCursorCtl!=UINT32_MAX && !cursorActive);
+    check(10,!g18OtherPlaneMask);
+    check(11,g18DSB[0]!=UINT32_MAX &&
+        g18DSB[1]!=UINT32_MAX &&
+        g18DSB[2]!=UINT32_MAX &&
+        !((g18DSB[0]|g18DSB[1]|g18DSB[2])&
+            ((1U<<31)|1U)));
+    check(12,nativeHzAgain &&
+        nativeHzAgain==clockNativeHz);
+    check(13,htAgain==g18TimingHt &&
+        vtAgain==g18TimingVt);
+    check(14,hwLinetime==canonicalLinetime);
+    check(15,hwPlaneSize==
+        ((uint32_t(height-1)<<16)|(width-1)));
+    check(16,hwPrimaryRaw==primaryRawExpected);
+    check(17,hwCursorRaw==cursorRawExpected);
+    check(18,ipcRaw!=UINT32_MAX);
+    check(19,hwSurf==pipe.wmSurface[0]);
+    check(20,!wmMismatch[0]);
+    check(21,g18FrameBefore!=UINT32_MAX &&
+        frameAfter!=UINT32_MAX &&
+        frameAfter!=g18FrameBefore &&
+        uint32_t(frameAfter-g18FrameBefore)<0x80000000U);
+    check(22,hwLive==pipe.wmSurface[0]);
+    const uint32_t firstFail=g18FirstFail(pass);
+    // First-fail register/expected/observed where the
+    // check has a single register; otherwise zeros and
+    // the decoder names the check.
+    uint32_t failReg=0,failExp=0,failObs=0;
+    switch(firstFail) {
+    case 2: case 9:
+        failReg=c.transcoders.control(0);
+        failExp=0xC0000000U;failObs=g18PipeConf;break;
+    case 8: case 13:
+        failReg=c.transcoders.timing(0);
+        failExp=htAgain;failObs=g18TimingHt;break;
+    case 14:
+        failReg=0x45270;failExp=canonicalLinetime;
+        failObs=hwLinetime;break;
+    case 15:
+        failReg=0x70190;
+        failExp=(uint32_t(height-1)<<16)|(width-1);
+        failObs=hwPlaneSize;break;
+    case 16:
+        failReg=0x7027C;failExp=primaryRawExpected;
+        failObs=hwPrimaryRaw;break;
+    case 17:
+        failReg=0x7017C;failExp=cursorRawExpected;
+        failObs=hwCursorRaw;break;
+    case 19:
+        failReg=0x7019C;failExp=pipe.wmSurface[0];
+        failObs=hwSurf;break;
+    case 20:
+        failReg=wmFirstReg[0];failExp=wmFirstExp[0];
+        failObs=wmFirstObs[0];break;
+    case 22:
+        failReg=0x701AC;failExp=pipe.wmSurface[0];
+        failObs=hwLive;break;
+    default:break;
+    }
+    r18[2]=prereq;r18[3]=identity;r18[4]=r3;
+    r18[5]=uint64_t(wells)|
+        (uint64_t(g18PoweredMask)<<32);
+    r18[6]=pass;
+    r18[7]=(~pass)&((1U<<G18CheckCount)-1);
+    r18[8]=uint64_t(firstFail)|(uint64_t(failReg)<<32);
+    r18[9]=uint64_t(failExp)|(uint64_t(failObs)<<32);
+    r18[10]=uint64_t(fitsValid &&
+            *shadowPlanFits)|
+        (uint64_t(hwLinetime==shadowLinetime)<<1)|
+        (uint64_t(!wmMismatch[1])<<2)|
+        (uint64_t(wmFirstIndex[1]&0xFF)<<8)|
+        (uint64_t(wmMismatch[1])<<16);
+    r18[11]=uint64_t(g18ControllerWm0Only&0xFF)|
+        (uint64_t(pipe.wm0Only[0])<<8)|
+        (uint64_t(pipe.wm0Only[1])<<16)|
+        (uint64_t(static_cast<uint32_t>(
+            pipe.wm[0].status)&0xFF)<<24)|
+        (uint64_t(pipe.wm[0].htotal)<<32);
+    r18[12]=uint64_t(g18ScalerSize)|
+        (uint64_t(g18FbByte&0xFF)<<32)|
+        (uint64_t(g18PathField&0xFFFFFF)<<40);
+    r18[15]=uint64_t(g18FrameBefore)|
+        (uint64_t(frameAfter)<<32);
+    r18[16]=clockNativeHz;r18[17]=pixelHz;
+    r18[18]=uint64_t(primaryRawExpected)|
+        (uint64_t(hwPrimaryRaw)<<32);
+    r18[19]=uint64_t(cursorRawExpected)|
+        (uint64_t(hwCursorRaw)<<32);
+    r18[20]=uint64_t(pipe.wmSurface[0])|
+        (uint64_t(hwSurf)<<32);
+    r18[21]=uint64_t(hwLive)|(uint64_t(ipcRaw)<<32);
+    r18[22]=uint64_t(hwPlaneCtl)|
+        (uint64_t(hwCursorCtl)<<32);
+    r18[23]=uint64_t(hwPlaneSize)|
+        (uint64_t(hwLinetime&0xFFFF)<<32)|
+        (uint64_t(canonicalLinetime&0xFFFF)<<48);
+    r18[24]=uint64_t(g18DSB[0])|
+        (uint64_t(g18DSB[1])<<32);
+    r18[25]=uint64_t(g18DSB[2])|
+        (uint64_t(g18OtherPlaneMask)<<32);
+    r18[26]=uint64_t(wmFirstIndex[0])|
+        (uint64_t(wmFirstReg[0])<<32);
+    r18[27]=uint64_t(wmFirstExp[0])|
+        (uint64_t(wmFirstObs[0])<<32);
+    r18[28]=uint64_t(wmFirstIndex[1])|
+        (uint64_t(wmFirstReg[1])<<32);
+    r18[29]=uint64_t(wmFirstExp[1])|
+        (uint64_t(wmFirstObs[1])<<32);
+    r18[33]=faults;
+    // Enabled-only match for both domains (Kimi G17):
+    // firmware enables normal0+SAGV only, so full
+    // equality is policy distance. Pure CPU on the
+    // already-sampled registers; canonical constant
+    // stays 2880 this round, the switch is the next
+    // single variable and this predicts its outcome.
+    const auto enabledCan=
+        Display13WM::compareEnabledHardwareWM(
+            *canonicalPlan,hwWM,canonicalLinetime);
+    const auto enabledShadow=
+        Display13WM::compareEnabledHardwareWM(
+            *shadowPlan,hwWM,shadowLinetime);
+    r18[74]=uint64_t(enabledCan.matchMask)|
+        (uint64_t(enabledCan.mismatchMask)<<32);
+    r18[75]=uint64_t(enabledShadow.matchMask)|
+        (uint64_t(enabledShadow.mismatchMask)<<32);
+    r18[76]=uint64_t(enabledShadow.enabledMask)|
+        (uint64_t(enabledCan.complete)<<32)|
+        (uint64_t(enabledShadow.complete)<<40);
+    // WM0 rounding inputs: blocks-per-line, latency0,
+    // IPC raw vs controller byte vs value used.
+    const uint32_t bpl=(width*4+511)/512+1;
+    r18[77]=uint64_t(bpl&0xFFFF)|
+        (uint64_t(latency0&0xFFFF)<<16)|
+        (uint64_t(ipcRaw&0xFF)<<32)|
+        (uint64_t(controllerIPC&0xFF)<<40)|
+        (uint64_t(ipc)<<48);
+    r18[78]=uint64_t(hwWM[0]&0xFFF)|
+        (uint64_t(*canonicalPlan.normal[0].
+            blocks&0xFFF)<<16)|
+        (uint64_t(*shadowPlan.normal[0].
+            blocks&0xFFF)<<32);
+    r18[79]=uint64_t(fitsValid &&
+            *shadowPlanFits)|
+        (uint64_t(hwLinetime==shadowLinetime)<<1)|
+        (uint64_t(enabledShadow.complete)<<2)|
+        (uint64_t(!wmMismatch[1])<<3);
+}
+
 // G16 pre-veto WM observation. Donor order is allocate -> IRQ ->
 // heartbeat -> adopt -> latency -> accepted -> WM/DBUF/scanout, so
 // at L2 the accepted veto left both WM plans unsampled (G15r
@@ -1152,282 +1491,42 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             r17[53]=uint64_t(allocationRange.start&0xFFFF)|
                 (uint64_t(allocationRange.end&0xFFFF)<<32);
         }
-        // G18a latch dry run: replay adlnVerifyWMLatch -> latch
-        // check order read-only against the hypothetical
-        // canonical plan, recording every check instead of
-        // short-circuiting. No arm, flush, wait or write; the
-        // frame delta is two samples across this capture.
+        // G18a latch dry run in its own noinline frame.
         {
             g18Sampled=true;g18Powered=powered;
             g18VerdictValue=G18DryRunSampled;
-            const auto &pipe=c.pipe[0];
-            auto scaler=Display13FBMemory::field<OSObject *>(
-                path,0x32C0);
-            g18ScalerSize=scaler ?
-                uint32_t(scaler->getMetaClass()->getClassSize()) : 0;
-            g18FbByte=Display13FBMemory::field<uint8_t>(fb,0x4A48);
-            g18PathField=
-                Display13FBMemory::field<uint32_t>(path,0x35F0);
-            const uint32_t primaryRawExpected=
-                Display13DBUF::hardwareRaw(c.dbuf,0,tracked.primary);
-            const uint32_t cursorRawExpected=
-                Display13DBUF::hardwareRaw(c.dbuf,0,tracked.cursor);
-            const uint32_t hwSurf=uint32_t(r17[37]);
-            const uint32_t hwLive=uint32_t(r17[37]>>32);
-            const uint32_t hwPlaneCtl=uint32_t(r17[7]>>32);
-            const uint32_t hwCursorCtl=uint32_t(r17[36]>>32);
-            const uint32_t hwPlaneSize=uint32_t(r17[36]);
-            const uint32_t canonicalLinetime=
-                Display13WM::pipeLineTime(canonicalHtotal,pixelHz);
-            const uint32_t shadowLinetime=
-                Display13WM::pipeLineTime(4060,pixelHz);
-            // Fresh clock + timing + frame rereads for the
-            // stability checks (reads only, same lock context).
-            uint32_t frameAfter=UINT32_MAX,htAgain=UINT32_MAX;
-            uint32_t vtAgain=UINT32_MAX;
-            uint64_t nativeHzAgain=0;
-            if(powered && mapValid) {
-                const uintptr_t base=c.map->getVirtualAddress();
-                struct ClockIO {
-                    uintptr_t base;
-                    bool readable(uint32_t reg) const {
-                        return reg==Display13Clock::DSSM ||
-                            reg==Display13Clock::PLL ||
-                            reg==Display13Clock::Control ||
-                            reg==Display13Clock::Squash;
-                    }
-                    uint32_t read(uint32_t reg) const {
-                        return *reinterpret_cast<volatile uint32_t *>(
-                            base+reg);
-                    }
-                } clockIO {base};
-                nativeHzAgain=Display13Clock::read(clockIO,
-                    display13ClockVariant()).nativeHz();
-                auto read=[&](uint32_t reg) {
-                    return *reinterpret_cast<volatile uint32_t *>(
-                        base+reg);
-                };
-                htAgain=read(c.transcoders.timing(0));
-                vtAgain=read(c.transcoders.timing(0)+0xC);
-                frameAfter=read(0x70040);
-            }
-            // verifyWM expectation set with the controller
-            // wm0Only byte applied, per plan.
-            uint32_t wmFirstIndex[2]={UINT32_MAX,UINT32_MAX};
-            uint32_t wmFirstReg[2]={},wmFirstExp[2]={};
-            uint32_t wmFirstObs[2]={},wmMismatch[2]={};
-            for(unsigned i=0;i<2;++i) {
-                for(unsigned level=0;level<9;++level) {
-                    uint32_t expected=
-                        Display13WM::expectedHardwareWM(
-                            *plans[i],level,0);
-                    if(g18ControllerWm0Only &&
-                       ((level>=1 && level<=5) || level==6))
-                        expected=0;
-                    if(hwWM[level]!=expected) {
-                        wmMismatch[i]|=1U<<level;
-                        if(wmFirstIndex[i]==UINT32_MAX) {
-                            wmFirstIndex[i]=level;
-                            wmFirstReg[i]=
-                                Display13WM::hardwareWMRegister(
-                                    level);
-                            wmFirstExp[i]=expected;
-                            wmFirstObs[i]=hwWM[level];
-                        }
-                    }
-                }
-            }
-            const uint32_t htTotal=
-                ((g18TimingHt>>16)&0x3FFF)+1;
-            const uint32_t htActive=(g18TimingHt&0x3FFF)+1;
-            const uint32_t vtTotal=
-                ((g18TimingVt>>16)&0x3FFF)+1;
-            const uint64_t periodUs=pixelHz ?
-                (uint64_t(canonicalHtotal)*vtTotal*1000000+
-                    pixelHz-1)/pixelHz : 0;
-            const bool cursorActive=(hwCursorCtl&0x27)!=0;
-            uint32_t pass=0;
-            auto check=[&](unsigned index,bool ok) {
-                if(ok)pass|=1U<<index;
-            };
-            check(0,binding.status==
-                TGLFBBinding::Status::Complete &&
-                binding.pipe==0 && binding.ddi==0);
-            check(1,g18ScalerSize>=0x58 && !g18FbByte &&
-                !g18PathField);
-            check(2,g18PipeConf!=UINT32_MAX &&
-                (g18PipeConf&0xC0000000U)==0xC0000000U);
-            check(3,pipe.wmProgram[0].status==
-                Display13WM::Status::Complete &&
-                (!cursorActive || pipe.wmProgram[1].status==
-                    Display13WM::Status::Complete));
-            check(4,primaryRawExpected!=UINT32_MAX &&
-                cursorRawExpected!=UINT32_MAX);
-            check(5,evaluation.fitsValid &&
-                evaluation.canonicalFits);
-            check(6,evaluation.canonical.status==
-                Display13WM::Status::Complete &&
-                evaluation.canonical.normal[0].enable &&
-                evaluation.canonical.sagv.enable);
-            check(7,powered);
-            check(8,g18TimingHt!=UINT32_MAX &&
-                g18TimingVt!=UINT32_MAX && htTotal==1440 &&
-                htActive==width/2 && !(width&1) &&
-                vtTotal>=height && periodUs>=1000 &&
-                periodUs<=100000);
-            check(9,g18PipeConf!=UINT32_MAX &&
-                (g18PipeConf&0xC0000000U)==0xC0000000U &&
-                hwPlaneCtl!=UINT32_MAX &&
-                (hwPlaneCtl&(1U<<31)) &&
-                Display13WM::supportedRGBControl(hwPlaneCtl) &&
-                (((hwPlaneCtl>>10)&7)==4)==yTiled &&
-                hwCursorCtl!=UINT32_MAX && !cursorActive);
-            check(10,!g18OtherPlaneMask);
-            check(11,g18DSB[0]!=UINT32_MAX &&
-                g18DSB[1]!=UINT32_MAX &&
-                g18DSB[2]!=UINT32_MAX &&
-                !((g18DSB[0]|g18DSB[1]|g18DSB[2])&
-                    ((1U<<31)|1U)));
-            check(12,nativeHzAgain &&
-                nativeHzAgain==clock.nativeHz());
-            check(13,htAgain==g18TimingHt &&
-                vtAgain==g18TimingVt);
-            check(14,hwLinetime==canonicalLinetime);
-            check(15,hwPlaneSize==
-                ((uint32_t(height-1)<<16)|(width-1)));
-            check(16,hwPrimaryRaw==primaryRawExpected);
-            check(17,hwCursorRaw==cursorRawExpected);
-            check(18,ipcRaw!=UINT32_MAX);
-            check(19,hwSurf==pipe.wmSurface[0]);
-            check(20,!wmMismatch[0]);
-            check(21,g18FrameBefore!=UINT32_MAX &&
-                frameAfter!=UINT32_MAX &&
-                frameAfter!=g18FrameBefore &&
-                uint32_t(frameAfter-g18FrameBefore)<0x80000000U);
-            check(22,hwLive==pipe.wmSurface[0]);
-            const uint32_t firstFail=g18FirstFail(pass);
-            // First-fail register/expected/observed where the
-            // check has a single register; otherwise zeros and
-            // the decoder names the check.
-            uint32_t failReg=0,failExp=0,failObs=0;
-            switch(firstFail) {
-            case 2: case 9:
-                failReg=c.transcoders.control(0);
-                failExp=0xC0000000U;failObs=g18PipeConf;break;
-            case 8: case 13:
-                failReg=c.transcoders.timing(0);
-                failExp=htAgain;failObs=g18TimingHt;break;
-            case 14:
-                failReg=0x45270;failExp=canonicalLinetime;
-                failObs=hwLinetime;break;
-            case 15:
-                failReg=0x70190;
-                failExp=(uint32_t(height-1)<<16)|(width-1);
-                failObs=hwPlaneSize;break;
-            case 16:
-                failReg=0x7027C;failExp=primaryRawExpected;
-                failObs=hwPrimaryRaw;break;
-            case 17:
-                failReg=0x7017C;failExp=cursorRawExpected;
-                failObs=hwCursorRaw;break;
-            case 19:
-                failReg=0x7019C;failExp=pipe.wmSurface[0];
-                failObs=hwSurf;break;
-            case 20:
-                failReg=wmFirstReg[0];failExp=wmFirstExp[0];
-                failObs=wmFirstObs[0];break;
-            case 22:
-                failReg=0x701AC;failExp=pipe.wmSurface[0];
-                failObs=hwLive;break;
-            default:break;
-            }
-            r18[2]=prereq;r18[3]=identity;r18[4]=r[3];
-            r18[5]=uint64_t(wells)|
-                (uint64_t(g18PoweredMask)<<32);
-            r18[6]=pass;
-            r18[7]=(~pass)&((1U<<G18CheckCount)-1);
-            r18[8]=uint64_t(firstFail)|(uint64_t(failReg)<<32);
-            r18[9]=uint64_t(failExp)|(uint64_t(failObs)<<32);
-            r18[10]=uint64_t(evaluation.fitsValid &&
-                    evaluation.shadowFits)|
-                (uint64_t(hwLinetime==shadowLinetime)<<1)|
-                (uint64_t(!wmMismatch[1])<<2)|
-                (uint64_t(wmFirstIndex[1]&0xFF)<<8)|
-                (uint64_t(wmMismatch[1])<<16);
-            r18[11]=uint64_t(g18ControllerWm0Only&0xFF)|
-                (uint64_t(pipe.wm0Only[0])<<8)|
-                (uint64_t(pipe.wm0Only[1])<<16)|
-                (uint64_t(static_cast<uint32_t>(
-                    pipe.wm[0].status)&0xFF)<<24)|
-                (uint64_t(pipe.wm[0].htotal)<<32);
-            r18[12]=uint64_t(g18ScalerSize)|
-                (uint64_t(g18FbByte&0xFF)<<32)|
-                (uint64_t(g18PathField&0xFFFFFF)<<40);
-            r18[15]=uint64_t(g18FrameBefore)|
-                (uint64_t(frameAfter)<<32);
-            r18[16]=clock.nativeHz();r18[17]=pixelHz;
-            r18[18]=uint64_t(primaryRawExpected)|
-                (uint64_t(hwPrimaryRaw)<<32);
-            r18[19]=uint64_t(cursorRawExpected)|
-                (uint64_t(hwCursorRaw)<<32);
-            r18[20]=uint64_t(pipe.wmSurface[0])|
-                (uint64_t(hwSurf)<<32);
-            r18[21]=uint64_t(hwLive)|(uint64_t(ipcRaw)<<32);
-            r18[22]=uint64_t(hwPlaneCtl)|
-                (uint64_t(hwCursorCtl)<<32);
-            r18[23]=uint64_t(hwPlaneSize)|
-                (uint64_t(hwLinetime&0xFFFF)<<32)|
-                (uint64_t(canonicalLinetime&0xFFFF)<<48);
-            r18[24]=uint64_t(g18DSB[0])|
-                (uint64_t(g18DSB[1])<<32);
-            r18[25]=uint64_t(g18DSB[2])|
-                (uint64_t(g18OtherPlaneMask)<<32);
-            r18[26]=uint64_t(wmFirstIndex[0])|
-                (uint64_t(wmFirstReg[0])<<32);
-            r18[27]=uint64_t(wmFirstExp[0])|
-                (uint64_t(wmFirstObs[0])<<32);
-            r18[28]=uint64_t(wmFirstIndex[1])|
-                (uint64_t(wmFirstReg[1])<<32);
-            r18[29]=uint64_t(wmFirstExp[1])|
-                (uint64_t(wmFirstObs[1])<<32);
-            r18[33]=faults;
-            // Enabled-only match for both domains (Kimi G17):
-            // firmware enables normal0+SAGV only, so full
-            // equality is policy distance. Pure CPU on the
-            // already-sampled registers; canonical constant
-            // stays 2880 this round, the switch is the next
-            // single variable and this predicts its outcome.
-            const auto enabledCan=
-                Display13WM::compareEnabledHardwareWM(
-                    evaluation.canonical,hwWM,canonicalLinetime);
-            const auto enabledShadow=
-                Display13WM::compareEnabledHardwareWM(
-                    evaluation.shadow,hwWM,shadowLinetime);
-            r18[74]=uint64_t(enabledCan.matchMask)|
-                (uint64_t(enabledCan.mismatchMask)<<32);
-            r18[75]=uint64_t(enabledShadow.matchMask)|
-                (uint64_t(enabledShadow.mismatchMask)<<32);
-            r18[76]=uint64_t(enabledShadow.enabledMask)|
-                (uint64_t(enabledCan.complete)<<32)|
-                (uint64_t(enabledShadow.complete)<<40);
-            // WM0 rounding inputs: blocks-per-line, latency0,
-            // IPC raw vs controller byte vs value used.
-            const uint32_t bpl=(width*4+511)/512+1;
-            r18[77]=uint64_t(bpl&0xFFFF)|
-                (uint64_t(c.latency.us[0]&0xFFFF)<<16)|
-                (uint64_t(ipcRaw&0xFF)<<32)|
-                (uint64_t(controllerIPC&0xFF)<<40)|
-                (uint64_t(ipc)<<48);
-            r18[78]=uint64_t(hwWM[0]&0xFFF)|
-                (uint64_t(evaluation.canonical.normal[0].
-                    blocks&0xFFF)<<16)|
-                (uint64_t(evaluation.shadow.normal[0].
-                    blocks&0xFFF)<<32);
-            r18[79]=uint64_t(evaluation.fitsValid &&
-                    evaluation.shadowFits)|
-                (uint64_t(hwLinetime==shadowLinetime)<<1)|
-                (uint64_t(enabledShadow.complete)<<2)|
-                (uint64_t(!wmMismatch[1])<<3);
+            G18DryRunContext x {};
+            x.fb=fb;x.path=path;
+            x.canonicalPlan=&evaluation.canonical;
+            x.shadowPlan=&evaluation.shadow;
+            x.hwWM=hwWM;x.r17=r17;
+            x.prereq=prereq;x.identity=identity;x.faults=faults;
+            x.pixelHz=pixelHz;x.clockNativeHz=clock.nativeHz();
+            x.r3=r[3];
+            x.bindingStatus=static_cast<uint32_t>(binding.status);
+            x.bindingPipe=binding.pipe;x.bindingDdi=binding.ddi;
+            x.wells=wells;x.width=width;x.height=height;
+            x.canonicalHtotal=canonicalHtotal;
+            x.ipcRaw=ipcRaw;x.controllerIPC=controllerIPC;
+            x.latency0=c.latency.us[0];
+            x.hwPrimaryRaw=hwPrimaryRaw;
+            x.hwCursorRaw=hwCursorRaw;x.hwLinetime=hwLinetime;
+            x.g18TimingHt=g18TimingHt;x.g18TimingVt=g18TimingVt;
+            x.g18PipeConf=g18PipeConf;
+            x.g18FrameBefore=g18FrameBefore;
+            x.g18OtherPlaneMask=g18OtherPlaneMask;
+            x.g18PoweredMask=g18PoweredMask;
+            x.g18DSB[0]=g18DSB[0];x.g18DSB[1]=g18DSB[1];
+            x.g18DSB[2]=g18DSB[2];
+            x.g18ControllerWm0Only=g18ControllerWm0Only;
+            x.primaryRange=tracked.primary;
+            x.cursorRange=tracked.cursor;
+            x.powered=powered;x.mapValid=mapValid;
+            x.yTiled=yTiled;x.ipc=ipc;
+            x.fitsValid=evaluation.fitsValid;
+            x.canonicalFits=evaluation.canonicalFits;
+            x.shadowFits=evaluation.shadowFits;
+            dsiGateG18DryRun(&x);
         }
         // Fill ext[26..49] + evidence bit2 regardless of
         // canonical status; first pair still wins.

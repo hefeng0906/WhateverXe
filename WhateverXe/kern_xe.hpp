@@ -260,6 +260,7 @@ private:
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
     void dsiGateCapturePreVetoWM(IOService *that);
+    void dsiGateG18DryRun(const void *context);
     void flushDSIGateReceipt();
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
                     uint32_t ownershipAdd=0);
