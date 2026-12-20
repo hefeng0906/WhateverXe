@@ -193,8 +193,6 @@ private:
     // G4 prefix-proof receipt; member storage keeps the bootstrap frame
     // inside its stack budget (published as WEXDSIPrefixReceipt/Handoff).
     XELP::DSI::PrefixReceipt dsiPrefixReceipt;
-    // G5 periodic-restore receipt (WEXDSIPeriodicReceipt, 16x uint64).
-    XELP::DSI::PeriodicReceipt dsiPeriodicReceipt;
     void publishDSILiveGate();
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);

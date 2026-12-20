@@ -91,14 +91,7 @@ __attribute__((noinline)) void XE::captureDSIBoot(volatile uint8_t *base,uint64_
             if(readable(reg))*reinterpret_cast<volatile uint32_t *>(base+reg)=value;
         }
     } io {base,length};
-    // G5: opt-in periodic-bit restore, dual adopt path only. The audit
-    // above already recorded the firmware-original state read-only; the
-    // certificate below is unchanged and still proves every register.
-    if(checkKernelArgument("-wex-dsi-periodic-restore") &&
-       checkKernelArgument("-wex-dsi-adopt-dual"))
-        XELP::DSI::restorePeriodic(io,normal,dsiProfile,admitted,dsiPeriodicReceipt);
     XELP::DSI::captureBoot(io,normal,dsiProfile,xelpMemory,admitted,dsiBoot,mirrorPrepared);
-    dsiPeriodicReceipt.words[15]=uint32_t(dsiBoot.status);
 }
 
 bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {

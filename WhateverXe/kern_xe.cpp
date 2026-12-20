@@ -4231,7 +4231,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
                 // Exact dual-link witness only; no Profile temporary in
                 // this bootstrap frame. Certificate gates re-verify all.
                 uint32_t secondary=0,command=0;cached(0x6B404,secondary);cached(0x6B034,command);
-                const uint32_t kind=(secondary==0x10 && command==0x20000001U)?1:0;
+                const uint32_t kind=(secondary==0x10 && (command&~1U)==0x20000000U)?1:0;
                 auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0,kind);
                 pci->setProperty("WEXDSIReadout",&decoded,sizeof(decoded));
             }
@@ -4299,7 +4299,6 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     }
     if(displayRequested && board.dsi) {
         captureDSIBoot(io.base,io.length,result,barReady && reservationReady && !mirrorFailed,mirrorPrepared);
-        pci->setProperty("WEXDSIPeriodicReceipt",&dsiPeriodicReceipt,sizeof(dsiPeriodicReceipt));
     }
 	dsiLiveGate[8]=7;
 	if(mirrorFailed)dsiLiveGate[9]|=1ULL<<7;

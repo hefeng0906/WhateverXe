@@ -43,13 +43,14 @@ struct IO {
 };
 Profile profile(){Profile p;p.status=ProfileStatus::Valid;p.lanes=4;p.mode={135255,1080,46,22,2,1920,82,40,2,86,154};return p;}
 Boot capture(IO &io){return captureBoot(io,AlderLakeN::readDisplay(io,true),profile(),io.memory,true);}
-// G5 dual-link fixture: G1 snapshot values, periodic bit selectable.
+// Dual-link fixture: G1 snapshot values; argument is the read-only
+// FRAME_IN_PROGRESS status bit (CMD_FRMCTL bit0), periodic stays set.
 Profile dualProfile(){Profile p;p.status=ProfileStatus::Valid;p.lanes=4;p.transport=1;
  p.mode={397550,2560,1500,1000,12,1600,32,20,4,271,170};return p;}
-IO dualIO(bool periodic){
+IO dualIO(bool frameInProgress){
  IO io;io.regs[0x7B808]=0xC0000000;io.regs[0x6BC00]=0x80030006;io.regs[0x6B894]=1;
  io.regs[0x6B030]=0x18160300;io.regs[0x6B404]=0x10;
- io.regs[0x6B034]=periodic?0x20000001:0x20000000;io.regs[0x6B834]=periodic?1:0;
+ io.regs[0x6B034]=frameInProgress?0x20000001:0x20000000;io.regs[0x6B834]=frameInProgress?1:0;
  io.regs[0x78000]=0x80000500;io.regs[0x78004]=0x80008500;
  io.regs[0x48400]=0x80080000;io.regs[0x48408]=0xC0000000;
  io.regs[0x164280]=0x01E07005;io.regs[0x16428C]=0x00F001F0;io.regs[0x164290]=0x1A84;
@@ -114,76 +115,41 @@ int main(int argc,char **argv){
    assert(!captureBoot(bad,AlderLakeN::readDisplay(bad,true),p,bad.memory,true).usable());
   }
  }
- // G5: periodic-bit restore. Good boot zero-write; cleared bit restored
- // on both links only after the hypothetical decode proves the rest of
- // the certificate; every other drift is zero-write fail-closed.
+ // G6: CMD_FRMCTL bit0 is FRAME_IN_PROGRESS (read-only status), bit29 is
+ // PERIODIC_FRAME_UPDATE_ENABLE. Both bit0 states certify with zero writes;
+ // periodic clear or request/null bits set still fail Transport. A bit0
+ // flip inside the PTE window no longer yields a false Changed (G3), while
+ // a bit29 change still breaks source identity.
  {
   const auto p=dualProfile();
-  { // already-good
-   IO io=dualIO(true);PeriodicReceipt r;
-   assert(restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(io.writes.empty() && r.words[0]==1 && r.words[1]==1 && !r.words[7]);
-   assert(r.words[3]==0x20000001 && r.words[5]==1 && r.words[11]==12345);
+  for(bool inProgress:{false,true}){
+   IO io=dualIO(inProgress);
+   auto b=captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true);
+   assert(b.usable() && b.source.complete() && io.writes.empty());
+   PrefixReceipt r;
+   assert(verifyBootPrefix(io,b,io.memory,&r) && b.complete() && r.words[1]==1);
+   assert(io.writes.empty());
   }
-  { // both links cleared: exact two writes, then capture passes
-   IO io=dualIO(false);PeriodicReceipt r;
-   auto normal=AlderLakeN::readDisplay(io,true);
-   assert(!captureBoot(io,normal,p,io.memory,true).usable()); // gate intact
-   assert(restorePeriodic(io,normal,p,true,r));
-   assert((io.writeLog==std::vector<std::pair<uint32_t,uint32_t>>{{0x6B834,1},{0x6B034,0x20000001}}));
-   assert(r.words[1]==2 && r.words[7]==3 && r.words[3]==0x20000000 && r.words[4]==0x20000001);
-   assert(!r.words[5] && r.words[6]==1 && r.words[8]==uint32_t(ReadoutStatus::Complete));
-   assert(r.words[9]==uint32_t(ReadoutStatus::Complete) && r.words[10]==(1|(1ULL<<32)));
-   auto b=captureBoot(io,normal,p,io.memory,true);
-   assert(b.usable() && verifyBootPrefix(io,b,io.memory) && b.complete());
+  for(auto bad:{0U,1U,0x10000000U,0x30000000U,0x80000000U,0xA0000000U,0x20000002U}){
+   IO io=dualIO(false);io.regs[0x6B034]=bad;
+   assert(!captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true).usable());
+   assert(io.writes.empty());
   }
-  { // secondary already set: primary only
-   IO io=dualIO(false);io.regs[0x6B834]=1;PeriodicReceipt r;
-   assert(restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert((io.writeLog==std::vector<std::pair<uint32_t,uint32_t>>{{0x6B034,0x20000001}}));
-   assert(r.words[1]==2 && r.words[7]==2);
+  { // bit0 flips 1->0 during the PTE scan: first attempt still passes
+   IO io=dualIO(true);
+   auto b=captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true);
+   assert(b.usable());
+   io.changeAt=4;io.changeReg=0x6B034;PrefixReceipt r;
+   assert(verifyBootPrefix(io,b,io.memory,&r) && b.complete());
+   assert(r.words[1]==1 && !r.words[4] && io.writes.empty());
   }
-  for(auto bad:{0U,1U,0x20000002U}){ // unknown primary state
-   IO io=dualIO(false);io.regs[0x6B034]=bad;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(io.writes.empty() && r.words[1]==3 && r.words[2]==0x6B034);
-  }
-  { // garbage secondary
-   IO io=dualIO(false);io.regs[0x6B834]=2;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(io.writes.empty() && r.words[1]==3 && r.words[2]==0x6B834);
-  }
-  for(auto change:std::map<uint32_t,uint32_t>{{0x78000,0},{0x6B404,0},{0x6B000,0x059F04FE},
-   {0x7B808,0},{0x45404,0}}){ // side drift: peers/hypothetical blocks writes
-   IO io=dualIO(false);io.regs[change.first]=change.second;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(io.writes.empty() && (r.words[1]==3 || r.words[1]==4));
-  }
-  { // single-link profile and not-admitted/invalid: not applicable
-   IO io;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),profile(),true,r));
-   assert(io.writes.empty() && !r.words[1]);
-   IO dual=dualIO(false);
-   assert(!restorePeriodic(dual,AlderLakeN::readDisplay(dual,true),p,false,r));
-   Profile invalid;invalid.transport=1;
-   assert(!restorePeriodic(dual,AlderLakeN::readDisplay(dual,true),invalid,true,r));
-   assert(dual.writes.empty() && !r.words[1]);
-  }
-  { // write does not stick: readback fail, no rollback of a third state
-   IO io=dualIO(false);io.ignoreWrites=true;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(r.words[1]==5 && r.words[2]==0x6B834 && io.writes.size()==1 && !(r.words[7]&4));
-  }
-  { // corrupted secondary readback: third value, never touched again
-   IO io=dualIO(false);io.corruptWriteReg=0x6B834;io.corruptWriteValue=2;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(r.words[1]==5 && io.regs[0x6B834]==2 && io.writes.size()==1);
-  }
-  { // post-write drift: rolled back to the boot's original values
-   IO io=dualIO(false);io.driftOnWrite=io.driftOnce=true;PeriodicReceipt r;
-   assert(!restorePeriodic(io,AlderLakeN::readDisplay(io,true),p,true,r));
-   assert(r.words[1]==7 && (r.words[7]&4) && io.regs[0x6B034]==0x20000000 && !io.regs[0x6B834]);
-   assert(io.writes.size()==4);
+  { // source identity: bit0 exempt, bit29 not
+   IO io=dualIO(true);
+   auto b=captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true);
+   assert(b.usable() && sourceUnchanged(io,b.source));
+   io.regs[0x6B034]=0x20000000;assert(sourceUnchanged(io,b.source));
+   io.regs[0x6B034]=0x00000001;assert(!sourceUnchanged(io,b.source));
+   io.regs[0x6B034]=0x20000001;assert(sourceUnchanged(io,b.source));
   }
  }
  IO io;auto boot=capture(io);assert(boot.status==BootStatus::Candidate && !boot.complete());
