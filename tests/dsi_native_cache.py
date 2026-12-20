@@ -11,7 +11,9 @@ functions=re.search(r'static bool dsiCachePath\([^;{]*\{.*?\n\}',s,re.S)[0]+'\n'
 binding=re.search(r'static TGLFBBinding::Readout adlnInspectPathBinding\([^;{]*\{.*?\n\}',s,re.S)[0]
 boot=(root/'tests/dsi_boot.cpp').read_text();io=boot[boot.index('struct IO {'):boot.index('Boot capture(')]
 # Non-source cache-word drift must be caught by the two snapshots as well.
-io=io.replace('bool driftOnWrite=false,strict=false;','bool driftOnWrite=false,strict=false,cacheDrift=false;unsigned cacheReads=0;')
+assert 'bool driftOnWrite=false,driftOnce=false,strict=false,ignoreWrites=false;' in io
+io=io.replace('bool driftOnWrite=false,driftOnce=false,strict=false,ignoreWrites=false;','bool driftOnWrite=false,driftOnce=false,strict=false,ignoreWrites=false,cacheDrift=false;unsigned cacheReads=0;')
+assert 'cacheDrift=false' in io
 assert 'reads.push_back(reg);auto v=regs[reg];' in io
 io=io.replace('reads.push_back(reg);auto v=regs[reg];','reads.push_back(reg);if(cacheDrift && reg==0x701CC && ++cacheReads==2)++regs[reg];auto v=regs[reg];')
 if len(sys.argv)>1:

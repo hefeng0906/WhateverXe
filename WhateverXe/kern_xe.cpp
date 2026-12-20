@@ -4297,8 +4297,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         mirrorFailed=!mirrorPrepared;
         AlderLakeN::readDisplay(io,barReady,result);
     }
-    if(displayRequested && board.dsi)
+    if(displayRequested && board.dsi) {
         captureDSIBoot(io.base,io.length,result,barReady && reservationReady && !mirrorFailed,mirrorPrepared);
+        pci->setProperty("WEXDSIPeriodicReceipt",&dsiPeriodicReceipt,sizeof(dsiPeriodicReceipt));
+    }
 	dsiLiveGate[8]=7;
 	if(mirrorFailed)dsiLiveGate[9]|=1ULL<<7;
 	dsiLiveGate[11]=uint64_t(dsiBoot.status)|(uint64_t(dsiBoot.source.status)<<8)|

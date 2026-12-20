@@ -3,6 +3,7 @@
   "-wex-dsi-60hz": [],
   "-wex-dsi-adopt": [],
   "-wex-dsi-adopt-dual": [],
+  "-wex-dsi-periodic-restore": [],
   "-wex-dsi-panel-only": [],
   "-wex-dsi-command-test": [],
   "-wex-dsi-panel-test": [],

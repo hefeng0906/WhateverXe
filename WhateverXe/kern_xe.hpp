@@ -193,6 +193,8 @@ private:
     // G4 prefix-proof receipt; member storage keeps the bootstrap frame
     // inside its stack budget (published as WEXDSIPrefixReceipt/Handoff).
     XELP::DSI::PrefixReceipt dsiPrefixReceipt;
+    // G5 periodic-restore receipt (WEXDSIPeriodicReceipt, 16x uint64).
+    XELP::DSI::PeriodicReceipt dsiPeriodicReceipt;
     void publishDSILiveGate();
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
@@ -575,7 +577,7 @@ private:
 	static bool wrapDisplay13FBProcessIRQ(IOService *controller);
 	static void wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *source,int count);
     void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
-    void captureDSIBoot(volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool,bool);
+    void captureDSIBoot(volatile uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool,bool);
 	void adlnBootstrap(IOPCIDevice *pci);
 	uint16_t tglDeviceId {0}; // Physical PCI ID, not a DeviceProperties override.
 	mach_vm_address_t orgTGLEnableCombo {}, orgTGLEngineEnable {}, orgTGLEngineDisable {};

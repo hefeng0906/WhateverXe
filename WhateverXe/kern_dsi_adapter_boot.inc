@@ -80,15 +80,25 @@ __attribute__((noinline)) void XE::auditDSIBoot(IOPCIDevice *pci,volatile const 
     IOFree(scratch,sizeof(Scratch));
 }
 
-__attribute__((noinline)) void XE::captureDSIBoot(volatile const uint8_t *base,uint64_t length,
+__attribute__((noinline)) void XE::captureDSIBoot(volatile uint8_t *base,uint64_t length,
         const AlderLakeN::DisplayReadout &normal,bool admitted,bool mirrorPrepared) {
-    struct ReadIO {
-        volatile const uint8_t *base;uint64_t length;
+    struct IO {
+        volatile uint8_t *base;uint64_t length;
         bool readable(uint32_t reg) const {return base && length>=4 && reg<=length-4;}
-        uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile const uint32_t *>(base+reg);}
-        uint64_t readPTE(uint32_t reg) {return *reinterpret_cast<volatile const uint64_t *>(base+reg);}
+        uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base+reg);}
+        uint64_t readPTE(uint32_t reg) {return *reinterpret_cast<volatile uint64_t *>(base+reg);}
+        void write(uint32_t reg,uint32_t value) {
+            if(readable(reg))*reinterpret_cast<volatile uint32_t *>(base+reg)=value;
+        }
     } io {base,length};
+    // G5: opt-in periodic-bit restore, dual adopt path only. The audit
+    // above already recorded the firmware-original state read-only; the
+    // certificate below is unchanged and still proves every register.
+    if(checkKernelArgument("-wex-dsi-periodic-restore") &&
+       checkKernelArgument("-wex-dsi-adopt-dual"))
+        XELP::DSI::restorePeriodic(io,normal,dsiProfile,admitted,dsiPeriodicReceipt);
     XELP::DSI::captureBoot(io,normal,dsiProfile,xelpMemory,admitted,dsiBoot,mirrorPrepared);
+    dsiPeriodicReceipt.words[15]=uint32_t(dsiBoot.status);
 }
 
 bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {

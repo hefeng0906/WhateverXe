@@ -123,6 +123,94 @@ template<class IO> Boot captureBoot(IO &io,const AlderLakeN::DisplayReadout &nor
                                     const Profile &profile,const XELPMemory::Layout &memory,bool admitted) {
     Boot r;captureBoot(io,normal,profile,memory,admitted,r);return r;
 }
+// G5 periodic-frame-update restore (dual-link command mode only). Firmware
+// on the DRR-WXX sometimes leaves CMD_FRMCTL periodic bit clear on both
+// links (0x6B034=0x20000000, 0x6B834=0) while every other conserved value
+// matches the good boots. This restores exactly the measured firmware
+// values before captureBoot; it never relaxes the readout gate
+// (command==0x20000001) and writes nothing unless a hypothetical decode
+// with only that bit substituted already proves Complete. A good boot
+// (bit already set) is zero-write. Receipt 16x uint64, diagnostic only:
+// 0 version=1, 1 status (0 not-applicable, 1 already-good, 2 restored,
+// 3 precondition-fail, 4 hypothetical-decode-fail, 5 write-readback-fail,
+// 6 post-verify-fail, 7 rolled-back), 2 failing register, 3/4 command0
+// before/after, 5/6 command1 before/after, 7 writes mask (bit0 0x6B834,
+// bit1 0x6B034, bit2 rollback), 8 hypothetical ReadoutStatus,
+// 9 post-write ReadoutStatus, 10 bootPeers before/after (low/high 32),
+// 11/12 frame counter 0x6C10C before/after, 13 powered|active<<32,
+// 14 transport|profile.status<<32, 15 BootStatus after capture (caller).
+struct PeriodicReceipt {uint64_t words[16] {};};
+template<class IO> bool restorePeriodic(IO &io,const AlderLakeN::DisplayReadout &normal,
+                                        const Profile &profile,bool admitted,PeriodicReceipt &receipt) {
+    receipt={};auto &w=receipt.words;w[0]=1;
+    w[13]=normal.poweredPipes|(uint64_t(normal.activePipes)<<32);
+    w[14]=profile.transport|(uint64_t(profile.status)<<32);
+    if(!admitted || !profile.valid() || profile.transport!=1)return false;
+    const auto fail=[&](uint64_t status,uint32_t reg) {w[1]=status;w[2]=reg;return false;};
+    if(normal.status!=AlderLakeN::ReadoutStatus::Complete || normal.activePipes)
+        return fail(3,0x60400);
+    const bool peersBefore=bootPeers(io,normal.poweredPipes,1);
+    w[10]=peersBefore;
+    if(!peersBefore)return fail(3,0x45404);
+    if(!io.readable(0x6B034) || !io.readable(0x6B834))return fail(3,0x6B034);
+    const uint32_t command0=io.read(0x6B034),command1=io.read(0x6B834);
+    w[3]=w[4]=command0;w[5]=w[6]=command1;
+    if(io.readable(0x6C10C))w[11]=w[12]=io.read(0x6C10C);
+    if(command1>1)return fail(3,0x6B834);
+    if(command0==0x20000001U){w[1]=1;return true;}
+    if(command0!=0x20000000U)return fail(3,0x6B034);
+    // Hypothetical proof: substitute only the periodic bit; the unmodified
+    // certificate must already pass on every other register.
+    if(!io.readable(0x51004))return fail(4,0x51004);
+    const auto ref=(io.read(0x51004)>>29)&7;const uint32_t references[]={24000,19200,38400};
+    if(ref>=3)return fail(4,0x51004);
+    const auto hypothetical=decodeReadout([&](uint32_t reg,uint32_t &v) {
+        if(reg==0x6B034){v=0x20000001U;return true;}
+        if(!io.readable(reg))return false;v=io.read(reg);return true;
+    },references[ref],1);
+    w[8]=uint32_t(hypothetical.status);
+    if(!hypothetical.complete() || hypothetical.identity.pipe!=0 || !hypothetical.matches(profile))
+        return fail(4,0x6B034);
+    const auto rollback=[&](bool wrotePrimary,bool wroteSecondary) {
+        // Restore the boot's original values only where the register still
+        // holds exactly what we wrote; a third value means another writer.
+        bool rolled=false,ok=true;
+        if(wrotePrimary && io.readable(0x6B034) && io.read(0x6B034)==0x20000001U) {
+            io.write(0x6B034,0x20000000U);w[7]|=4;rolled=true;
+            w[4]=io.read(0x6B034);ok=ok && w[4]==0x20000000U;
+        }
+        if(wroteSecondary && io.readable(0x6B834) && io.read(0x6B834)==1) {
+            io.write(0x6B834,0);w[7]|=4;rolled=true;
+            w[6]=io.read(0x6B834);ok=ok && w[6]==0;
+        }
+        return rolled && ok;
+    };
+    bool wroteSecondary=false;
+    if(!command1) {
+        io.write(0x6B834,1);w[7]|=1;wroteSecondary=true;
+        w[6]=io.read(0x6B834);
+        if(w[6]!=1)return fail(5,0x6B834);
+    }
+    io.write(0x6B034,0x20000001U);w[7]|=2;
+    w[4]=io.read(0x6B034);
+    if(w[4]!=0x20000001U) {
+        const bool rolled=rollback(false,wroteSecondary);
+        return fail(rolled?7:5,0x6B034);
+    }
+    const bool peersAfter=bootPeers(io,normal.poweredPipes,1);
+    w[10]|=uint64_t(peersAfter)<<32;
+    const auto post=decodeReadout([&](uint32_t reg,uint32_t &v) {
+        if(!io.readable(reg))return false;v=io.read(reg);return true;
+    },references[ref],1);
+    w[9]=uint32_t(post.status);w[6]=io.read(0x6B834);
+    if(io.readable(0x6C10C))w[12]=io.read(0x6C10C);
+    if(!peersAfter || !post.complete() || post.identity.pipe!=0 ||
+       !post.matches(profile) || w[6]!=1) {
+        const bool rolled=rollback(true,wroteSecondary);
+        return fail(rolled?7:6,!peersAfter?0x45404:0x6B034);
+    }
+    w[1]=2;return true;
+}
 // Prove the full stolen prefix that the native allocator will protect, not
 // merely the visible pixels. This does not grant an allocator reservation.
 // Fixed-width receipt for verifyBootPrefix (24x uint64, diagnostic only).
