@@ -15,7 +15,7 @@ q=(root/'tests/dsi_quiesce_adapter.py').read_text()
 q=q.split("code=r'''",1)[1].split("'''.replace",1)[0]
 prelude='#define DSI_SURFACE_REPLAY\n'+q[:q.index('struct XE {')]
 prelude=prelude.replace('return Display13Clock::Variant::RPLU;', 'return Display13Clock::Variant::ADLP;')
-prelude=prelude.replace('#include "kern_dsi_boot.hpp"','#include "kern_dsi_boot.hpp"\n#include "kern_dsi_surface.hpp"\n#include "kern_dsi_native_backing.hpp"')
+prelude=prelude.replace('#include "kern_dsi_boot.hpp"','#include "kern_dsi_boot.hpp"\n#include "kern_dsi_gate.hpp"\n#include "kern_dsi_surface.hpp"\n#include "kern_dsi_native_backing.hpp"')
 b=(root/'tests/dsi_boot.cpp').read_text();prelude=prelude.replace('FIXTURE',b[b.index('struct IO {'):b.index('Boot capture(')])
 prelude=prelude.replace('bool armedOwner=false,failNativeRetire=false;unsigned nativeRetires=0;IOService *pendingFB=nullptr;bool dsiPendingTarget(IOService *fb){return fb && pendingFB==fb;}',state+'\nDSIPendingBackingOwner dsiPendingBacking;\nbool dsiPendingTarget(IOService *fb){return fb && dsiPendingBacking.framebuffer==fb;}')
 prelude=prelude.replace('#include "kern_dsi_native_backing.hpp"','#include "kern_dsi_native_backing.hpp"\n#include "kern_dsi_native_mode.hpp"')
@@ -65,6 +65,16 @@ uint64_t receipt[18]{};
 struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
  void setProperty(const char *name,const void *p,unsigned n){if(!strcmp(name,"WEXDSISurface")){assert(n==sizeof(receipt));memcpy(receipt,p,n);}else assert(n==96);}};
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  bool dsiNativeWriterHooksReady=true,dsiResourcesReady=true,dsiCacheHooksReady=true,dsiBackingHooksReady=true;
  bool dsiStopAttempted=false,dsiIRQParked=false,dsiDDIReleased=false;
  Profile dsiProfile;Boot dsiBoot;Quiesce::Result dsiStop;Clock::Result dsiClockStop;Session dsiSession;Session::Cleanup dsiCleanup;

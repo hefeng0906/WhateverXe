@@ -5,7 +5,7 @@ from production_source import read_source
 import hashlib,re,subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[1];s=read_source(root/'WhateverXe/kern_xe.cpp')
 functions='\n'.join(re.search(r'(?:static bool|bool|uint32_t|void|int) (?:XE::)?'+name+r'\([^;{]*\{.*?\n\}',s,re.S)[0]
- for name in ['dsiCachePath','dsiLifecycleTarget','wrapDSISetDisplayMode','dsiNativeUpdateAllowed','dsiSharedWriterStopped','wrapDisplay13WMArmUpdate','beginDSINativeWriter','endDSINativeWriter','wrapDSICursorImage','wrapDSICursorState','beginDSIFramebufferWriter','wrapDSIFlipTransaction','wrapDSIGammaTransaction','wrapDSICscTransaction','wrapDSIPlaneGammaTransaction','wrapDSISetGammaTable','wrapDSISetAttribute','wrapDSISetConnectionAttribute','wrapDisplay13SetPowerState','finishDisplay13SystemWake','wrapDSISetStream'])
+ for name in ['dsiCachePath','dsiLifecycleTarget','wrapDSISetDisplayMode','dsiNativeUpdateAllowed','dsiSharedWriterStopped','wrapDisplay13WMArmUpdate','beginDSINativeWriter','endDSINativeWriter','dsiGateNoopTarget','dsiGateFlipOrg','wrapDSICursorImage','wrapDSICursorState','beginDSIFramebufferWriter','wrapDSIFlipTransaction','wrapDSIGammaTransaction','wrapDSICscTransaction','wrapDSIPlaneGammaTransaction','wrapDSISetGammaTable','wrapDSISetAttribute','wrapDSISetConnectionAttribute','wrapDisplay13SetPowerState','finishDisplay13SystemWake','wrapDSISetStream'])
 functions=functions.replace('void XE::endDSINativeWriter(int token) {', 'void XE::endDSINativeWriter(int token) {\n struct EndScope {EndScope(){endingWriter=true;}~EndScope(){endingWriter=false;}} endScope;')
 scope=re.search(r'struct DSIModeScope \{.*?\n\};',s,re.S)[0]
 if len(sys.argv)==2:
@@ -20,6 +20,7 @@ if len(sys.argv)==2:
   for offset,entry in zip(offsets,entries):assert binary[offset:offset+width]==entry,hex(offset)
 code=r'''
 #include "kern_display13_fb_memory.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_dsi_apple_timing.hpp"
 #include "kern_dsi_attributes.hpp"
 #include "kern_display13_transcoder.hpp"
@@ -79,6 +80,16 @@ uint32_t nativePower(IOService*,uint32_t);
 unsigned streamCalls=0;OSObject *expectedPath=nullptr;
 uint32_t nativeStream(IOService*,IOService*,OSObject*,const void*);
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  static bool prepareDisplay13Wake(IOService*){return true;}
  // Native common completion is covered by display13_power_dispatch.py.
  bool ownedDisplay13Framebuffer(IOService*)const{return false;}

@@ -11,6 +11,42 @@ void XE::publishDSIBindReceipt() {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBindReceipt",dsiBindReceipt,sizeof(dsiBindReceipt));
 }
 
+// G13 graded gate receipt: same lock-free simple publication as the
+// LiveGate receipt above. Callers must not hold c.lock or a
+// DSIModeScope level when a publish can fire; the pure gate logic
+// only requests publication on first entry/block/complete per
+// action, so hot flip/cursor paths never publish per call.
+void XE::publishDSIGateReceipt() {
+    dsiGateReceipt[0]=1;
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIGateReceipt",dsiGateReceipt,sizeof(dsiGateReceipt));
+}
+
+bool XE::dsiGateEnter(XELP::DSI::Gate::Action action) {
+    bool publish=false;
+    const bool admitted=XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,
+        dsiGateDual(),action,dsiGateBlocked,publish);
+    if(publish)publishDSIGateReceipt();
+    return admitted;
+}
+
+void XE::dsiGateComplete(XELP::DSI::Gate::Action action) {
+    bool publish=false;
+    XELP::DSI::Gate::complete(dsiGateReceipt,dsiGateDual(),action,publish);
+    if(publish)publishDSIGateReceipt();
+}
+
+void XE::dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code) {
+    bool publish=false;
+    XELP::DSI::Gate::fail(dsiGateReceipt,dsiGateDual(),action,code,publish);
+    if(publish)publishDSIGateReceipt();
+}
+
+void XE::dsiGateNoop() {
+    bool publish=false;
+    XELP::DSI::Gate::noop(dsiGateReceipt,dsiGateDual(),publish);
+    if(publish)publishDSIGateReceipt();
+}
+
 // G11: copy under the receipt spinlock into member staging (three
 // 112-word stack copies would exceed the kernel frame budget), then
 // setProperty with only the publish lock held so a concurrent publish
@@ -247,10 +283,19 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         __sync_lock_release(&dsiUpdateCacheReceiptLock);
         return mask;
     };
-    const auto classify=[&](uint32_t firstFail,bool resourcesReady,bool bridgeBegun)->uint32_t {
+    // G13: in the active (published-backing) branch, double-snapshot
+    // memcmp/word failures confined to volatile words (misc/shift/
+    // csc/cursor/plane/scaler, view words 8..20) are soft record-only
+    // even after success/adoption: live flips legitimately move them
+    // between snapshots. Exact stable mismatches (29/33, timing/
+    // source/conf) stay hard. volatileOnly is computed by the caller
+    // from the capture detail; entry paths pass false.
+    const auto classify=[&](uint32_t firstFail,bool resourcesReady,bool bridgeBegun,
+                            bool activeVolatile=false)->uint32_t {
         if(!firstFail)return 0;
         if(dsiProfile.transport!=1)return 2;
         if(firstFail>=13 && firstFail<=15)return 3;
+        if(activeVolatile && (firstFail==28 || firstFail==32 || firstFail==35))return 1;
         if(everOkBefore || adoptedBefore)return 2;
         switch(firstFail) {
             case 20:case 26:return resourcesReady?2:1;
@@ -465,8 +510,15 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         else firstFail=35;
     }
     r[3]=ready?4:!bound?1:!addresses?2:3;
+    // Volatile view words are 8..20; stable words 0..7 (timing/
+    // source/conf) must agree across both snapshots and read clean.
+    const uint32_t volatileWords=0x1FFF00U;
+    const bool activeVolatile=active && captureEvaluated &&
+        !(detail.diffMask&~volatileWords) &&
+        !(detail.wordFail[0]&~volatileWords) &&
+        !(detail.wordFail[1]&~volatileWords);
     const auto mask=commit(ready,firstFail,
-        classify(firstFail,dsiResourcesReady,c.bridge.begun));
+        classify(firstFail,dsiResourcesReady,c.bridge.begun,activeVolatile));
     // G12: publish only after c.lock and this DSIModeScope level are
     // both dropped (a caller-held recursive FB level, if any, is the
     // caller's; the trylock/log throttle bound what publish can do).
@@ -577,6 +629,9 @@ uint32_t XE::setDSIPortMode(OSObject *port,uint32_t wanted) {
 // been qualified. Keep the FB mutex across mode publication; never call the
 // native timing setter or registry code with the display-owner lock held.
 bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
+    // G13: adopt is L1; at L0 return benignly before any scope or
+    // qualification, latching nothing (G10 fallback replication).
+    if(!dsiGateEnter(XELP::DSI::Gate::Adopt))return false;
     auto &c=display13FBPower;auto &irq=display13FBIRQ;
     if(!c.lock || !fb || !path || fb->getMetaClass()->getClassSize()<0x4B90 ||
        path->getMetaClass()->getClassSize()<0x3730)return false;
@@ -623,6 +678,8 @@ bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
     }
     IOLockUnlock(c.lock);
     if(!ready && dsiModeTarget(fb))fb->setProperty("WEXDSIFixedModeReady",false);
+    if(ready)dsiGateComplete(XELP::DSI::Gate::Adopt);
+    else dsiGateFail(XELP::DSI::Gate::Adopt,before?2:1);
     return ready;
 }
 

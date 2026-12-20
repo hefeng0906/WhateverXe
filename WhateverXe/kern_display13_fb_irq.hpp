@@ -40,6 +40,12 @@ constexpr uint32_t Enable=1U<<31, PipeOwned=0x8060E00D, PCHOwned=3U<<16;
 // G12: underrun (bits 21/22/31) + DSB pipe bits (13..15) are the
 // sticky-error sources; bit0 vblank and bit3 flip stay live.
 constexpr uint32_t StormBits=0x8060E000, StormThreshold=64;
+// G13: flip/vblank/DSB-completion rate storm. Normal delivery is
+// frame-rate (~60/s each); >1000 such events on one pipe inside a
+// one-second window is a sticky re-raise loop starving the handler,
+// so only then are those sources masked (sticky, like StormBits).
+constexpr uint32_t RateBits=0x9, RateThreshold=1000;
+constexpr uint64_t RateWindowUs=1000000;
 constexpr uint32_t PCHTypeC=0x3F000000, PCHCombo=7U<<16;
 constexpr uint32_t TCControl=0xC4034;
 constexpr uint32_t DDIControl=0xC4030, DDIStatus=0x33, DDIEnable=0x88;
@@ -61,18 +67,25 @@ struct State {
     // across enable/restore so a re-enable cannot resurrect a storm;
     // vblank/flip delivery is never part of the mask.
     uint32_t stormMasked {};
+    // G13 rate-storm mask (flip/vblank/DSB-completion), sticky.
+    uint32_t rateMasked {};
+    uint64_t rateWindowStartUs {},rateCount[3] {},dsbCompletions[3] {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
     uint32_t bits=PipeOwned&~4U;
     if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~StormBits;
+    if(pipe<3 && (s.rateMasked&(1U<<pipe)))bits&=~RateBits;
     return bits;
 }
 inline uint32_t dsbEnabledBits(const State &s,unsigned pipe) {
-    // Program-completion enable (bit16) always stays; error enables
-    // (bits17..19) drop with the storm mask.
-    return pipe<3 && (s.stormMasked&(1U<<pipe)) ? 0x10000U : 0xF0000U;
+    // Program-completion enable (bit16) stays unless the G13 rate
+    // mask fired; error enables (bits17..19) drop with the storm mask.
+    uint32_t bits=0xF0000U;
+    if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~0xE0000U;
+    if(pipe<3 && (s.rateMasked&(1U<<pipe)))bits&=~0x10000U;
+    return bits;
 }
 struct Events {uint32_t pipe {},aux {},hotplug {};Status status {Status::Unavailable};};
 struct ActivePipes {Status status {Status::Unavailable};uint32_t active {},allowed {};};
@@ -562,16 +575,19 @@ template<class IO> Status vblank(IO &io,State &s,unsigned pipe,bool enabled) {
     if(s.faulted)return Status::Faulted;
     if(!s.begun || pipe>=3 || !(s.active&(1U<<pipe)))return Status::Topology;
     if(!powered(io.read(Driver),pipe))return fail(io,s,Status::Power);
+    // G13: a rate-masked pipe keeps vblank masked even when the
+    // donor re-enables it; the call still completes benignly.
+    const bool effective=enabled && !(s.rateMasked&(1U<<pipe));
     const auto iir=PipeIIR(pipe),ier=io.read(iir+4),imr=io.read(iir-4);
-    io.write(iir-4,enabled ? imr&~1U : imr|1U);
-    io.write(iir+4,enabled ? ier|1U : ier&~1U);
+    io.write(iir-4,effective ? imr&~1U : imr|1U);
+    io.write(iir+4,effective ? ier|1U : ier&~1U);
     const auto pending=io.read(iir)&1;if(pending)io.write(iir,pending);
-    if(bool(io.read(iir+4)&1)!=enabled || bool(io.read(iir-4)&1)==enabled)return fail(io,s,Status::Readback);
+    if(bool(io.read(iir+4)&1)!=effective || bool(io.read(iir-4)&1)==effective)return fail(io,s,Status::Readback);
     return Status::Complete;
 }
 // Invoked under native IRQ lock by ProcessInterrupt. No sleeping, allocation,
 // registry serialization, PCI config access, or unpowered pipe reads here.
-template<class IO> Events collect(IO &io,State &s) {
+template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     Events e;
     if(!s.begun || !s.enabled || s.faulted)return e;
     const auto master=io.read(Master),wells=io.read(Driver);s.lastMaster=master;
@@ -587,12 +603,37 @@ template<class IO> Events collect(IO &io,State &s) {
         if(owned)io.write(PipeIIR(p),owned);
         e.pipe|=nativePipe(raw,p);
         if(raw&1)++s.vblanks[p];if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
+        uint64_t rateEvents=(raw&1?1:0)+(raw&8?1:0);
         for(unsigned dsb=0;dsb<3;++dsb)if(raw&(1U<<(13+dsb))) {
             const auto reg=DSBInterrupt(p,dsb),value=io.read(reg),errors=value&0xE;
             if(value==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+            if(value&1) {++s.dsbCompletions[p];++rateEvents;}
             if(errors) {++s.dsbErrors[p];e.pipe|=1U<<(6+p);io.write(reg,(value&~0xF)|errors);}
             // Program status bit0 stays for the native completion handler,
             // which clears the real path's DSB busy flag and then W1C status.
+        }
+        // G13 rate storm: count flip/vblank/DSB-completion events in
+        // a one-second window (nowUs==0 disables rate masking, e.g.
+        // fixtures without a clock). Above the conservative
+        // threshold mask only those sources on this pipe; underrun/
+        // DSB-error handling below is unchanged. Master is still 0
+        // and the caller holds the IRQ lock here.
+        if(nowUs && rateEvents && !(s.rateMasked&(1U<<p))) {
+            if(!s.rateWindowStartUs || nowUs<s.rateWindowStartUs ||
+               nowUs-s.rateWindowStartUs>=RateWindowUs) {
+                s.rateWindowStartUs=nowUs;
+                s.rateCount[0]=s.rateCount[1]=s.rateCount[2]=0;
+            }
+            s.rateCount[p]+=rateEvents;
+            if(s.rateCount[p]>RateThreshold) {
+                s.rateMasked|=1U<<p;
+                io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|RateBits);
+                io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~RateBits);
+                for(unsigned dsb=0;dsb<3;++dsb) {
+                    const auto reg=DSBInterrupt(p,dsb);
+                    io.write(reg,(io.read(reg)&~0xF000FU)|dsbEnabledBits(s,p));
+                }
+            }
         }
         // G12 storm mask: sticky underrun/DSB-error sources can
         // re-raise on every Master re-enable below. Once a pipe's

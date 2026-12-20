@@ -1,4 +1,5 @@
 #include "kern_display13_fb_memory.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_dbuf.hpp"
 #include "kern_display13_wm.hpp"
 #include <cassert>
@@ -69,6 +70,16 @@ void adlnFault(bool &f,unsigned,unsigned=0){f=true;}
 static bool lifecycleTarget=false;
 bool dsiLifecycleTarget(IOService*,OSObject*){return lifecycleTarget;}
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};
  struct {unsigned dsi{};operator unsigned()const{return dsi;}}adlnOutputWiring;
  struct {unsigned transport{};struct{unsigned clockKHz{};}mode;

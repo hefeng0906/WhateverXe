@@ -516,5 +516,54 @@ int main() {
      auto e=collect(io,s);assert(s.dsbErrors[0]==StormThreshold && s.stormMasked==1);
      assert((e.pipe&64) && (io.r[DSBInterrupt(0,0)]&0xF)==1); // completion status kept
      assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);}
+    // G13 rate storm: flip+vblank+DSB-completion above 1000 events
+    // in one second masks only those sources (sticky); at/below the
+    // threshold and across window expiry nothing masks. nowUs==0
+    // (no clock) never rate-masks.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     uint64_t now=1000000;
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         auto e=collect(io,s,now);now+=1000;
+         assert(e.pipe==(1|8) && !s.rateMasked);
+     }
+     assert(s.rateCount[0]==800 && s.vblanks[0]==400 && s.flips[0]==400);
+     // DSB completion events count too: 201 more crosses 1000.
+     for(unsigned i=0;i<201;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<13;
+         io.r[DSBInterrupt(0,0)]|=1;
+         collect(io,s,now);now+=1000;
+     }
+     assert(s.dsbCompletions[0]==201 && s.rateMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&RateBits) && (io.r[PipeIIR(0)-4]&RateBits)==RateBits);
+     assert((io.r[PipeIIR(0)+4]&StormBits)==StormBits); // errors untouched
+     for(unsigned d=0;d<3;++d)assert(!(io.r[DSBInterrupt(0,d)]&0x10000));
+     // Masked flip/vblank no longer delivered; vblank() cannot
+     // resurrect the mask; disable/enable preserves it.
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+     auto e=collect(io,s,now);assert(!e.pipe);
+     assert(vblank(io,s,0,true)==Status::Complete);
+     assert(!(io.r[PipeIIR(0)+4]&1) && (io.r[PipeIIR(0)-4]&1));
+     assert(disable(io,s)==Status::Complete);
+     assert(enable(io,s)==Status::Complete && s.rateMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&RateBits) &&
+            (io.r[PipeIIR(0)+4]&StormBits)==StormBits);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Window expiry resets the count: 800 + 800 across two windows
+     // never masks. Without a clock (nowUs==0) nothing counts.
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s,1000000+i*1000);
+     }
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s,3000000+i*1000);
+     }
+     assert(!s.rateMasked && s.rateCount[0]==800);
+     for(unsigned i=0;i<600;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s);
+     }
+     assert(!s.rateMasked && s.rateCount[0]==800);}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }

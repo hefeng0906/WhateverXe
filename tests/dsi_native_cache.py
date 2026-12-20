@@ -31,6 +31,7 @@ if len(sys.argv)>1:
  assert struct.unpack_from('<2I',b,0x99f60)==(0x68174,0x68274)
 code=r'''
 #include "kern_dsi_native_cache.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_tgl_fb_binding.hpp"
 #include "kern_display13_power_bridge.hpp"
 #include "kern_display13_transcoder.hpp"
@@ -67,6 +68,16 @@ struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegis
  // G12: publication must run with c.lock and the DSIModeScope level dropped.
  void setProperty(const char*,const void*,unsigned n){assert(level==0 && n==112*8);++propertyWrites;}};
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  bool dsiCacheHooksReady=true,dsiResourcesReady=true;IOService *adlnTopologyController;
  struct {uint32_t transport=0;} dsiProfile;
  uint64_t dsiUpdateCacheReceipt[112]{},dsiUpdateCacheFirstFail[112]{},dsiUpdateCacheHardFail[112]{};
@@ -233,6 +244,24 @@ int main(){
   assert(!xe.updateDSIBootCache(&controller,&fb,&path));
   assert(propertyWrites-before==2 && xe.dsiUpdateCacheClass==2);}
  xe.dsiProfile.transport=1;xe.dsiResourcesReady=true;
+ // G13 active-branch classification: volatile memcmp/word failures
+ // are soft record-only even after success; exact stable mismatch
+ // stays hard and latches.
+ publishedBacking=true;xe.dsiUpdateCacheEverSucceeded=true;c.memoryFaulted=false;
+ {const unsigned before=faults;io.cacheReads=0;io.cacheDrift=true;
+  XE::wrapDSIUpdateCache(&controller,&fb,&path);io.cacheDrift=false;
+  assert(faults==before && !c.memoryFaulted);
+  assert(xe.dsiUpdateCacheReceipt[4]==35 && xe.dsiUpdateCacheReceipt[5]==1);}
+ {const unsigned before=faults;io.missing=0x701CC;
+  XE::wrapDSIUpdateCache(&controller,&fb,&path);io.missing=UINT32_MAX;
+  assert(faults==before && !c.memoryFaulted);
+  assert(xe.dsiUpdateCacheReceipt[4]==28 && xe.dsiUpdateCacheReceipt[5]==1);}
+ {const unsigned before=faults;io.regs[0x6001C]^=1;
+  XE::wrapDSIUpdateCache(&controller,&fb,&path);io.regs[0x6001C]^=1;
+  assert(faults==before+1 && c.memoryFaulted);
+  assert(xe.dsiUpdateCacheReceipt[4]==29 && xe.dsiUpdateCacheReceipt[5]==2);
+  c.memoryFaulted=false;}
+ publishedBacking=false;
  puts("PASS production DSI cache: native object binding, split timing/pipe fields, coherent snapshots, no partial publication, no PWM, failure latch and external fallback");
 }
 '''.replace('IO_FIXTURE',io).replace('BINDING',binding).replace('FUNCTIONS',functions)

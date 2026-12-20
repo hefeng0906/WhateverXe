@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sys/mman.h>
 #include "kern_display13_boot.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_firmware.hpp"
 #include "kern_xelp_probe.hpp"
 #include "kern_alderlake_s.hpp"
@@ -222,6 +223,16 @@ unsigned bootRead(unsigned r,unsigned value){
 uint8_t *image=nullptr;
 Display13OutputWiring board;
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  bool display13FramebufferRequested=true,display13BootReady=false,tglActive=true,adlpDisplaySelected=true;
  bool dsiFreePlane=false,dsiFreeScaler=false,dsiDetachPath=false,dsiRemovePath=false,dsiPipeMap=false;
  bool display13DSIModeHooksReady=false,dsiNativeWriterHooksReady=false,dsiBootProbeReady=false,dsiCacheHooksReady=false;

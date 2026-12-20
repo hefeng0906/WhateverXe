@@ -12,6 +12,7 @@ names=['wrapDisplay13FBEnableIRQ','wrapDisplay13FBDisableIRQ','wrapDisplay13FBCo
 methods='\n'.join(re.search(r'(?:IOReturn|void) XE::'+n+r'\(.*?\n\}',s,re.S)[0] for n in names)
 base=(r/'tests/display13_fb_irq.cpp').read_text().split('int main()')[0]
 code='#include "kern_display13_fb_memory.hpp"\n#include "kern_display13_fb_topology.hpp"\n'+base+r'''
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_fb_topology.hpp"
 struct OSObject {
@@ -36,6 +37,16 @@ uintptr_t display13FBExpectedOwner(IOService*){return 1;}
 uint32_t adlnSharedGT(IOService*){return NativeGT;}
 void adlnIRQCache(IOService*,Display13FBIRQIO&){}void adlnIRQRecord(uint64_t*,unsigned){}
 struct XE {
+ // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ bool dsiGateDual()const{return false;}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
+ void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
+ void publishDSIGateReceipt(){}
+
  bool display13FBIRQReady=true;IOService *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};Display13OutputWiring adlnOutputWiring;
  static IOReturn wrapDisplay13FBEnableIRQ(IOService*);static IOReturn wrapDisplay13FBDisableIRQ(IOService*);

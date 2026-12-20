@@ -11,6 +11,7 @@
 #include "kern_dsi_sleep_image.hpp"
 #include "kern_tgl_tc_boot.hpp"
 #include "kern_dsi_boot.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_dsi_native_cache.hpp"
 #include "kern_dsi_apple_timing.hpp"
 #include "kern_dsi_ggtt.hpp"
@@ -200,6 +201,21 @@ private:
     // Field map lives in kern_dsi_adapter_boot.inc; keep indices stable.
     uint64_t dsiBindReceipt[48] {};
     void publishDSIBindReceipt();
+    // G13 graded gate (kern_dsi_gate.hpp): configured level from
+    // -wex-dsi-gate0..gate6, default 2, effective only when
+    // dsiProfile.transport==1. Receipt is member storage (16 words,
+    // no stack growth) published as WEXDSIGateReceipt.
+    uint32_t dsiGateLevel {2};
+    bool dsiGateBlocked {};
+    uint64_t dsiGateReceipt[16] {};
+    void publishDSIGateReceipt();
+    bool dsiGateDual() const {return dsiProfile.transport==1;}
+    // Record + admit/intercept one gated action. Intercepted callers
+    // return benignly and latch no fault (accepted veto excepted).
+    bool dsiGateEnter(XELP::DSI::Gate::Action action);
+    void dsiGateComplete(XELP::DSI::Gate::Action action);
+    void dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code);
+    void dsiGateNoop();
     // G11 updateCache receipt (WEXDSIUpdateCacheReceipt + FirstFailure +
     // HardFailure, 112x uint64 each, root properties). Last call plus
     // frozen first/hard failures: after a latch every later call fails
