@@ -395,6 +395,40 @@ inline HardwareMatch compareHardwareWM(const Plan &p,
     r.complete=p.status==Status::Complete && !r.mismatchMask;
     return r;
 }
+// Enabled-only hardware match (Kimi G17 review): firmware
+// programs only the levels it needs (here normal0 + SAGV) and
+// leaves the rest at reset defaults, while the donor plan
+// enables every level. Full equality therefore measures policy
+// distance, not plan correctness. Compare only levels whose
+// hardware enable bit is set, plus linetime; normal0 blocks may
+// differ by one (formula-variant rounding, lines must match).
+// Pure CPU comparison of already-read values.
+struct EnabledMatch {
+    uint32_t enabledMask {},matchMask {},mismatchMask {};
+    bool complete {};
+};
+inline EnabledMatch compareEnabledHardwareWM(const Plan &p,
+        const uint32_t observed[HardwareWMEntries],uint32_t linetime) {
+    EnabledMatch r;
+    for(unsigned i=0;i<HardwareWMEntries;++i) {
+        const bool enabled=i==9 || (observed[i]&Enabled);
+        if(!enabled)continue;
+        r.enabledMask|=1U<<i;
+        const auto expected=expectedHardwareWM(p,i,linetime);
+        bool match=observed[i]==expected;
+        if(!match && i==0 && (expected&Enabled) &&
+           ((observed[i]>>14)&0x1FFF)==((expected>>14)&0x1FFF)) {
+            const uint32_t obsBlocks=observed[i]&0xFFF;
+            const uint32_t expBlocks=expected&0xFFF;
+            match=obsBlocks+1==expBlocks || expBlocks+1==obsBlocks;
+        }
+        if(match)r.matchMask|=1U<<i;
+        else r.mismatchMask|=1U<<i;
+    }
+    r.complete=p.status==Status::Complete && !r.mismatchMask &&
+        r.enabledMask;
+    return r;
+}
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
     Status status {Status::Unavailable};

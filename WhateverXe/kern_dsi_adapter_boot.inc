@@ -1391,6 +1391,43 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             r18[29]=uint64_t(wmFirstExp[1])|
                 (uint64_t(wmFirstObs[1])<<32);
             r18[33]=faults;
+            // Enabled-only match for both domains (Kimi G17):
+            // firmware enables normal0+SAGV only, so full
+            // equality is policy distance. Pure CPU on the
+            // already-sampled registers; canonical constant
+            // stays 2880 this round, the switch is the next
+            // single variable and this predicts its outcome.
+            const auto enabledCan=
+                Display13WM::compareEnabledHardwareWM(
+                    evaluation.canonical,hwWM,canonicalLinetime);
+            const auto enabledShadow=
+                Display13WM::compareEnabledHardwareWM(
+                    evaluation.shadow,hwWM,shadowLinetime);
+            r18[74]=uint64_t(enabledCan.matchMask)|
+                (uint64_t(enabledCan.mismatchMask)<<32);
+            r18[75]=uint64_t(enabledShadow.matchMask)|
+                (uint64_t(enabledShadow.mismatchMask)<<32);
+            r18[76]=uint64_t(enabledShadow.enabledMask)|
+                (uint64_t(enabledCan.complete)<<32)|
+                (uint64_t(enabledShadow.complete)<<40);
+            // WM0 rounding inputs: blocks-per-line, latency0,
+            // IPC raw vs controller byte vs value used.
+            const uint32_t bpl=(width*4+511)/512+1;
+            r18[77]=uint64_t(bpl&0xFFFF)|
+                (uint64_t(c.latency.us[0]&0xFFFF)<<16)|
+                (uint64_t(ipcRaw&0xFF)<<32)|
+                (uint64_t(controllerIPC&0xFF)<<40)|
+                (uint64_t(ipc)<<48);
+            r18[78]=uint64_t(hwWM[0]&0xFFF)|
+                (uint64_t(evaluation.canonical.normal[0].
+                    blocks&0xFFF)<<16)|
+                (uint64_t(evaluation.shadow.normal[0].
+                    blocks&0xFFF)<<32);
+            r18[79]=uint64_t(evaluation.fitsValid &&
+                    evaluation.shadowFits)|
+                (uint64_t(hwLinetime==shadowLinetime)<<1)|
+                (uint64_t(enabledShadow.complete)<<2)|
+                (uint64_t(!wmMismatch[1])<<3);
         }
         // Fill ext[26..49] + evidence bit2 regardless of
         // canonical status; first pair still wins.

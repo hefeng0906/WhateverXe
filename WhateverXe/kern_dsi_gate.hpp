@@ -604,7 +604,17 @@ constexpr unsigned G17Words=80;
 //        wmNormal0|wmSagv<<32, linetime|framecount<<32,
 //        otherPlaneEnableMask|plane2Ctl<<32, plane3Ctl|
 //        plane4Ctl<<32, plane5Ctl|0<<32
-//   [74..95]=reserved
+//   [74]=canonical enabled-only match|mismatch<<32
+//   [75]=shadow enabled-only match|mismatch<<32
+//   [76]=hw enabledMask|canonical enabledComplete<<32|
+//        shadow enabledComplete<<40
+//   [77]=blocksPerLine|latency0<<16|ipcRaw<<32|
+//        controllerIPC<<40|ipcUsed<<48
+//   [78]=hw normal0 blocks|canonical blocks<<16|
+//        shadow blocks<<32
+//   [79]=shadow subset fits|linetime<<1|enabledMatch<<2|
+//        fullWMMatch<<3
+//   [80..95]=reserved
 enum G18Verdict : uint32_t {
     G18NotReady=0,G18Power=1,G18Identity=2,G18DryRunSampled=3
 };

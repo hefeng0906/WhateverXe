@@ -376,6 +376,28 @@ int main() {
             g16CanonicalFails.canonical,i,58);
     assert(!compareHardwareWM(g16CanonicalFails.canonical,
         hwFailed,58).complete);
+    // Enabled-only match (Kimi G17): firmware shape normal0
+    // (shadow +1 block) and SAGV enabled, every other level at
+    // the 0x4007 reset default, linetime 82. Shadow completes,
+    // canonical does not (SAGV + linetime), and WM0 beyond the
+    // +-1 block tolerance fails.
+    uint32_t hwFirmware[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)hwFirmware[i]=0x4007;
+    hwFirmware[0]=hwShadow[0]+1;
+    hwFirmware[7]=hwShadow[7];
+    hwFirmware[9]=82;
+    const auto enabledShadow=
+        compareEnabledHardwareWM(g16.shadow,hwFirmware,82);
+    assert(enabledShadow.complete &&
+           enabledShadow.enabledMask==((1U<<0)|(1U<<7)|(1U<<9)) &&
+           !enabledShadow.mismatchMask);
+    const auto enabledCanonical=
+        compareEnabledHardwareWM(g16.canonical,hwFirmware,58);
+    assert(!enabledCanonical.complete &&
+           enabledCanonical.mismatchMask==((1U<<7)|(1U<<9)));
+    hwFirmware[0]=hwShadow[0]+2;
+    assert(!compareEnabledHardwareWM(g16.shadow,hwFirmware,82).
+        complete);
     assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
     LatchIO dualIO(dual);dualIO.clock=960000000;
     dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;
