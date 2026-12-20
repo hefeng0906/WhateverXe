@@ -21048,6 +21048,14 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
     }
     const auto ddi=(*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548))[0];
     XELPComboClock::Port route(s->adlsDisplaySelected?(ddi?ddi-2:0):ddi);
+    // G9 dual-link: PHY1 is the panel's second DSI link, not a native
+    // output. Ownership is recorded only on PHY0, so without this guard
+    // a native PHY1 clock transaction would reprogram its mux/PLL.
+    const bool dualDSI=s->display13FramebufferRequested && s->dsiProfile.valid() &&
+        s->dsiProfile.transport==1;
+    if(dualDSI && route.phy==1) {
+        comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+    }
     XELPComboClock::ClockSnapshot snapshot;
     snapshot.layout=s->adlsDisplaySelected?XELPComboClock::Layout::ADLS:
         s->display13FramebufferRequested?XELPComboClock::Layout::Display13:XELPComboClock::Layout::TGL;
@@ -21071,13 +21079,17 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
         const bool retained=io.parked ? XELP::DSI::Restart::retainedStopped(
             io,source,t.allocation,owner,s->dsiRuntimePower.host) :
             (XELP::DSI::sourceUnchanged(io,source) &&
-             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot));
+             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot,dualDSI));
         if(source.identity.pipe!=display13FBPower.transcoders.dsi0Pipe ||
            !retained) {
             comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
         }
     }
     const auto otherConfig=other && other!=port ? *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(other)+0x548):nullptr;
+    // G9: never share the dual-link second link's PLL with a native port.
+    if(dualDSI && enable && otherConfig && otherConfig[0]==1) {
+        comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+    }
     const auto choice=enable && otherConfig ? t.allocation.share(XELPComboClock::Port(otherConfig[0]),snapshot):
         t.allocation.choose(route,snapshot,enable);
     if(!choice.valid || route.phy>=snapshot.slots() || t.allocation.external[route.phy]) {

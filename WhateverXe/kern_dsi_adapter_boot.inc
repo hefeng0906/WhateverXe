@@ -428,7 +428,9 @@ bool XE::bindDSIResources(IOService *controller) {
             irq.state.enabled?8:irq.state.faulted?9:0;
         if(!r[30]) {
             r[47]=4;
-            const bool retained=clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot);
+            // G9: certified dual-link profile (transport=1) shares the
+            // boot PLL between DSI0/DSI1; admit exactly that peer shape.
+            const bool retained=clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot,dsiProfile.transport==1);
             r[38]=retained?2:1;
             if(retained) {
                 // Native X/Y tiled scanout and every external output use GGTT.
