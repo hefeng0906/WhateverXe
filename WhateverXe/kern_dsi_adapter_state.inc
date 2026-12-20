@@ -50,38 +50,10 @@ static DSIFixedModeOwner dsiFixedMode;
 static bool dsiModeTarget(IOService *fb) {
     return fb && __atomic_load_n(&dsiFixedMode.framebuffer,__ATOMIC_ACQUIRE)==fb;
 }
-// G14 strict gate target identity. Unlike dsiLifecycleTarget (a
-// fail-closed safety predicate that treats damaged/ambiguous objects
-// as DSI so they cannot escape into native writers), the graded gate
-// must never intercept or record a peer. Bound identity is decisive
-// on its own: the fixed-mode/pending-backing FB or the retained
-// pipe0 memory FB is the DSI owner even if its path fields are
-// damaged (damage does not turn the panel into a peer). Early
-// actions (adopt/fixed-mode/scanout before binding completes) fall
-// back to boot identity: FB index 0, unless the path positively
-// identifies another pipe/port (pipe != 0, port != retained dsiPort,
-// or port DDI != 0 before binding), which proves a peer. An FB with
-// index > 0 that is not bound is always a peer for gate purposes.
-static bool dsiGateStrictTarget(IOService *fb,OSObject *path) {
-    auto &c=display13FBPower;
-    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
-    if(XE::callbackXE->adlnOutputWiring.dsi!=1)return false;
-    if(dsiModeTarget(fb) || dsiPendingTarget(fb) ||
-       __atomic_load_n(&c.pipe[0].memoryFramebuffer,__ATOMIC_ACQUIRE)==fb)
-        return true;
-    if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return false;
-    if(path && path->getMetaClass()->getClassSize()>=0x3730) {
-        if(Display13FBMemory::field<uint32_t>(path,0x3640))return false;
-        auto port=Display13FBMemory::field<OSObject *>(path,0x3648);
-        if(port && port->getMetaClass()->getClassSize()>=0x580) {
-            if(c.dsiPort) {
-                if(port!=c.dsiPort)return false;
-            } else if(Display13FBMemory::field<uint32_t>(port,0x120))
-                return false;
-        }
-    }
-    return true;
-}
+// XE::dsiGateStrictTarget (G14 strict gate target identity) is
+// defined in kern_dsi_adapter_lifecycle.inc: it reads the private
+// callbackXE/adlnOutputWiring, so it cannot be a free helper in
+// this anonymous-namespace include. It consumes the owners above.
 static uintptr_t dsiLogicalSurface(const void *fb) {
     const auto &o=dsiFixedMode;
     return fb && __atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE)==fb ?

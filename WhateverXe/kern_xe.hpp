@@ -267,6 +267,10 @@ private:
     // Out-of-line so the parse/veto locals never grow the
     // display13BoardWiring / framebufferStart stack frames.
     void parseDSIGate();
+    // Strict gate target identity; static member (not a free helper)
+    // because it reads callbackXE/adlnOutputWiring. Defined in
+    // kern_dsi_adapter_lifecycle.inc (state.inc is anonymous-namespace).
+    static bool dsiGateStrictTarget(IOService *fb,OSObject *path);
     static bool dsiGateNoopTarget(IOService *fb);
     static bool dsiGateFlipOrg(IOService *fb);
     void applyDSIGateAccepted(IOService *that,bool started,

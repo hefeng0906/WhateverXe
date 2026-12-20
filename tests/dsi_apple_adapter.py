@@ -7,7 +7,7 @@ import hashlib, re, subprocess, sys, tempfile
 root = Path(__file__).resolve().parents[1]
 source = read_source(root/'WhateverXe/kern_xe.cpp')
 owner = source[source.index('struct DSIFixedModeOwner {'):source.index('// AlderLakeN start bypasses')]
-names = ['recordDSIClient', 'releaseDSIFixedMode', 'bindDSIFixedMode', 'wrapDSISetDetailedTimings', 'wrapDSIValidateMode',
+names = ['dsiGateStrictTarget', 'recordDSIClient', 'releaseDSIFixedMode', 'bindDSIFixedMode', 'wrapDSISetDetailedTimings', 'wrapDSIValidateMode',
          'wrapDSIGetModes', 'wrapDSIGetModeCount', 'wrapDSIGetModeInformation', 'wrapDSIGetCurrentMode', 'wrapDSIGetOnlineInfo', 'wrapDSIDDC']
 functions = '\n'.join(re.search(r'(?:void|bool|uint32_t) XE::'+name+r'\(.*?\n\}', source, re.S)[0] for name in names)
 if len(sys.argv) == 2:
@@ -109,6 +109,7 @@ struct XE {
  void dsiGateCaptureRegs(uintptr_t){}
  template<class T> void dsiGateWMShadow(const T&,const T&){}
  template<class T> bool dsiGateHeartbeat(T*){return true;}
+ static bool dsiGateStrictTarget(IOService *,OSObject *);
 
  bool dsiPanelOnly=false;bool display13DSIModeHooksReady=true;Display13OutputWiring adlnOutputWiring;void *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};uintptr_t orgDSIMode[9]{};
