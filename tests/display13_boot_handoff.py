@@ -34,6 +34,7 @@ struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegist
 ''')
 base=r'''
 #include <cassert>
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_display13_tc_mode.hpp"
 #define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(0)
