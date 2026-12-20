@@ -11,19 +11,25 @@ void XE::publishDSIBindReceipt() {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBindReceipt",dsiBindReceipt,sizeof(dsiBindReceipt));
 }
 
-// G11: copy under the receipt spinlock, setProperty with no locks held
-// (mask bit0 last, bit1 first-failure, bit2 hard-failure).
+// G11: copy under the receipt spinlock into member staging (three
+// 112-word stack copies would exceed the kernel frame budget), then
+// setProperty with only the publish lock held so a concurrent publish
+// cannot overwrite staging mid-read (mask bit0 last, bit1
+// first-failure, bit2 hard-failure). Commit never takes the publish
+// lock, so this cannot deadlock against the receipt lock.
 void XE::publishDSIUpdateCacheReceipt(unsigned mask) {
     static const char *names[3]={"WEXDSIUpdateCacheReceipt",
         "WEXDSIUpdateCacheFirstFailure","WEXDSIUpdateCacheHardFailure"};
-    uint64_t copies[3][112];
+    while(__sync_lock_test_and_set(&dsiUpdateCachePublishLock,1)) {}
     while(__sync_lock_test_and_set(&dsiUpdateCacheReceiptLock,1)) {}
-    memcpy(copies[0],dsiUpdateCacheReceipt,sizeof(copies[0]));
-    memcpy(copies[1],dsiUpdateCacheFirstFail,sizeof(copies[1]));
-    memcpy(copies[2],dsiUpdateCacheHardFail,sizeof(copies[2]));
+    memcpy(dsiUpdateCachePublish[0],dsiUpdateCacheReceipt,sizeof(dsiUpdateCachePublish[0]));
+    memcpy(dsiUpdateCachePublish[1],dsiUpdateCacheFirstFail,sizeof(dsiUpdateCachePublish[1]));
+    memcpy(dsiUpdateCachePublish[2],dsiUpdateCacheHardFail,sizeof(dsiUpdateCachePublish[2]));
     __sync_lock_release(&dsiUpdateCacheReceiptLock);
     for(unsigned i=0;i<3;++i)if(mask&(1U<<i))
-        IORegistryEntry::getRegistryRoot()->setProperty(names[i],copies[i],sizeof(copies[i]));
+        IORegistryEntry::getRegistryRoot()->setProperty(names[i],
+            dsiUpdateCachePublish[i],sizeof(dsiUpdateCachePublish[i]));
+    __sync_lock_release(&dsiUpdateCachePublishLock);
 }
 
 bool XE::prepareDSIFirmware(IOService *provider) {
@@ -270,21 +276,32 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
     const uint64_t pipeHeld=c.map ? c.bridge.pipeHeld(io,0) : 2;
     const uint64_t ddiHeld=c.map ? c.bridge.ddiHeld(io,0) : 2;
     const bool outputHeld=pipeHeld==1 && ddiHeld==1;
-    struct Gate {uint32_t code;bool ok;};
-    const Gate gates[]={
-        {2,dsiCacheHooksReady},{3,!display13Offline},{4,dsiResourcesReady},
-        {5,c.map!=nullptr},{6,adlnOutputWiring.dsi==1},
-        {7,controller==c.controller},{8,controller==adlnTopologyController},
-        {9,binding.status==TGLFBBinding::Status::Complete},
-        {10,binding.pipe==0},{11,binding.ddi==0},
-        {12,c.transcoders.dsi0Pipe==0},{13,!c.memoryFaulted},
-        {14,!c.clockFaulted},{15,!c.bridge.state.faulted},
-        {16,!c.bridge.state.suspended},
-        {17,pathPort && pathPort==c.dsiPort},{18,portMode==1},
-        {19,path34==0x4A480},{20,sameSource},
-        {21,pipeHeld==1},{22,ddiHeld==1}};
-    bool bound=true;uint32_t boundFail=0;
-    for(auto gate:gates)if(!gate.ok) {bound=false;if(!boundFail)boundFail=gate.code;}
+    // First failing gate in expression order; a chain, not a table,
+    // to keep this frame inside the kernel stack budget. Every
+    // operand is a pure read of locals/flags already sampled above.
+    uint32_t boundFail=0;
+    if(!dsiCacheHooksReady)boundFail=2;
+    else if(display13Offline)boundFail=3;
+    else if(!dsiResourcesReady)boundFail=4;
+    else if(!c.map)boundFail=5;
+    else if(adlnOutputWiring.dsi!=1)boundFail=6;
+    else if(controller!=c.controller)boundFail=7;
+    else if(controller!=adlnTopologyController)boundFail=8;
+    else if(binding.status!=TGLFBBinding::Status::Complete)boundFail=9;
+    else if(binding.pipe!=0)boundFail=10;
+    else if(binding.ddi!=0)boundFail=11;
+    else if(c.transcoders.dsi0Pipe!=0)boundFail=12;
+    else if(c.memoryFaulted)boundFail=13;
+    else if(c.clockFaulted)boundFail=14;
+    else if(c.bridge.state.faulted)boundFail=15;
+    else if(c.bridge.state.suspended)boundFail=16;
+    else if(!pathPort || pathPort!=c.dsiPort)boundFail=17;
+    else if(portMode!=1)boundFail=18;
+    else if(path34!=0x4A480)boundFail=19;
+    else if(!sameSource)boundFail=20;
+    else if(pipeHeld!=1)boundFail=21;
+    else if(ddiHeld!=1)boundFail=22;
+    const bool bound=!boundFail;
     r[20]=bound|(uint64_t(boundFail)<<8);
     r[21]=dsiCacheHooksReady|(uint64_t(display13Offline)<<1)|
         (uint64_t(dsiResourcesReady)<<2)|(uint64_t(c.map!=nullptr)<<3)|
@@ -352,8 +369,9 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
     r[53]=shapeMask|(uint64_t(scaleChosen)<<32);
     // Capture is evaluated read-only whenever the map exists, even if
     // bound/shape already failed, so one cold boot locates every layer.
-    XELP::DSI::NativeCache::View view;
-    XELP::DSI::NativeCache::Detail detail;
+    // Member scratch (c.lock held here) keeps Detail/View off the stack.
+    auto &view=dsiUpdateCacheView;view={};
+    auto &detail=dsiUpdateCacheDetail;detail={};
     const bool active=dsiPublishedTarget(fb);
     r[6]=active?1:0;
     bool captureOk=false;

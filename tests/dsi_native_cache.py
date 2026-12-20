@@ -72,6 +72,8 @@ struct XE {
   dsiUpdateCachePublishedSignature=0;
  bool dsiUpdateCacheEverSucceeded=false,dsiUpdateCachePublished=false;
  uint32_t dsiUpdateCacheClass=0;volatile uint32_t dsiUpdateCacheReceiptLock=0;
+ uint64_t dsiUpdateCachePublish[3][112]{};volatile uint32_t dsiUpdateCachePublishLock=0;
+ NativeCache::Detail dsiUpdateCacheDetail;NativeCache::View dsiUpdateCacheView;
  void publishDSIUpdateCacheReceipt(unsigned mask){
   assert(level<=1);++publishCalls;publishMask|=mask;}
  Display13OutputWiring adlnOutputWiring;alignas(8) uint8_t adlnPlatform[0x1C0]{};

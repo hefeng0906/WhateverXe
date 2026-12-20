@@ -11,6 +11,7 @@
 #include "kern_dsi_sleep_image.hpp"
 #include "kern_tgl_tc_boot.hpp"
 #include "kern_dsi_boot.hpp"
+#include "kern_dsi_native_cache.hpp"
 #include "kern_dsi_apple_timing.hpp"
 #include "kern_dsi_ggtt.hpp"
 #include "kern_dsi_surface.hpp"
@@ -213,6 +214,14 @@ private:
     bool dsiUpdateCacheEverSucceeded {},dsiUpdateCachePublished {};
     uint32_t dsiUpdateCacheClass {}; // 0 ok 1 soft 2 hard 3 already-faulted
     volatile uint32_t dsiUpdateCacheReceiptLock {};
+    // Publish staging and capture scratch live in members, not on the
+    // stack: three 112-word copies alone exceed the 2048-byte kernel
+    // frame budget checked by tools/check_boot_stack.py. Staging is
+    // serialized by its own lock; scratch is only touched under c.lock.
+    uint64_t dsiUpdateCachePublish[3][112] {};
+    volatile uint32_t dsiUpdateCachePublishLock {};
+    XELP::DSI::NativeCache::Detail dsiUpdateCacheDetail;
+    XELP::DSI::NativeCache::View dsiUpdateCacheView;
     void publishDSIUpdateCacheReceipt(unsigned mask);
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
