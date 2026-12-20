@@ -255,6 +255,10 @@ def main(argv=None):
     report = {'schema':2,'summary':summary,'jobs':dict(sorted(results.items()))}
     (output/'results.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(dict(summary,output=str(output)),indent=2))
+    for name in failed:  # TEMP diagnostic, revert after CI identifies failure
+        tail=(output/name/'test.log').read_text(errors='replace').splitlines()[-25:]
+        msg=' | '.join(tail).replace('%','%25').replace('\r',' ').replace('\n',' ')[:1500]
+        print(f'::error title=FAILED {name}::{msg}',flush=True)
     return int(bool(failed or required_skips))
 
 
