@@ -4254,7 +4254,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         AlderLakeN::readDisplay(io,barReady,result);
     }
     if(displayRequested && board.dsi)
-        XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
+        captureDSIBoot(io.base,io.length,result,barReady && reservationReady && !mirrorFailed,mirrorPrepared);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
     const bool singleBoot=result.activePipes==1;
     const Display13TC::Boot *retainedAlt=nullptr;

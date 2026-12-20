@@ -62,6 +62,17 @@ __attribute__((noinline)) void XE::auditDSIBoot(IOPCIDevice *pci,volatile const 
     IOFree(scratch,sizeof(Scratch));
 }
 
+__attribute__((noinline)) void XE::captureDSIBoot(volatile const uint8_t *base,uint64_t length,
+        const AlderLakeN::DisplayReadout &normal,bool admitted,bool mirrorPrepared) {
+    struct ReadIO {
+        volatile const uint8_t *base;uint64_t length;
+        bool readable(uint32_t reg) const {return base && length>=4 && reg<=length-4;}
+        uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile const uint32_t *>(base+reg);}
+        uint64_t readPTE(uint32_t reg) {return *reinterpret_cast<volatile const uint64_t *>(base+reg);}
+    } io {base,length};
+    XELP::DSI::captureBoot(io,normal,dsiProfile,xelpMemory,admitted,dsiBoot,mirrorPrepared);
+}
+
 bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
     const char *symbols[]={
         "__ZN31AppleIntelFramebufferController16hwUpdateRegCacheEP21AppleIntelFramebufferP21AppleIntelDisplayPath",
