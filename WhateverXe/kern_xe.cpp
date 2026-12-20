@@ -4195,10 +4195,11 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
                 };
                 uint32_t dssm=UINT32_MAX;cached(0x51004,dssm);
                 const uint32_t references[]={24000,19200,38400};const auto index=(dssm>>29)&7;
-                const auto vbt=OSDynamicCast(OSData,pci->getProperty("TGLVBT"));
-                const auto prof=XELP::DSI::parseProfile({vbt?static_cast<const uint8_t *>(vbt->getBytesNoCopy()):nullptr,
-                    vbt?vbt->getLength():0U},true);
-                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0,prof.valid()?prof.transport:0);
+                // Exact dual-link witness only; no Profile temporary in
+                // this bootstrap frame. Certificate gates re-verify all.
+                uint32_t secondary=0,command=0;cached(0x6B404,secondary);cached(0x6B034,command);
+                const uint32_t kind=(secondary==0x10 && command==0x20000001U)?1:0;
+                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0,kind);
                 pci->setProperty("WEXDSIReadout",&decoded,sizeof(decoded));
             }
             IOFree(words,sizeof(regs)*2);
