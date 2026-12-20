@@ -34,6 +34,10 @@ struct XE {
  void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
  void dsiGateNoop(uint32_t=0){}
  void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
  template<class T> void dsiGateTxnEntry(uint32_t,T*){}
  void dsiGateTxnExit(uint32_t,uint32_t){}
  void dsiGateTxnOrg(uint32_t){}

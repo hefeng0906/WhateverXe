@@ -67,6 +67,10 @@ base=base.replace('struct Context {','''struct Context {
 base=base.replace('struct XE {','''struct XE {
  template<class T> bool dsiGateHeartbeat(T*){return true;}
  void flushDSIGateReceipt(){}
+ template<class T> void dsiG15Mark(T,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ template<class T> void dsiG15CaptureClock(unsigned,T){}
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
