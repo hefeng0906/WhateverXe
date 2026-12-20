@@ -59,7 +59,7 @@ def main():
   if name=='WhateverXe':
    try:
     stack=check_boot_stack(objects)
-   except AssertionError as e:
+   except Exception as e:
     import os
     if os.environ.get('GITHUB_ACTIONS'):
      print('::error::boot stack: '+str(e).replace('%','%25').
@@ -100,4 +100,13 @@ def main():
  manifest['headers']={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for d in ['WhateverXe','AppleIntelTGLCompat'] for p in sorted((ROOT/d).iterdir()) if p.suffix in {'.hpp','.inc'}}
  (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
  print(json.dumps({n:v['sha256'] for n,v in manifest.items() if n!='headers'},indent=2))
-if __name__=='__main__':main()
+if __name__=='__main__':
+ try:
+  main()
+ except Exception as e:
+  import os,traceback
+  tail=traceback.format_exc()[-3500:]
+  if os.environ.get('GITHUB_ACTIONS'):
+   print('::error::'+tail.replace('%','%25').
+         replace('\r','%0D').replace('\n','%0A'))
+  raise
