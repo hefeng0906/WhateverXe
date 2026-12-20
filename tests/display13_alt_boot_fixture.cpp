@@ -109,6 +109,8 @@ bool adlnFixedSysMemEnabled=false,display13Offline=false;
 struct {void *lock=&simple,*retireLock=&simple;} display13FBSysMem;
 // IRQ_MODEL
 struct {IOService *controller;IOSimpleLock *lock;uintptr_t base;unsigned admittedPipes;
+ unsigned handlers {},blockedPipes {};
+ Display13FBIRQ::Status status {Display13FBIRQ::Status::Unavailable};
  Display13FBIRQ::State state;} display13FBIRQ;
 bool adlnIRQOwner(IOService *ctl){return display13FBIRQ.controller==ctl;}
 bool adlnWriterMappingBound(){return true;}

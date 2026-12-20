@@ -9472,15 +9472,70 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	that->setProperty("N97FramebufferOriginalStart",started);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferOriginalStart",started);
 	bool irqEnabled=false;
-	if(adlnIRQOwner(that)) {
+	// G7 accepted receipt (WEXDSIAcceptedReceipt, 32x uint64, root property).
+	// Diagnostic only: every accepted sub-condition is recorded verbatim,
+	// in expression order; recording never changes the decision below.
+	// [0]=1 version [1]=started [2]=irqOwner [3]=irq.state.begun
+	// [4]=irq.state.enabled [5]=irq.state.faulted [6]=irqEnabled
+	// [7]=bridge.begun [8]=bridge.bootAdopted [9]=bridge.state.faulted
+	// [10]=clockFaulted [11]=memoryFaulted [12]=engineEnabled
+	// [13]=dbuf.faulted [14]=dbuf.updating [15]=watermarkFaulted
+	// [16]=latency.status [17]=accepted [18]=firstFail (0 none; 1 started
+	// 2 irq 3 begun 4 bootAdopted 5 bridgeFaulted 6 clock 7 memory
+	// 8 engine 9 dbufFaulted 10 dbufUpdating 11 watermark 12 latency)
+	// [19]=altBootReady [20]=power.controller==that [21]=bootAlt
+	// [22]=bridge.bootPath!=0 [23]=bridge.state.suspended
+	// [24]=bridge.bootPGProtected [25]=bridge.bootDDIProtected
+	// [26]=irq.handlers [27]=irq.status [28]=irq.state.configured
+	// [29]=irq.blockedPipes [30]=irq.admittedPipes
+	// [31]=irq.state.firstFailure
+	uint64_t acceptedReceipt[32] {};
+	acceptedReceipt[0]=1;acceptedReceipt[1]=started;
+	acceptedReceipt[2]=adlnIRQOwner(that);
+	if(acceptedReceipt[2]) {
 		const auto saved=IOSimpleLockLockDisableInterrupt(display13FBIRQ.lock);
 		irqEnabled=display13FBIRQ.state.enabled && !display13FBIRQ.state.faulted;
+		acceptedReceipt[3]=display13FBIRQ.state.begun;
+		acceptedReceipt[4]=display13FBIRQ.state.enabled;
+		acceptedReceipt[5]=display13FBIRQ.state.faulted;
+		acceptedReceipt[26]=display13FBIRQ.handlers;
+		acceptedReceipt[27]=uint64_t(display13FBIRQ.status);
+		acceptedReceipt[28]=display13FBIRQ.state.configured;
+		acceptedReceipt[29]=display13FBIRQ.blockedPipes;
+		acceptedReceipt[30]=display13FBIRQ.admittedPipes;
+		acceptedReceipt[31]=uint64_t(display13FBIRQ.state.firstFailure);
 		IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,saved);
 	}
 	const bool accepted=started && irqEnabled && display13FBPower.bridge.begun && display13FBPower.bridge.bootAdopted && !display13FBPower.bridge.state.faulted &&
 		!display13FBPower.clockFaulted && !display13FBPower.memoryFaulted && display13FBPower.engineEnabled &&
 		!display13FBPower.dbuf.faulted && !display13FBPower.dbuf.updating && !display13FBPower.watermarkFaulted &&
 		display13FBPower.latency.status==Display13WM::Status::Complete;
+	acceptedReceipt[6]=irqEnabled;
+	acceptedReceipt[7]=display13FBPower.bridge.begun;
+	acceptedReceipt[8]=display13FBPower.bridge.bootAdopted;
+	acceptedReceipt[9]=display13FBPower.bridge.state.faulted;
+	acceptedReceipt[10]=display13FBPower.clockFaulted;
+	acceptedReceipt[11]=display13FBPower.memoryFaulted;
+	acceptedReceipt[12]=display13FBPower.engineEnabled;
+	acceptedReceipt[13]=display13FBPower.dbuf.faulted;
+	acceptedReceipt[14]=display13FBPower.dbuf.updating;
+	acceptedReceipt[15]=display13FBPower.watermarkFaulted;
+	acceptedReceipt[16]=uint64_t(display13FBPower.latency.status);
+	acceptedReceipt[17]=accepted;
+	acceptedReceipt[18]=!started?1:!irqEnabled?2:!display13FBPower.bridge.begun?3:
+		!display13FBPower.bridge.bootAdopted?4:display13FBPower.bridge.state.faulted?5:
+		display13FBPower.clockFaulted?6:display13FBPower.memoryFaulted?7:
+		!display13FBPower.engineEnabled?8:display13FBPower.dbuf.faulted?9:
+		display13FBPower.dbuf.updating?10:display13FBPower.watermarkFaulted?11:
+		display13FBPower.latency.status!=Display13WM::Status::Complete?12:0;
+	acceptedReceipt[19]=s->display13AltBootReady;
+	acceptedReceipt[20]=display13FBPower.controller==that;
+	acceptedReceipt[21]=display13FBPower.bootAlt;
+	acceptedReceipt[22]=display13FBPower.bridge.bootPath!=0;
+	acceptedReceipt[23]=display13FBPower.bridge.state.suspended;
+	acceptedReceipt[24]=display13FBPower.bridge.bootPGProtected;
+	acceptedReceipt[25]=display13FBPower.bridge.bootDDIProtected;
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIAcceptedReceipt",acceptedReceipt,sizeof(acceptedReceipt));
 	if(accepted) {
   s->tglObservationController=that;
   uint64_t shared[] {1,Display13FBMemory::field<uint32_t>(that,0xDF8),Display13FBMemory::field<uint64_t>(that,0xDC0),
