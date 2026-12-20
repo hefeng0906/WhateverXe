@@ -220,6 +220,9 @@ private:
     // serialized by its own lock; scratch is only touched under c.lock.
     uint64_t dsiUpdateCachePublish[3][112] {};
     volatile uint32_t dsiUpdateCachePublishLock {};
+    // Receipt being filled; only touched under c.lock (entry paths
+    // that cannot take c.lock never touch it).
+    uint64_t dsiUpdateCacheScratch[112] {};
     XELP::DSI::NativeCache::Detail dsiUpdateCacheDetail;
     XELP::DSI::NativeCache::View dsiUpdateCacheView;
     void publishDSIUpdateCacheReceipt(unsigned mask);

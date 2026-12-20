@@ -167,20 +167,30 @@ bool XE::processDisplay13DSICache(KernelPatcher &patcher,size_t index,mach_vm_ad
 // and latches on its own failure, so soft never admits accepted.
 bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) {
     auto &c=display13FBPower;
-    uint64_t r[112] {};r[0]=1;r[6]=2;
+    // Member scratch, not a 112-word stack array (frame budget).
+    // Only touched under c.lock via initScratch/commit below; the
+    // no-lock entry path returns without touching it.
+    auto &r=dsiUpdateCacheScratch;
     const bool everOkBefore=dsiUpdateCacheEverSucceeded;
     const bool adoptedBefore=c.bridge.bootAdopted;
-    r[7]=dsiProfile.transport|(uint64_t(everOkBefore)<<16)|(uint64_t(adoptedBefore)<<24);
-    r[15]=c.memoryFaulted|(uint64_t(c.clockFaulted)<<1)|
-        (uint64_t(c.bridge.state.faulted)<<2)|(uint64_t(c.bridge.state.suspended)<<3);
     const auto classSize=[](OSObject *o)->uint64_t {
         return o ? o->getMetaClass()->getClassSize() : 0;};
-    r[17]=classSize(fb);r[18]=classSize(controller);r[19]=classSize(path);
+    const uint64_t csFb=classSize(fb),csController=classSize(controller),
+        csPath=classSize(path);
+    const auto initScratch=[&](uint64_t entryField) {
+        memset(r,0,sizeof(r));r[0]=1;r[6]=2;r[16]=entryField;
+        r[7]=dsiProfile.transport|(uint64_t(everOkBefore)<<16)|
+            (uint64_t(adoptedBefore)<<24);
+        r[15]=c.memoryFaulted|(uint64_t(c.clockFaulted)<<1)|
+            (uint64_t(c.bridge.state.faulted)<<2)|
+            (uint64_t(c.bridge.state.suspended)<<3);
+        r[17]=csFb;r[18]=csController;r[19]=csPath;
+    };
     uint32_t entryFail=0;
     if(!c.lock)entryFail=1;else if(!controller)entryFail=2;
     else if(!fb)entryFail=3;else if(!path)entryFail=4;
-    else if(r[17]<0x4B90)entryFail=5;else if(r[18]<0x1C20)entryFail=6;
-    else if(r[19]<0x3730)entryFail=7;
+    else if(csFb<0x4B90)entryFail=5;else if(csController<0x1C20)entryFail=6;
+    else if(csPath<0x3730)entryFail=7;
     // Commit a filled local receipt: counters, frozen first/hard copies
     // and publish throttling under the receipt spinlock. Caller holds
     // c.lock (or it is null, handled by the entry path below).
@@ -230,25 +240,23 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
         }
     };
     if(entryFail) {
-        r[16]=entryFail;
         if(!c.lock) {
             __sync_add_and_fetch(&dsiUpdateCacheCalls,1);
             dsiUpdateCacheClass=dsiProfile.transport==1?1:2;
             return false;
         }
-        IOLockLock(c.lock);
+        IOLockLock(c.lock);initScratch(entryFail);
         const auto mask=commit(false,1,classify(1,dsiResourcesReady,c.bridge.begun));
         IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return false;
     }
     DSIModeScope scope(fb);
     if(!scope.lock) {
-        r[16]=8;
-        IOLockLock(c.lock);
+        IOLockLock(c.lock);initScratch(8);
         const auto mask=commit(false,1,classify(1,dsiResourcesReady,c.bridge.begun));
         IOLockUnlock(c.lock);publishDSIUpdateCacheReceipt(mask);return false;
     }
-    r[16]=1U<<8;
-    IOLockLock(c.lock);Display13FBBootIO io{c.map};
+    IOLockLock(c.lock);initScratch(1U<<8);
+    Display13FBBootIO io{c.map};
     const auto binding=adlnInspectPathBinding(fb,path,adlnPlatform,adlnOutputWiring,false);
     auto *pathPort=Display13FBMemory::field<OSObject *>(path,0x3648);
     const bool portReadable=c.dsiPort && c.dsiPort->getMetaClass()->getClassSize()>=0x554;

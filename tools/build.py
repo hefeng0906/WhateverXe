@@ -5,17 +5,7 @@ from pathlib import Path
 from check_compat_version import check as check_compat_version, check_exports as check_compat_exports
 from check_boot_stack import check_objects as check_boot_stack
 ROOT=Path(__file__).resolve().parents[1]
-def annotate(text):
- # Temporary G11 diagnostic: surface build failures as annotations.
- esc=text[:3500].replace('%','%25').replace('\r','%0D').replace('\n','%0A')
- print('::error::'+esc,flush=True)
-def run(cmd):
- r=subprocess.run([str(x) for x in cmd],cwd=ROOT,capture_output=True,text=True)
- if r.stdout: print(r.stdout,end='')
- if r.stderr: print(r.stderr,end='')
- if r.returncode:
-  annotate('CMD '+' '.join(str(x) for x in cmd)+'\n'+r.stdout+r.stderr)
-  raise subprocess.CalledProcessError(r.returncode,cmd)
+def run(cmd): subprocess.run([str(x) for x in cmd],check=True,cwd=ROOT)
 
 
 def compile_targets(sdk, lilu, out, release):
@@ -54,9 +44,7 @@ def main():
    obj.with_suffix('.su').unlink(missing_ok=True)
    run(command);sources.append(source);objects.append(obj)
   if name=='WhateverXe':
-   try: frames=check_boot_stack(objects)
-   except Exception as e: annotate('BOOTSTACK '+repr(e));raise
-   (out/'boot-stack.json').write_text(json.dumps(frames,indent=2)+'\n')
+   (out/'boot-stack.json').write_text(json.dumps(check_boot_stack(objects),indent=2)+'\n')
   exe=bundle/'MacOS'/name
   run(['xcrun','ld','-arch','x86_64','-kext','-undefined','dynamic_lookup','-no_fixup_chains','-macos_version_min',('10.6' if name=='WhateverXe' else '10.15'),'-o',exe,*objects,sdk/'Library/x86_64/libkmod.a'])
   libs={x:'10.0.0' for x in ['com.apple.kpi.bsd','com.apple.kpi.dsep','com.apple.kpi.iokit','com.apple.kpi.libkern','com.apple.kpi.mach','com.apple.kpi.unsupported']};libs['com.apple.iokit.IOPCIFamily']='1.1'
@@ -91,6 +79,4 @@ def main():
  manifest['headers']={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for d in ['WhateverXe','AppleIntelTGLCompat'] for p in sorted((ROOT/d).iterdir()) if p.suffix in {'.hpp','.inc'}}
  (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
  print(json.dumps({n:v['sha256'] for n,v in manifest.items() if n!='headers'},indent=2))
-if __name__=='__main__':
- try: main()
- except Exception as e: annotate('BUILDFAIL '+repr(e));raise
+if __name__=='__main__':main()
