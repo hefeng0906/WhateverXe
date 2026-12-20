@@ -25,7 +25,11 @@ constexpr unsigned kIOReturnNotReady=1,kIOReturnSuccess=0;
 bool locked=false;unsigned IOSimpleLockLockDisableInterrupt(void*){assert(!locked);locked=true;return 0;}
 void IOSimpleLockUnlockEnableInterrupt(void*,unsigned){assert(locked);locked=false;}
 struct {IO *base;State state;void *lock=nullptr;bool quiescing=false,powerLost=false,rearmPending=false;
- uint32_t admittedPipes=7,blockedPipes=0;Status status=Status::Unavailable;}display13FBIRQ;
+ uint32_t admittedPipes=7,blockedPipes=0;Status status=Status::Unavailable;
+ unsigned handlers=0,softwareHandlers=0;
+ uint64_t processIRQEntries=0,processDEEntries=0,swIRQEntries=0;
+ uint64_t configureVBLRequests=0,configureVBLSuppressed=0;
+ uint64_t enableSnapshot[8]{},vetoSnapshot[8]{};}display13FBIRQ;
 struct Display13FBIRQIO {
  IO *io;bool readable(unsigned r){return io->readable(r);}uint32_t read(unsigned r){assert(locked);return io->read(r);}
  void write(unsigned r,unsigned v){assert(locked);io->write(r,v);}
@@ -37,15 +41,23 @@ uintptr_t display13FBExpectedOwner(IOService*){return 1;}
 uint32_t adlnSharedGT(IOService*){return NativeGT;}
 void adlnIRQCache(IOService*,Display13FBIRQIO&){}void adlnIRQRecord(uint64_t*,unsigned){}
 struct XE {
- // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.
- uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
  bool dsiGateDual()const{return false;}
- bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
- void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
- void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
- void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
- void publishDSIGateReceipt(){}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
 
  bool display13FBIRQReady=true;IOService *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};Display13OutputWiring adlnOutputWiring;

@@ -73,7 +73,10 @@ uint32_t XE::wrapDSIBackingFree(OSObject *pipe,void *record,uint32_t flags) {
 }
 
 bool XE::prepareDSINativeBacking(IOService *fb) {
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing))return false;
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        return false;
     dsiBackingStage=0;
     if(adlnOutputWiring.dsi!=1 || !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
        !dsiModeTarget(fb) || !dsiBackingHooksReady || !dsiProfile.valid())return false;
@@ -399,7 +402,9 @@ bool XE::publishDSINativeBacking() {
 // transaction/notification semantics; the ordinary DDI modesetter is bypassed
 // because the DSI link and the new primary plane are already running.
 bool XE::publishDSINativeMode(IOService *fb) {
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing))return false;
+    const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,gateTarget))return false;
     auto &o=dsiPendingBacking;auto &c=display13FBPower;
     if(!dsiPublishedTarget(fb) || !dsiModeCoherent(fb) || !dsiModeCPU[0] || !dsiModeCPU[1] || !dsiModeCPU[2])return false;
     if(o.modeReady)return dsiNativeUpdateAllowed(fb);
@@ -462,8 +467,8 @@ bool XE::publishDSINativeMode(IOService *fb) {
     }
     receipt[8]=o.modeReady;
     receipt[1]=2;IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicMode",receipt,sizeof(receipt));
-    if(o.modeReady)dsiGateComplete(XELP::DSI::Gate::Backing);
-    else dsiGateFail(XELP::DSI::Gate::Backing,1);
+    if(o.modeReady)dsiGateComplete(XELP::DSI::Gate::Backing,gateTarget);
+    else dsiGateFail(XELP::DSI::Gate::Backing,1,gateTarget);
     return o.modeReady;
 }
 
@@ -529,7 +534,10 @@ bool XE::retireDSINativeBacking(IOService *fb,OSObject *path) {
 void XE::probeDSINativeBacking(IOService *fb) {
     // G13: backing probe is L5; below that do not consume the
     // one-shot attempt latch either.
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing))return;
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        return;
     if(dsiBackingAttempted)return;
     dsiBackingAttempted=true;++dsiBackingAttempts;
     uint64_t receipt[18] {2,1};receipt[17]=dsiBackingAttempts;

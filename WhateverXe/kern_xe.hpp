@@ -47,7 +47,7 @@
 class IOPCIDevice;
 class IOInterruptEventSource;
 namespace Display13Clock { struct Readout; }
-namespace Display13WM { struct Latch; }
+namespace Display13WM { struct Latch; struct Plan; }
 namespace XELP { namespace DSI { struct Profile; } }
 namespace EDPTrainingRate { struct WriteOutcome; }
 
@@ -203,19 +203,67 @@ private:
     void publishDSIBindReceipt();
     // G13 graded gate (kern_dsi_gate.hpp): configured level from
     // -wex-dsi-gate0..gate6, default 2, effective only when
-    // dsiProfile.transport==1. Receipt is member storage (16 words,
-    // no stack growth) published as WEXDSIGateReceipt.
+    // dsiProfile.transport==1. G14 hard-caps the effective level at
+    // L2. Receipts are member storage (16 + 80 words, no stack
+    // growth) published as WEXDSIGateReceipt/WEXDSIGateReceipt2.
+    // G14 publication is deferred: enter/complete/fail/noop only
+    // update member state under a trylock and mark dirty; they never
+    // call setProperty, so they are safe under any caller lock.
+    // flushDSIGateReceipt() runs only at known lock-free points,
+    // copies into member staging under trylocks and publishes after
+    // releasing the receipt lock. A contended flush keeps dirty.
     uint32_t dsiGateLevel {2};
     bool dsiGateBlocked {};
     uint64_t dsiGateReceipt[16] {};
-    void publishDSIGateReceipt();
+    uint64_t dsiGateReceiptExt[80] {};
+    uint64_t dsiGateStaging[16] {},dsiGateStagingExt[80] {};
+    volatile uint32_t dsiGateLock {},dsiGatePublishLock {};
+    volatile uint32_t dsiGateDirty {};
+    // Evidence overlay for ext[8..79] (counters overlay ext[50..71]) (heartbeat, read-only register
+    // snapshot, WM dual-canonical shadow plans, veto IRQ snapshot).
+    // Written only at their one-shot capture points, assembled into
+    // staging at flush; never read back for a decision.
+    uint64_t dsiGateEvidence[72] {};
+    volatile uint32_t dsiGateEvidenceValid {};
+    // Atomic hot-path counters for ext[50..71] plus the receipt
+    // totals they overlay ([13] noop total, [5] block count,
+    // ext[2] sharedBlocked count). Saturating; see kern_dsi_gate.hpp.
+    uint64_t dsiGateCounters[22] {};
+    uint64_t dsiGateNoopTotal {},dsiGateBlockTotal {},
+        dsiGateSharedBlockTotal {};
+    volatile uint32_t dsiGateHeartbeatDone {},dsiGateHeartbeatStopped {};
+    void flushDSIGateReceipt();
     bool dsiGateDual() const {return dsiProfile.transport==1;}
-    // Record + admit/intercept one gated action. Intercepted callers
-    // return benignly and latch no fault (accepted veto excepted).
-    bool dsiGateEnter(XELP::DSI::Gate::Action action);
-    void dsiGateComplete(XELP::DSI::Gate::Action action);
-    void dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code);
-    void dsiGateNoop();
+    uint32_t dsiGateEffectiveLevel() const {
+        return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);
+    }
+    // Record + admit/intercept one gated action. target is the
+    // caller's strict DSI identity verdict for Target actions; a
+    // non-target Target action is admitted and records nothing.
+    // Intercepted callers return benignly and latch no fault
+    // (accepted veto excepted).
+    bool dsiGateEnter(XELP::DSI::Gate::Action action,bool target=true);
+    void dsiGateComplete(XELP::DSI::Gate::Action action,bool target=true);
+    void dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code,
+                     bool target=true);
+    void dsiGateNoop(uint32_t kind=0);
+    // Transaction evidence (dual-link only): flip/mode entry+exit,
+    // org call counts, last result and entry time, FB0 vs peer.
+    // kind: 0=flip transaction family, 1=setDisplayMode.
+    void dsiGateTxnEntry(uint32_t kind,IOService *fb);
+    void dsiGateTxnExit(uint32_t kind,uint32_t result);
+    void dsiGateTxnOrg(uint32_t kind);
+    // G14 vblank heartbeat window: first IRQ enable -> adopt, no
+    // locks held, ~120ms. Returns false when the level must stop
+    // (no delivered vblank): IRQ is disabled and adopt is skipped.
+    bool dsiGateHeartbeat(IOService *controller);
+    // Read-only evidence capture (0x45270/0x4438C/DDB) from a caller
+    // that already proved pipe0 powered; first capture wins.
+    void dsiGateCaptureRegs(uintptr_t base);
+    // WM dual-canonical shadow plans (2880 adopted vs 4060 shadow):
+    // levels/minimum/allocation margin recorded only, never used.
+    void dsiGateWMShadow(const Display13WM::Plan &canonical,
+                         const Display13WM::Plan &shadow);
     // Out-of-line so the parse/veto locals never grow the
     // display13BoardWiring / framebufferStart stack frames.
     void parseDSIGate();

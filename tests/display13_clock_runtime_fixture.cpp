@@ -60,15 +60,23 @@ unsigned invalidations=0;void adlnInvalidateWM(){++invalidations;}
 TGLFBBinding::Readout adlnInspectPathBinding(IOService*,OSObject*,void*,const Display13OutputWiring&){assert(false);return {};}
 Display13WM::Latch adlnVerifyWMLatch(IOService*,uint64_t,uint64_t){assert(false);return {};}
 struct XE {
- // G13 gate stub: dual=false admits everything (pre-G13 behavior);
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.
- uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;uint64_t dsiGateReceipt[16]{};
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
  bool dsiGateDual()const{return false;}
- bool dsiGateEnter(XELP::DSI::Gate::Action a){bool p;return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,false,a,dsiGateBlocked,p);}
- void dsiGateComplete(XELP::DSI::Gate::Action a){bool p;XELP::DSI::Gate::complete(dsiGateReceipt,false,a,p);}
- void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c){bool p;XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,p);}
- void dsiGateNoop(){bool p;XELP::DSI::Gate::noop(dsiGateReceipt,false,p);}
- void publishDSIGateReceipt(){}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
 
  bool display13FBClockSetHookReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
  void*adlnPlatform=nullptr;Display13OutputWiring adlnOutputWiring;

@@ -40,10 +40,14 @@ constexpr uint32_t Enable=1U<<31, PipeOwned=0x8060E00D, PCHOwned=3U<<16;
 // G12: underrun (bits 21/22/31) + DSB pipe bits (13..15) are the
 // sticky-error sources; bit0 vblank and bit3 flip stay live.
 constexpr uint32_t StormBits=0x8060E000, StormThreshold=64;
-// G13: flip/vblank/DSB-completion rate storm. Normal delivery is
-// frame-rate (~60/s each); >1000 such events on one pipe inside a
-// one-second window is a sticky re-raise loop starving the handler,
-// so only then are those sources masked (sticky, like StormBits).
+// G13 counted flip/vblank/DSB-completion rate and masked those
+// sources above 1000 events in one second. G14 removes that mask:
+// masking a completion source turns a storm into a permanent loss
+// of completion notification and destroys the vblank heartbeat
+// evidence. The count remains; crossing the threshold only sets
+// rateStormObserved in the receipt. No IMR/IER/DSB enable bit for a
+// completion source is ever cleared by rate, and collect never acks
+// a masked completion bit (see collect).
 constexpr uint32_t RateBits=0x9, RateThreshold=1000;
 constexpr uint64_t RateWindowUs=1000000;
 constexpr uint32_t PCHTypeC=0x3F000000, PCHCombo=7U<<16;
@@ -67,24 +71,31 @@ struct State {
     // across enable/restore so a re-enable cannot resurrect a storm;
     // vblank/flip delivery is never part of the mask.
     uint32_t stormMasked {};
-    // G13 rate-storm mask (flip/vblank/DSB-completion), sticky.
+    // G14: rate-storm observation only (never a mask). rateMasked is
+    // retained for receipt-layout compatibility and stays zero.
     uint32_t rateMasked {};
+    uint32_t rateStormObserved {};
     uint64_t rateWindowStartUs {},rateCount[3] {},dsbCompletions[3] {};
+    // G14 evidence: OR of owned pipe status samples, first/last
+    // delivered-vblank timestamps (us, 0 = none / no clock), and
+    // collect failures (foreign/power/topology/readback exits).
+    uint32_t rawOr[3] {};
+    uint64_t firstVblankUs[3] {},lastVblankUs[3] {};
+    uint64_t collectFailures {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
     uint32_t bits=PipeOwned&~4U;
     if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~StormBits;
-    if(pipe<3 && (s.rateMasked&(1U<<pipe)))bits&=~RateBits;
+    // G14: vblank/flip completion bits are never rate-masked.
     return bits;
 }
 inline uint32_t dsbEnabledBits(const State &s,unsigned pipe) {
-    // Program-completion enable (bit16) stays unless the G13 rate
-    // mask fired; error enables (bits17..19) drop with the storm mask.
+    // Program-completion enable (bit16) always stays (G14); error
+    // enables (bits17..19) drop with the G12 storm mask.
     uint32_t bits=0xF0000U;
     if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~0xE0000U;
-    if(pipe<3 && (s.rateMasked&(1U<<pipe)))bits&=~0x10000U;
     return bits;
 }
 struct Events {uint32_t pipe {},aux {},hotplug {};Status status {Status::Unavailable};};
@@ -575,9 +586,9 @@ template<class IO> Status vblank(IO &io,State &s,unsigned pipe,bool enabled) {
     if(s.faulted)return Status::Faulted;
     if(!s.begun || pipe>=3 || !(s.active&(1U<<pipe)))return Status::Topology;
     if(!powered(io.read(Driver),pipe))return fail(io,s,Status::Power);
-    // G13: a rate-masked pipe keeps vblank masked even when the
-    // donor re-enables it; the call still completes benignly.
-    const bool effective=enabled && !(s.rateMasked&(1U<<pipe));
+    // G14: no rate mask exists to resurrect or preserve; the donor
+    // request is applied verbatim.
+    const bool effective=enabled;
     const auto iir=PipeIIR(pipe),ier=io.read(iir+4),imr=io.read(iir-4);
     io.write(iir-4,effective ? imr&~1U : imr|1U);
     io.write(iir+4,effective ? ier|1U : ier&~1U);
@@ -591,49 +602,56 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     Events e;
     if(!s.begun || !s.enabled || s.faulted)return e;
     const auto master=io.read(Master),wells=io.read(Driver);s.lastMaster=master;
-    if(master==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+    if(master==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
     io.write(Master,0);++s.interrupts;
     for(unsigned p=0;p<3;++p)if(master&(1U<<(16+p))) {
-        if(!powered(wells,p)) {e.status=fail(io,s,Status::Power);return e;}
-        if(!(s.active&(1U<<p))) {e.status=fail(io,s,Status::Topology);return e;}
+        if(!powered(wells,p)) {++s.collectFailures;e.status=fail(io,s,Status::Power);return e;}
+        if(!(s.active&(1U<<p))) {++s.collectFailures;e.status=fail(io,s,Status::Topology);return e;}
         const auto status=io.read(PipeIIR(p));s.raw[p]=status;
         const auto pending=status&io.read(PipeIIR(p)+4)&~io.read(PipeIIR(p)-4);
-        if(status==UINT32_MAX || (pending&~PipeOwned)) {s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        if(status==UINT32_MAX || (pending&~PipeOwned)) {++s.collectFailures;s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
         const auto raw=pending&PipeOwned,owned=status&PipeOwned;
-        if(owned)io.write(PipeIIR(p),owned);
+        s.rawOr[p]|=owned;
+        // G14 ack semantics: ack only delivered (pending) bits plus
+        // storm-masked error bits. A masked completion bit (vblank
+        // held by ConfigureVBL, flip/DSB completion not yet enabled)
+        // is never W1C-swallowed; it stays latched for its consumer.
+        const uint32_t ack=raw|((s.stormMasked&(1U<<p)) ?
+            (owned&StormBits) : 0U);
+        if(ack)io.write(PipeIIR(p),ack);
         e.pipe|=nativePipe(raw,p);
-        if(raw&1)++s.vblanks[p];if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
+        if(raw&1) {
+            ++s.vblanks[p];
+            if(nowUs) {
+                if(!s.firstVblankUs[p])s.firstVblankUs[p]=nowUs;
+                s.lastVblankUs[p]=nowUs;
+            }
+        }
+        if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
         uint64_t rateEvents=(raw&1?1:0)+(raw&8?1:0);
         for(unsigned dsb=0;dsb<3;++dsb)if(raw&(1U<<(13+dsb))) {
             const auto reg=DSBInterrupt(p,dsb),value=io.read(reg),errors=value&0xE;
-            if(value==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+            if(value==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
             if(value&1) {++s.dsbCompletions[p];++rateEvents;}
             if(errors) {++s.dsbErrors[p];e.pipe|=1U<<(6+p);io.write(reg,(value&~0xF)|errors);}
             // Program status bit0 stays for the native completion handler,
             // which clears the real path's DSB busy flag and then W1C status.
         }
-        // G13 rate storm: count flip/vblank/DSB-completion events in
-        // a one-second window (nowUs==0 disables rate masking, e.g.
-        // fixtures without a clock). Above the conservative
-        // threshold mask only those sources on this pipe; underrun/
-        // DSB-error handling below is unchanged. Master is still 0
-        // and the caller holds the IRQ lock here.
-        if(nowUs && rateEvents && !(s.rateMasked&(1U<<p))) {
+        // G14 rate observation: count flip/vblank/DSB-completion
+        // events in a one-second window (nowUs==0 disables counting,
+        // e.g. fixtures without a clock). Crossing the threshold
+        // only records rateStormObserved; completion sources stay
+        // enabled and keep being delivered and counted, so a storm
+        // remains visible instead of becoming a silent hang.
+        if(nowUs && rateEvents) {
             if(!s.rateWindowStartUs || nowUs<s.rateWindowStartUs ||
                nowUs-s.rateWindowStartUs>=RateWindowUs) {
                 s.rateWindowStartUs=nowUs;
                 s.rateCount[0]=s.rateCount[1]=s.rateCount[2]=0;
             }
             s.rateCount[p]+=rateEvents;
-            if(s.rateCount[p]>RateThreshold) {
-                s.rateMasked|=1U<<p;
-                io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|RateBits);
-                io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~RateBits);
-                for(unsigned dsb=0;dsb<3;++dsb) {
-                    const auto reg=DSBInterrupt(p,dsb);
-                    io.write(reg,(io.read(reg)&~0xF000FU)|dsbEnabledBits(s,p));
-                }
-            }
+            if(s.rateCount[p]>RateThreshold)
+                s.rateStormObserved|=1U<<p;
         }
         // G12 storm mask: sticky underrun/DSB-error sources can
         // re-raise on every Master re-enable below. Once a pipe's
@@ -657,12 +675,12 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     if(master&(1U<<23)) {
         const auto sde=io.read(0xC4008);s.lastPCH=sde;
         const auto pending=sde&io.read(0xC400C)&~io.read(0xC4004);
-        if(sde==UINT32_MAX || (pending&~pchOwned(s))) {s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        if(sde==UINT32_MAX || (pending&~pchOwned(s))) {++s.collectFailures;s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
         const auto ddi=io.read(DDIControl);s.lastDDI=ddi;
-        if(ddi==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+        if(ddi==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
         uint32_t tc=0;
         if(s.ports&0x78) {
-            tc=io.read(TCControl);s.lastTC=tc;if(tc==UINT32_MAX){e.status=fail(io,s,Status::Readback);return e;}
+            tc=io.read(TCControl);s.lastTC=tc;if(tc==UINT32_MAX){++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
             uint32_t status=0;for(unsigned p=0;p<4;++p)if(pending&(1U<<(24+p)))status|=tc&(3U<<(4*p));
             if(status)io.write(TCControl,(tc&~0x333333U)|status);
         }
@@ -674,16 +692,16 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     if(master&(1U<<21)) {
         const auto status=io.read(HPDBank);
         const auto pending=status&io.read(HPDBank+4)&~io.read(HPDBank-4);
-        if(status==UINT32_MAX || (pending&~northOwned(s))) {e.status=fail(io,s,Status::ForeignIRQ,HPDBank,pending);return e;}
+        if(status==UINT32_MAX || (pending&~northOwned(s))) {++s.collectFailures;e.status=fail(io,s,Status::ForeignIRQ,HPDBank,pending);return e;}
         const auto ctl=io.read(NorthControl);
-        if(ctl==UINT32_MAX){e.status=fail(io,s,Status::Readback);return e;}
+        if(ctl==UINT32_MAX){++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
         e.aux=nativeDPAlt(pending,ctl);
         uint32_t ack=0;for(unsigned tc=0;tc<4;++tc)if(pending&(1U<<(16+tc)))ack|=ctl&(3U<<(4*tc));
         if(ack)io.write(NorthControl,(ctl&~0x333333U)|ack);
         const auto owned=status&northOwned(s);if(owned)io.write(HPDBank,owned);
     }
     const uint32_t supported=(7U<<16)|(1U<<23)|(s.typeC?(1U<<21):0U)|Enable;
-    if(master&~supported) {s.foreign|=master&~supported;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+    if(master&~supported) {++s.collectFailures;s.foreign|=master&~supported;e.status=fail(io,s,Status::ForeignIRQ);return e;}
     io.write(Master,Enable);e.status=Status::Complete;return e;
 }
 }

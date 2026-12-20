@@ -56,23 +56,27 @@ void XE::endDSINativeWriter(int token) {
 // G13 L4/L5: flip/cursor/gamma org transactions are no-op successes
 // retaining the GOP surface (backing/mode/flip are the suspected
 // no-fallback waits). L6 admits the org calls (G12 behavior).
-// Only the DSI lifecycle target is intercepted; peers keep org.
+// G14: the effective level is capped at L2, so the noop branch is
+// unreachable in this round; it is retained for the later unlock
+// and now requires the strict DSI identity (peers keep org and are
+// never recorded as gate targets).
 bool XE::dsiGateNoopTarget(IOService *fb) {
     return callbackXE->dsiGateDual() && callbackXE->adlnOutputWiring.dsi &&
-        callbackXE->dsiGateLevel>=4 && callbackXE->dsiGateLevel<6 &&
+        callbackXE->dsiGateEffectiveLevel()>=4 &&
+        callbackXE->dsiGateEffectiveLevel()<6 &&
         fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
-        dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
 }
 bool XE::dsiGateFlipOrg(IOService *fb) {
     if(!callbackXE->dsiGateDual() || !callbackXE->adlnOutputWiring.dsi ||
-       !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
-       !dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)))
+       !fb || fb->getMetaClass()->getClassSize()<0x4B90)
         return true;
-    return callbackXE->dsiGateEnter(XELP::DSI::Gate::FlipOrg);
+    return callbackXE->dsiGateEnter(XELP::DSI::Gate::FlipOrg,
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)));
 }
 
 uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorImage);return kIOReturnSuccess;}
     if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
     const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorImage,callbackXE->orgDSICursor[0])(controller,fb,info);
@@ -80,7 +84,7 @@ uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) 
 }
 
 uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,int32_t y,bool visible,bool commit) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorState);return kIOReturnSuccess;}
     if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
     const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorState,callbackXE->orgDSICursor[1])(controller,fb,x,y,visible,commit);
@@ -96,49 +100,76 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
 }
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
+    // G14 entry evidence before dispatch (incl. FB0): an org call
+    // that never returns leaves entry without exit.
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
     if(dsiGateNoopTarget(fb)) {
-        callbackXE->dsiGateNoop();
+        callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopFlip);
         recordDSIClient(fb,13,options,kIOReturnSuccess);
-        return kIOReturnSuccess;
+        return finish(kIOReturnSuccess);
     }
-    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return finish(kIOReturnNotReady);}
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     endDSINativeWriter(token);
     const uint64_t flags=params ? Display13FBMemory::field<uint32_t>(params,0x34) : 0;
-    recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return result;
+    recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return finish(result);
 }
 
 uint32_t XE::wrapDSIGammaTransaction(IOService *fb,void *transaction,void *params) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
-    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopGamma);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIGammaTransaction,callbackXE->orgDSITransaction[1])(fb,transaction,params);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSICscTransaction(IOService *fb,void *transaction,void *matrix,uint64_t options,bool final) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
-    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCsc);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSICscTransaction,callbackXE->orgDSITransaction[2])(fb,transaction,matrix,options,final);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSIPlaneGammaTransaction(IOService *fb,void *transaction,bool post) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
-    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopPlaneGamma);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIPlaneGammaTransaction,callbackXE->orgDSITransaction[3])(fb,transaction,post);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSISetGammaTable(IOService *fb,uint32_t channels,uint32_t count,uint32_t bits,void *data,bool sync) {
-    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop();return kIOReturnSuccess;}
-    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopGammaTable);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSISetGammaTable,callbackXE->orgDSITransaction[4])(fb,channels,count,bits,data,sync);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 // Power/backlight use DSI owners. Block only the donor branches that enter

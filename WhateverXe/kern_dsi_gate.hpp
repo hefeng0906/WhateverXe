@@ -1,19 +1,30 @@
-// G13 graded gate for the dual-link (transport==1) DSI adoption chain.
+// G13 graded gate for the dual-link (transport==1) DSI adoption chain,
+// with the G14 safety corrections. See G14 design notes in the project
+// record; the contract implemented here is:
+//
+//  * Effective level is hard-capped at L2 in G14: a configured level
+//    above 2 executes exactly as L2 and the receipt records capped.
+//    L3+ code paths stay in the tree but are unreachable until a later
+//    split/unlock round, so a mis-assembled package or a stray boot
+//    argument cannot enter a true-write level.
+//  * Actions are classified Target (DSI pipe0/ddi0/port identity) or
+//    Shared (controller-global: IRQ enable, latency mailbox, clock
+//    record/calculate/set, donor mailbox, accepted veto). A Target
+//    action for a non-target (peer) caller is admitted and records
+//    nothing; the caller supplies the strict identity verdict. Shared
+//    interceptions are explicit in the extended receipt
+//    (sharedBlocked count/bitmap/last action).
+//  * Receipt updates never publish. enter/complete/fail/noop only
+//    mutate member receipt state and mark it dirty; publication is a
+//    separate flush at known lock-free points (see kern_xe.cpp). The
+//    admission decision never depends on lock or publish success.
 //
 // accepted=true is the irreversible point: after it there is no 15MB
-// fallback, and the G11/G12 login hangs left no evidence which donor
-// stage waited. The gate therefore admits the chain one level at a
-// time, selected by boolean boot flags -wex-dsi-gate0..gate6 (the
-// semantics are "allow advancing to level N"; several flags take the
-// minimum; no flag defaults to level 2). The gate is effective only
-// for transport==1: single-link behavior is verbatim unchanged and
-// records nothing.
-//
-// Levels are cumulative. An intercepted action records the receipt,
-// returns benignly to its caller and sets the blocked flag; it never
-// latches a fault. The single exception is the accepted veto below
-// level 4, which deliberately poisons the donor cleanup hooks so the
-// GOP surface and the 15MB desktop survive (see kern_xe.cpp).
+// fallback. Levels are cumulative, selected by boolean boot flags
+// -wex-dsi-gate0..gate6 ("allow advancing to level N"; several flags
+// take the minimum; no flag defaults to level 2). The gate is
+// effective only for transport==1: single-link behavior is verbatim
+// unchanged and records nothing.
 //
 //   L0  IRQ enable / adopt and everything below are intercepted
 //       (replicates the G10 safe fallback).
@@ -21,34 +32,58 @@
 //   L2  + latency mailbox, WM setup/plan, DBUF layout, clock
 //       init/calculate recording. WM program, armUpdate flush, DBUF
 //       writes, clock set and scanout org stay intercepted.
-//   L3  + WM program, DBUF writes, armUpdate latch, CDCLK set,
-//       scanout org. accepted is still vetoed, so backing/mode/flip
-//       are unreachable.
-//   L4  accepted may pass (SharedRegister/accelerator/engine follow);
-//       setDisplayMode/flip/cursor/gamma are no-op successes that keep
-//       the GOP surface (online=1, no backing probe, no org call).
-//   L5  + backing probe/switch/publishMode/presentation;
-//       flip/cursor/gamma org calls stay no-op.
-//   L6  everything admitted: exactly the pre-G13 (G12) behavior.
+//   L3+ defined for the later unlock rounds; capped to L2 in G14.
 //
-// Receipt (WEXDSIGateReceipt, 16x uint64, root property, member
-// storage so no stack frame grows):
+// Receipt (WEXDSIGateReceipt, 16x uint64, member storage):
 //   [0]=1 version
-//   [1]=configured level | dual<<8 | blockedFlag<<16
+//   [1]=configured | dual<<8 | blockedFlag<<16 | effective<<24 |
+//       capped<<32
 //   [2]=highest level entered  [3]=highest level completed
 //   [4]=last blocked action    [5]=block count
 //   [6]=last failure (action<<32 | code)
 //   [7]=entered action bitmap  [8]=completed action bitmap
 //   [9]=blocked action bitmap
-//   [10]=pre-veto accepted condition bitmap (bit order mirrors the
-//        WEXDSIAcceptedReceipt expression order)
+//   [10]=pre-veto accepted condition bitmap
 //   [11]=pre-veto accepted | vetoed<<8 | final accepted<<16
 //   [12]=gate flag bitmap (bit N = -wex-dsi-gateN present)
-//   [13]=no-op success count (L4/L5 mode/flip/cursor/gamma)
+//   [13]=no-op success count (all kinds; typed counts in ext)
 //   [14]=last action entered
 //   [15]=pre-veto accepted firstFail code
-// Publication is first-change only per action (plus parse and the
-// accepted snapshot): flip/cursor paths must never publish per call.
+//
+// Extended receipt (WEXDSIGateReceipt2, 80x uint64, member storage;
+// [8..49] are the evidence overlay and [50..71] the atomic counters,
+// both assembled into staging only at flush time):
+//   [0]=1 version
+//   [1]=configured | effective<<8 | capped<<16 | dual<<24 |
+//       blockedFlag<<32
+//   [2]=sharedBlocked count   [3]=last shared-blocked action
+//   [4]=sharedBlocked bitmap  [5]=shared entered bitmap
+//   [6]=veto admittedPipes    [7]=veto peer-online pipe mask
+//   [8]=heartbeat verdict (Heartbeat enum)  [9]=heartbeat dVblanks
+//   [10]=dFlips [11]=dInterrupts [12]=dDsbCompletions
+//   [13]=dFramecount [14]=windowUs
+//   [15]=t0 0x6B034 [16]=t1 0x6B034 [17]=t0 0x48408 [18]=t1 0x48408
+//   [19]=t0 PipeIIR0 | IER0<<32 [20]=t0 IMR0 | Master<<32
+//   [21]=0x45270 [22]=0x4438C [23]=0x7027C [24]=0x7017C
+//   [25]=evidence valid bits (bit0 heartbeat, bit1 regs, bit2 WM
+//        shadow, bit3 veto IRQ snapshot; the enable IRQ snapshot
+//        lives in WEXDSIIRQLive v2 words [51..58])
+//   [26..37]=WM shadow canonical 2880: htotal, linetime,
+//        status|allocation<<32, normal0 encoded, normal0 minimum,
+//        transition encoded, transition minimum, sagv encoded,
+//        sagv minimum, maxMinimum, allocation-maxMinimum (signed),
+//        enabled-level mask
+//   [38..49]=same for the 4060 shadow plan (record only, never used)
+//   [50..57]=typed noop counts: cursorImage, cursorState, flip,
+//        gamma, csc, planeGamma, gammaTable, mode
+//   [58]=flipTxn entry [59]=flipTxn exit [60]=mode entry
+//   [61]=mode exit [62]=flip org calls [63]=mode org calls
+//   [64]=last flip result [65]=last mode result
+//   [66]=last flip entry us [67]=last mode entry us
+//   [68]=flip entry FB0 [69]=flip entry peer
+//   [70]=mode entry FB0 [71]=mode entry peer
+//   [72..79]=veto IRQ snapshot: IER0, IMR0, Master, GfxMaster,
+//        DSB0/1/2 interrupt regs, admittedPipes|active<<32
 #ifndef KERN_DSI_GATE_HPP
 #define KERN_DSI_GATE_HPP
 #include <stdint.h>
@@ -61,6 +96,19 @@ enum Action : uint32_t {
     Backing=15,
     FlipOrg=16
 };
+enum class Scope : uint32_t {Target,Shared};
+// Shared actions act on controller-global state and cannot be
+// attributed to one pipe; intercepting them is a deliberate global
+// decision and is recorded as such. Everything else must prove the
+// strict DSI target identity at the call site.
+constexpr Scope scope(Action action) {
+    switch(action) {
+        case IrqEnable: case Latency: case ClockRecord:
+        case Mailbox: case ClockSet: case Accepted:
+            return Scope::Shared;
+        default: return Scope::Target;
+    }
+}
 constexpr uint32_t requiredLevel(Action action) {
     switch(action) {
         case IrqEnable: case Adopt: case FixedMode: return 1;
@@ -74,6 +122,12 @@ constexpr uint32_t requiredLevel(Action action) {
     }
     return 6;
 }
+// G14 hard cap: nothing above L2 executes, whatever was configured.
+constexpr uint32_t LevelCap=2;
+constexpr uint32_t effectiveLevel(uint32_t configured) {
+    return configured>LevelCap ? LevelCap : configured;
+}
+constexpr bool capped(uint32_t configured) {return configured>LevelCap;}
 // present[N] = -wex-dsi-gateN was on the boot line. The minimum
 // present level wins; no flag defaults to level 2.
 constexpr uint32_t parseLevel(const bool present[7]) {
@@ -85,68 +139,141 @@ constexpr uint64_t flagBitmap(const bool present[7]) {
     for(uint32_t level=0;level<7;++level)if(present[level])bits|=1ULL<<level;
     return bits;
 }
-constexpr bool allows(uint32_t configured,bool dual,Action action) {
-    return !dual || configured>=requiredLevel(action);
-}
-inline void configure(uint64_t receipt[16],uint32_t configured,
-                      const bool present[7]) {
-    for(unsigned i=0;i<16;++i)receipt[i]=0;
-    receipt[0]=1;receipt[1]=configured;receipt[12]=flagBitmap(present);
-}
-// Record an attempted action. Returns true when admitted. publish is
-// set only when the receipt changed in a way worth a registry write
-// (first entry/block per action, or a new highest level).
-inline bool enter(uint64_t receipt[16],uint32_t configured,bool dual,
-                  Action action,bool &blockedFlag,bool &publish) {
-    publish=false;
+// Admission for one caller. A Target action from a non-target caller
+// (peer output, damaged/foreign identity) is always admitted: the
+// gate must never intercept or record peer work.
+constexpr bool allows(uint32_t configured,bool dual,Action action,
+                      bool target=true) {
     if(!dual)return true;
-    receipt[1]=configured|(1ULL<<8)|(blockedFlag?1ULL<<16:0);
+    if(scope(action)==Scope::Target && !target)return true;
+    return effectiveLevel(configured)>=requiredLevel(action);
+}
+constexpr unsigned ReceiptWords=16,ExtWords=80;
+inline void configure(uint64_t receipt[16],uint64_t ext[80],
+                      uint32_t configured,const bool present[7]) {
+    for(unsigned i=0;i<16;++i)receipt[i]=0;
+    for(unsigned i=0;i<80;++i)ext[i]=0;
+    receipt[0]=1;
+    receipt[1]=configured|(uint64_t(effectiveLevel(configured))<<24)|
+        (capped(configured)?1ULL<<32:0);
+    receipt[12]=flagBitmap(present);
+    ext[0]=1;
+    ext[1]=configured|(uint64_t(effectiveLevel(configured))<<8)|
+        (capped(configured)?1ULL<<16:0);
+}
+// Record an attempted action. Returns true when admitted. This only
+// mutates member state; the caller marks the receipt dirty and a
+// later flush at a known lock-free point publishes it. Peer Target
+// actions and single-link calls record nothing at all.
+inline bool enter(uint64_t receipt[16],uint64_t ext[80],
+                  uint32_t configured,bool dual,Action action,
+                  bool &blockedFlag,bool target=true) {
+    if(!dual)return true;
+    if(scope(action)==Scope::Target && !target)return true;
+    const uint32_t effective=effectiveLevel(configured);
+    receipt[1]=configured|(1ULL<<8)|(blockedFlag?1ULL<<16:0)|
+        (uint64_t(effective)<<24)|(capped(configured)?1ULL<<32:0);
+    ext[1]=configured|(uint64_t(effective)<<8)|
+        (capped(configured)?1ULL<<16:0)|(1ULL<<24)|
+        (blockedFlag?1ULL<<32:0);
     const uint64_t bit=1ULL<<action;
     const uint32_t level=requiredLevel(action);
-    if(configured<level) {
+    if(scope(action)==Scope::Shared)ext[5]|=bit;
+    if(effective<level) {
         blockedFlag=true;
-        receipt[1]|=1ULL<<16;
-        receipt[4]=action;++receipt[5];
-        if(!(receipt[9]&bit)) {receipt[9]|=bit;publish=true;}
+        receipt[1]|=1ULL<<16;ext[1]|=1ULL<<32;
+        receipt[4]=action;++receipt[5];receipt[9]|=bit;
+        if(scope(action)==Scope::Shared) {
+            ++ext[2];ext[3]=action;ext[4]|=bit;
+        }
         return false;
     }
     receipt[14]=action;
-    if(level>receipt[2]) {receipt[2]=level;publish=true;}
-    if(!(receipt[7]&bit)) {receipt[7]|=bit;publish=true;}
+    if(level>receipt[2])receipt[2]=level;
+    receipt[7]|=bit;
     return true;
 }
 inline void complete(uint64_t receipt[16],bool dual,Action action,
-                     bool &publish) {
-    publish=false;
+                     bool target=true) {
     if(!dual)return;
-    const uint64_t bit=1ULL<<action;
+    if(scope(action)==Scope::Target && !target)return;
     const uint32_t level=requiredLevel(action);
-    if(level>receipt[3]) {receipt[3]=level;publish=true;}
-    if(!(receipt[8]&bit)) {receipt[8]|=bit;publish=true;}
+    if(level>receipt[3])receipt[3]=level;
+    receipt[8]|=1ULL<<action;
 }
 inline void fail(uint64_t receipt[16],bool dual,Action action,
-                 uint64_t code,bool &publish) {
-    publish=false;
+                 uint64_t code,bool target=true) {
     if(!dual)return;
-    const uint64_t packed=(uint64_t(action)<<32)|(code&0xFFFFFFFFULL);
-    if(receipt[6]!=packed) {receipt[6]=packed;publish=true;}
+    if(scope(action)==Scope::Target && !target)return;
+    receipt[6]=(uint64_t(action)<<32)|(code&0xFFFFFFFFULL);
 }
 // Snapshot the accepted evaluation before any veto is applied, so a
 // vetoed boot still proves whether the chain would have been
-// accepted. conditionBitmap uses the accepted expression order.
-inline void snapshotAccepted(uint64_t receipt[16],uint64_t conditionBitmap,
-                             bool preAccepted,bool vetoed,
-                             bool finalAccepted,uint64_t firstFail) {
+// accepted. admittedPipes/peerOnline record exactly what the veto
+// poisons at controller scope.
+inline void snapshotAccepted(uint64_t receipt[16],uint64_t ext[80],
+                             uint64_t conditionBitmap,bool preAccepted,
+                             bool vetoed,bool finalAccepted,
+                             uint64_t firstFail,uint64_t admittedPipes=0,
+                             uint64_t peerOnline=0) {
     receipt[10]=conditionBitmap;
     receipt[11]=uint64_t(preAccepted)|(uint64_t(vetoed)<<8)|
         (uint64_t(finalAccepted)<<16);
     receipt[15]=firstFail;
+    ext[6]=admittedPipes;ext[7]=peerOnline;
 }
-inline void noop(uint64_t receipt[16],bool dual,bool &publish) {
-    publish=false;
+// Saturating increment for hot-path counters: a wrapped counter would
+// look like a fresh boot, a saturated one stays obviously large.
+constexpr uint64_t CounterCap=1ULL<<62;
+inline uint64_t saturatingInc(uint64_t value) {
+    return value>=CounterCap ? CounterCap : value+1;
+}
+inline void noop(uint64_t receipt[16],bool dual) {
     if(!dual)return;
-    if(!receipt[13])publish=true;
-    ++receipt[13];
+    receipt[13]=saturatingInc(receipt[13]);
+}
+// Typed noop kinds, in ext[50..57] order.
+enum NoopKind : uint32_t {
+    NoopCursorImage=0,NoopCursorState=1,NoopFlip=2,NoopGamma=3,
+    NoopCsc=4,NoopPlaneGamma=5,NoopGammaTable=6,NoopMode=7
+};
+// Dirty/flush publication state machine. Updates only mark dirty;
+// flush runs solely at known lock-free points. A contended flush
+// (staging or receipt lock held elsewhere) abandons the attempt and
+// keeps dirty set, so no update is ever lost or published twice from
+// stale staging. Admission never consults this state.
+struct Publisher {
+    bool dirty {};
+    void markDirty() {dirty=true;}
+    // Returns true when the caller may copy staging and publish;
+    // the caller then calls published() after setProperty, or
+    // abandoned() if it could not complete. lockAvailable is the
+    // caller's trylock result for both staging and receipt locks.
+    bool beginFlush(bool lockAvailable) const {
+        return dirty && lockAvailable;
+    }
+    void published() {dirty=false;}
+    void abandoned() { /* dirty intentionally retained */ }
+};
+// Vblank heartbeat verdict for the enable->adopt window. The window
+// is ~120ms (~7 frames at 60Hz): >=3 delivered vblanks proves the
+// TE->vblank->IRQ chain, 0 delivered vblanks stops the level (the
+// frame counter distinguishes "frames advance, IRQ chain broken"
+// from "nothing advances"), 1-2 is ambiguous and continues.
+enum class Heartbeat : uint32_t {
+    NotRun=0,Pass=1,Ambiguous=2,StopNoVblankFrameAdvances=3,
+    StopNoVblankNoFrame=4,Skipped=5
+};
+constexpr Heartbeat heartbeatVerdict(uint64_t deltaVblanks,
+                                     uint64_t deltaFramecount) {
+    if(deltaVblanks>=3)return Heartbeat::Pass;
+    if(deltaVblanks)return Heartbeat::Ambiguous;
+    return deltaFramecount ? Heartbeat::StopNoVblankFrameAdvances
+                           : Heartbeat::StopNoVblankNoFrame;
+}
+constexpr bool heartbeatStops(Heartbeat verdict) {
+    return verdict==Heartbeat::StopNoVblankFrameAdvances ||
+           verdict==Heartbeat::StopNoVblankNoFrame;
 }
 } } }
 #endif

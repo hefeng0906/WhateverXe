@@ -516,41 +516,51 @@ int main() {
      auto e=collect(io,s);assert(s.dsbErrors[0]==StormThreshold && s.stormMasked==1);
      assert((e.pipe&64) && (io.r[DSBInterrupt(0,0)]&0xF)==1); // completion status kept
      assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);}
-    // G13 rate storm: flip+vblank+DSB-completion above 1000 events
-    // in one second masks only those sources (sticky); at/below the
-    // threshold and across window expiry nothing masks. nowUs==0
-    // (no clock) never rate-masks.
+    // G14 rate storm: flip+vblank+DSB-completion above 1000 events
+    // in one second only records rateStormObserved. Completion
+    // sources are never masked: IER/IMR/DSB enables stay programmed,
+    // delivery and counting continue past the threshold, and
+    // vblank()/disable/enable keep them live. nowUs==0 (no clock)
+    // never counts.
     {IO io;State s;assert(enable(io,s)==Status::Complete);
      uint64_t now=1000000;
      for(unsigned i=0;i<400;++i) {
          io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
          auto e=collect(io,s,now);now+=1000;
-         assert(e.pipe==(1|8) && !s.rateMasked);
+         assert(e.pipe==(1|8) && !s.rateMasked && !s.rateStormObserved);
      }
      assert(s.rateCount[0]==800 && s.vblanks[0]==400 && s.flips[0]==400);
+     assert(s.firstVblankUs[0]==1000000 && s.lastVblankUs[0]==1399000);
+     assert(s.rawOr[0]==(1|8));
      // DSB completion events count too: 201 more crosses 1000.
      for(unsigned i=0;i<201;++i) {
          io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<13;
          io.r[DSBInterrupt(0,0)]|=1;
          collect(io,s,now);now+=1000;
      }
-     assert(s.dsbCompletions[0]==201 && s.rateMasked==1);
-     assert(!(io.r[PipeIIR(0)+4]&RateBits) && (io.r[PipeIIR(0)-4]&RateBits)==RateBits);
+     assert(s.dsbCompletions[0]==201 && s.rateStormObserved==1 &&
+            !s.rateMasked);
+     // No completion source was masked by rate.
+     assert((io.r[PipeIIR(0)+4]&RateBits)==RateBits &&
+            !(io.r[PipeIIR(0)-4]&RateBits));
      assert((io.r[PipeIIR(0)+4]&StormBits)==StormBits); // errors untouched
-     for(unsigned d=0;d<3;++d)assert(!(io.r[DSBInterrupt(0,d)]&0x10000));
-     // Masked flip/vblank no longer delivered; vblank() cannot
-     // resurrect the mask; disable/enable preserves it.
+     for(unsigned d=0;d<3;++d)assert(io.r[DSBInterrupt(0,d)]&0x10000);
+     // Delivery continues after the threshold and counting grows.
      io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
-     auto e=collect(io,s,now);assert(!e.pipe);
+     auto e=collect(io,s,now);assert(e.pipe==(1|8));
+     assert(s.vblanks[0]==401 && s.flips[0]==401 &&
+            s.rateCount[0]==1003);
      assert(vblank(io,s,0,true)==Status::Complete);
-     assert(!(io.r[PipeIIR(0)+4]&1) && (io.r[PipeIIR(0)-4]&1));
+     assert((io.r[PipeIIR(0)+4]&1) && !(io.r[PipeIIR(0)-4]&1));
      assert(disable(io,s)==Status::Complete);
-     assert(enable(io,s)==Status::Complete && s.rateMasked==1);
-     assert(!(io.r[PipeIIR(0)+4]&RateBits) &&
+     assert(enable(io,s)==Status::Complete && s.rateStormObserved==1 &&
+            !s.rateMasked);
+     assert((io.r[PipeIIR(0)+4]&RateBits)==RateBits &&
             (io.r[PipeIIR(0)+4]&StormBits)==StormBits);}
     {IO io;State s;assert(enable(io,s)==Status::Complete);
      // Window expiry resets the count: 800 + 800 across two windows
-     // never masks. Without a clock (nowUs==0) nothing counts.
+     // never observes a storm. Without a clock (nowUs==0) nothing
+     // counts and no vblank timestamp is fabricated.
      for(unsigned i=0;i<400;++i) {
          io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
          collect(io,s,1000000+i*1000);
@@ -559,11 +569,48 @@ int main() {
          io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
          collect(io,s,3000000+i*1000);
      }
-     assert(!s.rateMasked && s.rateCount[0]==800);
+     assert(!s.rateStormObserved && s.rateCount[0]==800);
      for(unsigned i=0;i<600;++i) {
          io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
          collect(io,s);
      }
-     assert(!s.rateMasked && s.rateCount[0]==800);}
+     assert(!s.rateStormObserved && s.rateCount[0]==800 &&
+            s.vblanks[0]==1400);}
+    // G14 ack semantics: collect acks only delivered bits plus
+    // storm-masked error bits. A masked completion bit stays
+    // latched in IIR and is not counted as delivered.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     assert(vblank(io,s,0,false)==Status::Complete); // donor holds vblank
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==8 && !s.vblanks[0] && s.flips[0]==1);
+     assert(io.r[PipeIIR(0)]==1); // vblank bit not swallowed
+     assert(!s.firstVblankUs[0] && s.rawOr[0]==(1|8));
+     // After re-enabling vblank, the next vblank is delivered.
+     assert(vblank(io,s,0,true)==Status::Complete);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]|=1;
+     e=collect(io,s,2016667);
+     assert((e.pipe&1) && s.vblanks[0]==1 &&
+            s.firstVblankUs[0]==2016667 &&
+            s.lastVblankUs[0]==2016667);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Storm-masked error bits are acked away; vblank still delivered
+     // and the underrun is not counted again.
+     s.stormMasked=1;s.underruns[0]=StormThreshold;
+     io.r[PipeIIR(0)+4]&=~StormBits;io.r[PipeIIR(0)-4]|=StormBits;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|(1U<<21);
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==1 && s.vblanks[0]==1 &&
+            s.underruns[0]==StormThreshold);
+     assert(!io.r[PipeIIR(0)]);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // A DSB-completion bit masked at IER is neither delivered,
+     // counted nor acked.
+     io.r[PipeIIR(0)+4]&=~(1U<<13);io.r[PipeIIR(0)-4]|=1U<<13;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|(1U<<13);
+     io.r[DSBInterrupt(0,0)]|=1;
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==1 && !s.dsbCompletions[0]);
+     assert(io.r[PipeIIR(0)]==(1U<<13));}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }

@@ -65,6 +65,8 @@ base=base.replace('struct Context {','''struct Context {
  struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
 ''')
 base=base.replace('struct XE {','''struct XE {
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+ void flushDSIGateReceipt(){}
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;

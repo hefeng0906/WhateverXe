@@ -151,9 +151,11 @@ void XE::recordDSIClient(IOService *fb,unsigned event,uint64_t argument,uint32_t
 }
 
 bool XE::bindDSIFixedMode(IOService *fb,const XELP::DSI::Profile &profile) {
-    // G13: bindFixedMode rides with adopt at L1.
+    // G13: bindFixedMode rides with adopt at L1. G14 strict target.
+    const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
     if(profile.transport==1 &&
-       !dsiGateEnter(XELP::DSI::Gate::FixedMode))return false;
+       !dsiGateEnter(XELP::DSI::Gate::FixedMode,gateTarget))return false;
     auto &c=display13FBPower;auto &o=dsiFixedMode;
     if(!display13DSIModeHooksReady || adlnOutputWiring.dsi!=1 || !c.lock || !fb ||
        fb->getMetaClass()->getClassSize()<0x4B90 || !profile.valid())return false;
@@ -184,8 +186,8 @@ bool XE::bindDSIFixedMode(IOService *fb,const XELP::DSI::Profile &profile) {
     o.ready=dsiModeCoherent(fb);
     fb->setProperty("WEXDSIFixedModeReady",o.ready);
     recordDSIClient(fb,0,XELP::DSI::AppleAdapter::FixedModeID,o.ready);
-    if(o.ready)dsiGateComplete(XELP::DSI::Gate::FixedMode);
-    else dsiGateFail(XELP::DSI::Gate::FixedMode,result);
+    if(o.ready)dsiGateComplete(XELP::DSI::Gate::FixedMode,gateTarget);
+    else dsiGateFail(XELP::DSI::Gate::FixedMode,result,gateTarget);
     return o.ready;
 }
 
@@ -253,7 +255,7 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
     // G13 L4: online=1 on the retained GOP surface without a backing
     // probe or native-update admission; L5+ keep the full check.
     const bool gateOnline=callbackXE->dsiGateDual() &&
-        callbackXE->dsiGateLevel==4;
+        callbackXE->dsiGateEffectiveLevel()==4;
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
         path && path==Display13FBMemory::singlePath<OSObject *>(fb) &&
         (gateOnline || dsiNativeUpdateAllowed(fb));
@@ -273,7 +275,7 @@ uint32_t XE::wrapDSIGetCurrentMode(IOService *fb,int32_t *mode,int32_t *depth) {
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     DSIModeScope scope(fb);
     const bool gateOnline=callbackXE->dsiGateDual() &&
-        callbackXE->dsiGateLevel==4;
+        callbackXE->dsiGateEffectiveLevel()==4;
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
         Display13FBMemory::field<uint8_t>(fb,0x1E0) &&
         (gateOnline ||
@@ -506,7 +508,10 @@ bool XE::releaseDSILogical(IOService *fb) {
 
 uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::AppleAdapter::Timing &requested,uint32_t depth) {
     // G13: presentation (backing switch/publish) is L5.
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing))return kIOReturnNotReady;
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        return kIOReturnNotReady;
     using Display13FBMemory::field;
     auto &o=dsiFixedMode;auto &c=display13FBPower;
     if(!XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb) || !dsiModeCoherent(fb) || !dsiNativeUpdateAllowed(fb) || o.changingThread)return kIOReturnNotReady;
@@ -585,6 +590,8 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
 // Native timing/resource setup can disable or reallocate before hwSetMode.
 // DSI uses its own fixed-mode transaction to retain the adopted host link.
 uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
+    // G14 entry evidence before dispatch (incl. FB0).
+    callbackXE->dsiGateTxnEntry(1,fb);
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(callbackXE->adlnOutputWiring.dsi) {
@@ -603,10 +610,12 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                 // retains the GOP surface; no backing probe, no
                 // publishMode/presentation org transaction.
                 if(callbackXE->dsiGateDual() &&
-                   callbackXE->dsiGateLevel==4) {
-                    callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop);
-                    callbackXE->dsiGateComplete(XELP::DSI::Gate::ModeNoop);
-                    callbackXE->dsiGateNoop();
+                   callbackXE->dsiGateEffectiveLevel()==4) {
+                    const bool gateTarget=dsiGateStrictTarget(fb,
+                        Display13FBMemory::singlePath<OSObject *>(fb));
+                    callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop,gateTarget);
+                    callbackXE->dsiGateComplete(XELP::DSI::Gate::ModeNoop,gateTarget);
+                    callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopMode);
                     return kIOReturnSuccess;
                 }
                 const auto selected=dsiPresentation(mode);
@@ -617,8 +626,12 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                 return callbackXE->setDSIPresentation(fb,mode,presentation,static_cast<uint32_t>(depth));
             }
         }
+        callbackXE->dsiGateTxnOrg(1);
         return FunctionCast(wrapDSISetDisplayMode,callbackXE->orgDSIMode[5])(fb,mode,depth);
     }();
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),result);
+    callbackXE->dsiGateTxnExit(1,result);
+    // G14 flush point: DSIModeScope dropped with the lambda return.
+    callbackXE->flushDSIGateReceipt();
     return result;
 }

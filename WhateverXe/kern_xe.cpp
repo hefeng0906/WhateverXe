@@ -5047,6 +5047,14 @@ struct Display13FBIRQContext {
 	IOService *controller {};
 	Display13FBIRQ::State state;
 	unsigned handlers {},softwareHandlers {};bool quiescing {},powerLost {},rearmPending {};uint32_t blockedPipes {};
+	// G14 cumulative evidence (handlers/softwareHandlers above are
+	// in-flight counts, not totals). Incremented only under the IRQ
+	// lock (or with it held by the donor, for ProcessDE/ConfigureVBL
+	// getLock=false). Snapshots: post-enable and pre-veto-disable
+	// IER0/IMR0/Master/GfxMaster/DSB0..2/admitted|active<<32.
+	uint64_t processIRQEntries {},processDEEntries {},swIRQEntries {};
+	uint64_t configureVBLRequests {},configureVBLSuppressed {};
+	uint64_t enableSnapshot[8] {},vetoSnapshot[8] {};
 	uintptr_t softwareThread {};
 	Display13FBIRQ::HandlerScopes scopes;
 	volatile uint32_t admittedPipes {}; // Release-published after actual path/backing proof.
@@ -5214,8 +5222,44 @@ static void adlnIRQRecord(uint64_t (&r)[32],unsigned event) {
 	r[26]=s.lastPCH;r[27]=s.lastDDI;r[28]=reinterpret_cast<uintptr_t>(c.controller);
 	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;
 	// [31] quiescing | blockedPipes<<8 | stormMasked<<16 |
-	// rateMasked<<24 (G13) | softwareHandlers<<32.
+	// rateMasked<<24 (G13 layout; always 0 in G14, completion
+	// sources are never rate-masked) | softwareHandlers<<32.
 	r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(s.stormMasked)<<16)|(uint64_t(s.rateMasked)<<24)|(uint64_t(c.softwareHandlers)<<32);
+}
+// G14 IRQ record v2 (WEXDSIIRQLive, 64x uint64): [0..31] exactly the
+// legacy record above, then
+// [32..34] dsbCompletions[3]  [35..37] rawOr[3]
+// [38] rateStormObserved | stormMasked<<8
+// [39..41] rateCount[3]  [42] rateWindowStartUs
+// [43] firstVblankUs[0]  [44] lastVblankUs[0]
+// [45] ProcessIRQ entries [46] ProcessDE entries [47] SWIRQ entries
+// [48] ConfigureVBL requests [49] ConfigureVBL suppressed
+// [50] collectFailures
+// [51..58] enable snapshot IER0/IMR0/Master/GfxMaster/DSB0/1/2/
+//          admittedPipes|active<<32
+// [59..63] veto snapshot IER0/IMR0/Master/GfxMaster/
+//          admittedPipes|active<<32 (full veto snapshot incl. DSB
+//          is also in WEXDSIGateReceipt2[72..79])
+// Caller holds the IRQ lock.
+static void adlnIRQRecordV2(uint64_t (&r)[64],unsigned event) {
+	uint64_t legacy[32] {};adlnIRQRecord(legacy,event);
+	for(unsigned i=0;i<32;++i)r[i]=legacy[i];
+	auto &c=display13FBIRQ;auto &s=c.state;
+	for(unsigned p=0;p<3;++p) {
+		r[32+p]=s.dsbCompletions[p];r[35+p]=s.rawOr[p];
+		r[39+p]=s.rateCount[p];
+	}
+	r[38]=s.rateStormObserved|(uint64_t(s.stormMasked)<<8);
+	r[42]=s.rateWindowStartUs;
+	r[43]=s.firstVblankUs[0];r[44]=s.lastVblankUs[0];
+	r[45]=c.processIRQEntries;r[46]=c.processDEEntries;
+	r[47]=c.swIRQEntries;
+	r[48]=c.configureVBLRequests;r[49]=c.configureVBLSuppressed;
+	r[50]=s.collectFailures;
+	for(unsigned i=0;i<8;++i)r[51+i]=c.enableSnapshot[i];
+	r[59]=c.vetoSnapshot[0];r[60]=c.vetoSnapshot[1];
+	r[61]=c.vetoSnapshot[2];r[62]=c.vetoSnapshot[3];
+	r[63]=c.vetoSnapshot[7];
 }
 
 
@@ -6573,6 +6617,16 @@ IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
 	check[36]=static_cast<uint32_t>(c.state.firstFailure);
 	check[37]=c.state.failureRegister;check[38]=c.state.failureBits;
 	check[39]=excluded;check[40]=io.read(0xC400C);check[41]=io.read(0xC4004);
+	if(Display13FBIRQ::powered(check[5],0)) {
+		c.enableSnapshot[0]=io.read(Display13FBIRQ::PipeIIR(0)+4);
+		c.enableSnapshot[1]=io.read(Display13FBIRQ::PipeIIR(0)-4);
+		c.enableSnapshot[2]=io.read(Display13FBIRQ::Master);
+		c.enableSnapshot[3]=io.read(Display13FBIRQ::GfxMaster);
+		for(unsigned d=0;d<3;++d)
+			c.enableSnapshot[4+d]=io.read(Display13FBIRQ::DSBInterrupt(0,d));
+		c.enableSnapshot[7]=__atomic_load_n(&c.admittedPipes,__ATOMIC_ACQUIRE)|
+			(uint64_t(c.state.active)<<32);
+	}
 	const bool enabled=c.status==Display13FBIRQ::Status::Complete;
 	IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 	controller->setProperty("N97FBIRQ",record,sizeof(record));
@@ -6580,6 +6634,7 @@ IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
 	if(!check[3])IORegistryEntry::getRegistryRoot()->setProperty("N97FBIRQFirstEnableCheck",check,sizeof(check));
 	if(enabled)callbackXE->dsiGateComplete(XELP::DSI::Gate::IrqEnable);
 	else callbackXE->dsiGateFail(XELP::DSI::Gate::IrqEnable,static_cast<uint32_t>(c.status));
+	callbackXE->flushDSIGateReceipt();
 	return enabled ? kIOReturnSuccess : kIOReturnNotReady;
 }
 IOReturn XE::wrapDisplay13FBDisableIRQ(IOService *controller) {
@@ -6590,18 +6645,21 @@ IOReturn XE::wrapDisplay13FBDisableIRQ(IOService *controller) {
 	const bool disabled=c.status==Display13FBIRQ::Status::Complete;
 	IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 	controller->setProperty("N97FBIRQ",record,sizeof(record));
+	callbackXE->flushDSIGateReceipt();
 	return disabled ? kIOReturnSuccess : kIOReturnNotReady;
 }
 void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObject *path,bool enabled,bool getLock) {
 	if(!adlnIRQOwner(controller) || !fb || !path)return;
 	auto &c=display13FBIRQ;Display13FBIRQIO io {c.base};
 	const auto saved=getLock ? IOSimpleLockLockDisableInterrupt(c.lock) : 0;
+	++c.configureVBLRequests;
 	// getLock=false means hwSetInterruptForTransaction already holds the
 	// same native simple lock. Never recurse or overwrite its saved IRQ state.
 	const bool valid=display13FBAssociations(controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(controller)) &&
 		path->getMetaClass()->getClassSize()>=0x3730;
 	const auto pipe=valid ? Display13FBMemory::field<uint32_t>(path,0x3640) : 3;
 	if(c.quiescing || (pipe<3 && (c.blockedPipes&(1U<<pipe)))) {
+		++c.configureVBLSuppressed;
 		c.status=Display13FBIRQ::Status::Power;adlnIRQCache(controller,io);
 		if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return;
 	}
@@ -6631,7 +6689,7 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 		}
 		if(!c.state.faulted)c.status=Display13FBIRQ::vblank(io,c.state,pipe,enabled);
 	}
-	else c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);
+	else {++c.configureVBLSuppressed;c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);}
 	adlnIRQCache(controller,io);
 	if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 }
@@ -6640,6 +6698,7 @@ bool XE::wrapDisplay13FBProcessIRQ(IOService *controller) {
 	auto &c=display13FBIRQ;
 	Display13FBIRQ::HandlerScope scope;
 	auto saved=IOSimpleLockLockDisableInterrupt(c.lock);
+	++c.processIRQEntries;
 	if(((c.blockedPipes&c.state.active) || !c.state.enabled) && !adlnSharedGT(controller)) {IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return false;}
 	const bool display=c.state.enabled && !c.quiescing && !c.blockedPipes;
 	if(!c.scopes.begin(scope,reinterpret_cast<uintptr_t>(current_thread()),display)) {IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return false;}
@@ -6663,7 +6722,7 @@ void XE::wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *sour
 		const auto thread=reinterpret_cast<uintptr_t>(current_thread());
 		if(!irq.softwareHandlers)irq.softwareThread=thread;
 		else if(irq.softwareThread!=thread)irq.softwareThread=0;
-		++irq.softwareHandlers;
+		++irq.softwareHandlers;++irq.swIRQEntries;
 		IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 	}
 	FunctionCast(wrapDisplay13FBSWIRQ,callbackXE->orgDisplay13FBSWIRQ)(controller,source,count);
@@ -6683,6 +6742,7 @@ void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t 
 	// Native ProcessInterrupt already holds c+90. Permission belongs to its
 	// entry scope, even if a power/clock caller restored state.enabled since.
 	// Keep all hardware pending untouched for a subsequent permitted handler.
+	++c.processDEEntries;
 	if(!c.scopes.permits(reinterpret_cast<uintptr_t>(current_thread())))return;
 	uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
 	const auto e=Display13FBIRQ::collect(io,c.state,ns/1000);c.status=e.status;
@@ -9478,6 +9538,8 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	SYSLOG("igfx","Display13 native controller start enter offline=%u",display13Offline);
 	const auto started=FunctionCast(wrapDisplay13FramebufferStart,s->orgFramebufferStart)(that,provider);
 	SYSLOG("igfx","Display13 native controller start return=%u",started);
+	// G14 flush point: org start returned, no WEX lock held here.
+	s->flushDSIGateReceipt();
 	that->setProperty("N97FramebufferOriginalStart",started);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferOriginalStart",started);
 	bool irqEnabled=false;
@@ -9575,6 +9637,7 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	s->dsiLiveGate[17]|=(uint64_t(started)<<6)|(uint64_t(accepted)<<7)|
 	    (uint64_t(irqEnabled)<<8)|(uint64_t(display13FBPower.bridge.bootAdopted)<<9);
 	s->publishDSILiveGate();
+	s->flushDSIGateReceipt();
 	return accepted;
 }
 
@@ -9685,7 +9748,14 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		check[37]=valid;
         if(valid && callbackXE->adlnOutputWiring.dsi) {
             IOLockUnlock(c.lock);
-            const bool adopted=callbackXE->adoptDSIBootPath(fb,path);
+            // G14 heartbeat window: first IRQ enable done above,
+            // adopt not yet entered, no lock held across the sleep.
+            // No delivered vblank stops the level (IRQ disabled
+            // inside, adopt skipped, 15MB fallback with evidence).
+            const bool heartbeat=callbackXE->dsiGateHeartbeat(controller);
+            const bool adopted=heartbeat &&
+                callbackXE->adoptDSIBootPath(fb,path);
+            callbackXE->flushDSIGateReceipt();
             IOLockLock(c.lock);
             result.status=adopted ? Display13Power::Status::Complete : Display13Power::Status::NotReady;
         } else if(valid) {
@@ -9834,9 +9904,13 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
 	// G13: scanout org allocation is L3; below that fail benignly
 	// (existing suppression semantics) with no memory fault latch.
+	// G14: only the strict DSI identity is gated/recorded; peer
+	// scanout allocation is admitted untouched.
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::singlePath<OSObject *>(fb));
 	if(callbackXE->dsiGateDual() &&
-	   dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout))return false;
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout,gateTarget))
+		return false;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
 	IORecursiveLockLock(mutex);
 	bool admitted=false,allocated=false,bootScanout=false;Display13FBMemory::Readout r;
@@ -9914,18 +9988,19 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);record[1]=2;
 	adlnPublishMemory("N97FBScanoutAllocate",pipe,record,sizeof(record));
 	adlnPublishMemory(bootScanout ? "N97FBMemory" : "N97FBBacking",pipe,&r,sizeof(r));
-	if(!pipe && allocated)callbackXE->dsiGateComplete(XELP::DSI::Gate::Scanout);
-	else if(!pipe)callbackXE->dsiGateFail(XELP::DSI::Gate::Scanout,static_cast<uint32_t>(r.status));
+	if(gateTarget && allocated)callbackXE->dsiGateComplete(XELP::DSI::Gate::Scanout,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::Scanout,static_cast<uint32_t>(r.status),gateTarget);
 	return allocated;
 }
 XE::ScanoutResult XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 	auto &c=display13FBPower;if(!c.lock)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
 	// G13 L3, with the same benign success the pending/shared-stop
-	// suppression below already returns.
+	// suppression below already returns. G14 strict target only.
 	if(callbackXE->dsiGateDual() && fb &&
 	   fb->getMetaClass()->getClassSize()>=0x4B90 &&
-	   dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout))
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::Scanout,
+	       dsiGateStrictTarget(fb,
+	           Display13FBMemory::singlePath<OSObject *>(fb))))
 		return {0,Display13FBMemory::field<IOService *>(fb,0x1D0)};
 	auto mutex=fb && fb->getMetaClass()->getClassSize()>=0x4B90 ? Display13FBMemory::field<IORecursiveLock *>(fb,0x4220) : nullptr;
 	if(!mutex)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
@@ -10689,11 +10764,25 @@ void XE::wrapAlderLakeNClockDisable(IOService *controller) {
 	IOLockUnlock(c.lock);IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockStop",&result,sizeof(result));
 }
 uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimumHz) {
-	// G13 L2 recording; below that answer the request benignly
-	// instead of latching a clock fault on a zero selection.
-	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ClockRecord))return minimumHz;
-	auto &c=display13FBPower;if(!c.lock)return 0;
-	uint64_t selected=0,record[5] {};IOLockLock(c.lock);
+	// G13 L2 recording. G14: a shared-blocked calculate must not
+	// pseudo-succeed with minimumHz (that would tell the donor a
+	// clock was selected that was never programmed); answer the
+	// current actual Hz from the last readout instead, latching no
+	// fault. Zero means no readout yet, honestly not-ready.
+	auto &c=display13FBPower;
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ClockRecord)) {
+		uint64_t actual=0;
+		if(c.lock) {IOLockLock(c.lock);actual=c.clock.nativeHz();IOLockUnlock(c.lock);}
+		if(!actual && controller &&
+		   controller->getMetaClass()->getClassSize()>=0xEAC)
+			actual=Display13FBMemory::field<uint64_t>(controller,0xE98);
+		uint64_t blocked[6] {1,minimumHz,actual,0,0,1};
+		IORegistryEntry::getRegistryRoot()->setProperty(
+			"N97FBClockSelection",blocked,sizeof(blocked));
+		return actual;
+	}
+	if(!c.lock)return 0;
+	uint64_t selected=0,record[6] {};IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && callbackXE->adlnHasExternalDisplay && controller==c.controller &&
 		c.bridge.begun && !c.bridge.state.faulted && !c.clockFaulted) {
 		Display13FBClockIO io {c.map};const auto clock=Display13Clock::read(io,display13ClockVariant());
@@ -10764,15 +10853,15 @@ void XE::wrapAlderLakeNLatencyInit(IOService *controller) {
 
 void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 	// G13: WM setup/plan is L2 for the DSI target; below that no
-	// plan is computed and no watermark fault is latched.
-	{
-		auto gateFB=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ?
-			Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
-		if(callbackXE->dsiGateDual() && gateFB &&
-		   gateFB->getMetaClass()->getClassSize()>=0x4B90 &&
-		   dsiLifecycleTarget(gateFB,path) &&
-		   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup))return;
-	}
+	// plan is computed and no watermark fault is latched. G14:
+	// strict target identity only; peer WM setup is untouched.
+	auto gateFB=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ?
+		Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
+	const bool gateTarget=gateFB &&
+		dsiGateStrictTarget(gateFB,path);
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup,gateTarget))
+		return;
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint64_t record[32] {},inputs[24] {};IOLockLock(c.lock);
 	Display13WM::Plan p;
@@ -10846,6 +10935,20 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			const auto pixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
 				adjust(c.controller,fb,path,cursor,nullptr);
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+			if(dualWM && !cursor &&
+			   p.status==Display13WM::Status::Complete) {
+				// G14 evidence only: 4060 shadow plan with
+				// identical inputs, plus the read-only
+				// 0x45270/0x4438C/DDB snapshot. The adopted
+				// 2880 canonical plan above is unchanged.
+				const auto shadow=Display13WM::plan(width,4060,pixel,
+					range.end-range.start,c.latency,
+					(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),
+					yTiled,((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+				callbackXE->dsiGateWMShadow(p,shadow);
+				if(c.map)callbackXE->dsiGateCaptureRegs(
+					c.map->getVirtualAddress());
+			}
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
 				if(cursor) {
@@ -10890,8 +10993,8 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			if(!root->getProperty(property))root->setProperty(property,inputs,sizeof(inputs));
 		}
 	}
-	if(!pipe && p.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMSetup);
-	else if(!pipe)callbackXE->dsiGateFail(XELP::DSI::Gate::WMSetup,static_cast<uint32_t>(p.status));
+	if(gateTarget && p.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMSetup,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMSetup,static_cast<uint32_t>(p.status),gateTarget);
 }
 void XE::wrapAlderLakeNPlaneWMSetup(OSObject *plane,OSObject *path) {adlnWMSetup(plane,path,false);}
 void XE::wrapDisplay13CursorWMSetup(OSObject *plane,OSObject *path) {adlnWMSetup(plane,path,true);}
@@ -10899,8 +11002,8 @@ void XE::wrapDisplay13CursorWMSetup(OSObject *plane,OSObject *path) {adlnWMSetup
 void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject *path,void *params) {
 	if(callbackXE->dsiGateDual() && fb &&
 	   fb->getMetaClass()->getClassSize()>=0x4B90 &&
-	   dsiLifecycleTarget(fb,path) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup))return;
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup,
+	       dsiGateStrictTarget(fb,path)))return;
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint64_t record[8] {};IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,Display13FBMemory::boundPipe(c.pipe,fb))) {IOLockUnlock(c.lock);return;}
@@ -11013,9 +11116,12 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	adlnWMSetup(plane,path,cursor);
 	// G13: WM program (true register writes) is L3. At L2 the plan
 	// above is the evidence; return benignly with no fault latch.
-	if(callbackXE->dsiGateDual() && dsiLifecycleTarget(fb,path) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMProgram)) {
-		IORecursiveLockUnlock(mutex);return;
+	// G14 strict target; flush only after the FB mutex is dropped.
+	const bool gateTarget=dsiGateStrictTarget(fb,path);
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMProgram,gateTarget)) {
+		IORecursiveLockUnlock(mutex);
+		callbackXE->flushDSIGateReceipt();return;
 	}
 	uint64_t record[16] {},inputs[24] {};Display13WM::Program r;uint32_t surface=0,queueIndex=0;bool queued=false;
 	IOLockLock(c.lock);
@@ -11107,8 +11213,9 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	auto key=cursor ? "N97FBCursorWMEnableFirstInputs" : "N97FBPrimaryWMEnableFirstInputs";
 	inputs[21]=static_cast<uint32_t>(r.status);
 	if(!root->getProperty(key))root->setProperty(key,inputs,sizeof(inputs));
-	if(!pipe && r.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMProgram);
-	else if(!pipe)callbackXE->dsiGateFail(XELP::DSI::Gate::WMProgram,static_cast<uint32_t>(r.status));
+	if(gateTarget && r.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMProgram,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMProgram,static_cast<uint32_t>(r.status),gateTarget);
+	callbackXE->flushDSIGateReceipt();
 }
 void XE::wrapAlderLakeNPlaneWMEnable(OSObject *plane,bool arm) {adlnWMEnable(plane,arm,false);}
 void XE::wrapDisplay13CursorWMEnable(OSObject *plane,bool arm) {adlnWMEnable(plane,arm,true);}
@@ -11220,20 +11327,32 @@ static bool adlnObserveScanoutPixels(unsigned pipe,uint64_t (&q)[88]) {
 void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
     if(!callbackXE->adlnOutputWiring.dsi){display13WMArmUpdate(fb);return;}
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+    bool handled=false;
     {
         DSIModeScope scope(fb);if(!scope.lock)return;
         if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
-            // G13: armUpdate org flush/latch is L3.
+            handled=true;
+            // G13: armUpdate org flush/latch is L3. G14 strict
+            // target identity for gate recording/interception.
+            const bool gateTarget=dsiGateStrictTarget(fb,
+                Display13FBMemory::singlePath<OSObject *>(fb));
             if(callbackXE->dsiGateDual() &&
-               !callbackXE->dsiGateEnter(XELP::DSI::Gate::ArmUpdate))return;
-            // armUpdate flushes native packets even without pending WM work.
-            // Keep FB serialization from admission through flush/sendPush.
-            if(dsiNativeUpdateAllowed(fb)) {
+               !callbackXE->dsiGateEnter(XELP::DSI::Gate::ArmUpdate,
+                   gateTarget)) {
+                // Blocked: fall through to scope exit + flush.
+            } else if(dsiNativeUpdateAllowed(fb)) {
+                // armUpdate flushes native packets even without
+                // pending WM work. Keep FB serialization from
+                // admission through flush/sendPush.
                 display13WMArmUpdate(fb);
-                callbackXE->dsiGateComplete(XELP::DSI::Gate::ArmUpdate);
+                callbackXE->dsiGateComplete(XELP::DSI::Gate::ArmUpdate,
+                    gateTarget);
             }
-            return;
         }
+    }
+    if(handled) {
+        // G14 flush point: DSIModeScope level dropped.
+        callbackXE->flushDSIGateReceipt();return;
     }
     // Preserve the original external body's locking and callback boundaries.
     display13WMArmUpdate(fb);
@@ -11901,9 +12020,12 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 	auto fb=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ? Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
 	if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
 	// G13: DBUF true writes are L3 (layout alone is L2, below).
+	// G14 strict target identity only.
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::field<OSObject *>(plane,0x70));
 	if(callbackXE->dsiGateDual() &&
-	   dsiLifecycleTarget(fb,Display13FBMemory::field<OSObject *>(plane,0x70)) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite))return;
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
+		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);
 	uint64_t record[20] {};IOLockLock(c.lock);
@@ -11946,8 +12068,8 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
     record[18]=Display13DBUF::mbusBase(c.dbuf,pipe);record[19]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBPrimaryDBUF",pipe,record,sizeof(record));
-	if(!pipe && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite);
-	else if(!pipe)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status));
+	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value) {
@@ -11955,11 +12077,18 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 	unsigned pipe=UINT32_MAX;
 	for(unsigned p=0;p<3;++p)if(reg==0x7027C+0x1000*p)pipe=p;
 	if(pipe>=3)return;
-	if(!pipe && callbackXE->dsiGateDual() &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite))return;
 	IOLockLock(c.lock);auto fb=c.pipe[pipe].memoryFramebuffer;if(fb)fb->retain();IOLockUnlock(c.lock);
 	if(!fb)return;
 	if(fb->getMetaClass()->getClassSize()<0x4B90) {fb->release();return;}
+	// G14: the register alone does not prove the DSI target; gate
+	// on the retained FB's strict identity (pipe0 + bound/boot
+	// identity), and record complete/fail under the same verdict.
+	const bool gateTarget=!pipe && dsiGateStrictTarget(fb,
+		Display13FBMemory::singlePath<OSObject *>(fb));
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget)) {
+		fb->release();return;
+	}
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex) {fb->release();return;}
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();return;}
@@ -11991,15 +12120,19 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();
 	adlnPublishMemory("N97FBPlanarDBUFWrite",pipe,record,sizeof(record));
 	adlnPublishMemory("N97FBPlanarDBUFFirstWrite",pipe,record,sizeof(record),true);
+	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
 	auto &c=display13FBPower;if(!c.lock || !plane || plane->getMetaClass()->getClassSize()<0x1C8)return;
 	auto fb=Display13FBMemory::field<IOService *>(plane,0x68);
 	if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::field<OSObject *>(plane,0x70));
 	if(callbackXE->dsiGateDual() &&
-	   dsiLifecycleTarget(fb,Display13FBMemory::field<OSObject *>(plane,0x70)) &&
-	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite))return;
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
+		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;uint64_t record[16] {};
@@ -12033,8 +12166,8 @@ void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
     record[14]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);record[15]=Display13DBUF::mbusBase(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBCursorDBUF",pipe,record,sizeof(record));
-	if(!pipe && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite);
-	else if(!pipe)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status));
+	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::adlnSetupDBUF(IOService *controller,bool optimized) {
@@ -12067,9 +12200,10 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
 	auto &c=display13FBPower;if(!c.lock || !controller || controller!=c.controller)return;
 	if(pipe>=3 || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
 	// G13: DBUF layout computation is L2 for the DSI pipe.
+	// G14 strict target identity only.
 	const bool gateLayout=!pipe && callbackXE->dsiGateDual() &&
-		dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
-	if(gateLayout && !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFLayout))return;
+		dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+	if(gateLayout && !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFLayout,gateLayout))return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
@@ -12105,7 +12239,7 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
         if(!Display13DBUF::valid(relativePrimary))layout.status=Display13DBUF::Status::Range;
     }
     if(layout.status==Display13DBUF::Status::Complete && gateLayout &&
-       callbackXE->dsiGateLevel<3) {
+       callbackXE->dsiGateEffectiveLevel()<3) {
 		// G13 L2: the layout is the evidence. Stop before the primary/
 		// cursor DBUF true writes, WM program and armUpdate (all L3)
 		// without latching a DBUF fault on the unallocated state.
@@ -12119,7 +12253,7 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
 		record[16]=pipe;record[17]=binding.ddi;record[19]=c.dbuf.faulted;
 		IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 		adlnPublishMemory("N97FBDBUFLayout",pipe,record,sizeof(record));
-		callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFLayout);
+		callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFLayout,gateLayout);
 		return;
 	}
 	if(layout.status==Display13DBUF::Status::Complete) {

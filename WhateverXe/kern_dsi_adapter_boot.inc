@@ -11,46 +11,207 @@ void XE::publishDSIBindReceipt() {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBindReceipt",dsiBindReceipt,sizeof(dsiBindReceipt));
 }
 
-// G13 graded gate receipt: same lock-free simple publication as the
-// LiveGate receipt above. Callers must not hold c.lock or a
-// DSIModeScope level when a publish can fire; the pure gate logic
-// only requests publication on first entry/block/complete per
-// action, so hot flip/cursor paths never publish per call.
-void XE::publishDSIGateReceipt() {
-    dsiGateReceipt[0]=1;
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIGateReceipt",dsiGateReceipt,sizeof(dsiGateReceipt));
+// G14 graded-gate receipt publication. enter/complete/fail/noop
+// only update member state under a single trylock and mark dirty;
+// they never call setProperty, so they cannot deadlock or serialize
+// the registry under a caller's FB mutex, DSIModeScope, c.lock or
+// IRQ lock (the G13 lock-held publication risk). The admission
+// decision is computed from the configured level alone and never
+// depends on the trylock: a contended update is coalesced into the
+// dirty flag plus the atomic totals, and the next flush publishes
+// the latest state. flushDSIGateReceipt() is called only at known
+// lock-free points; it trylocks the publish lock (held across the
+// staging copy and setProperty so staging cannot be overwritten
+// mid-read or published out of order), trylocks the receipt lock
+// for the copy, releases it, then publishes. Any contention
+// abandons the flush with dirty retained.
+static void dsiGateSaturatingInc(uint64_t *counter) {
+    uint64_t value=__atomic_load_n(counter,__ATOMIC_RELAXED);
+    while(value<XELP::DSI::Gate::CounterCap &&
+          !__atomic_compare_exchange_n(counter,&value,value+1,false,
+              __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
 }
 
-bool XE::dsiGateEnter(XELP::DSI::Gate::Action action) {
-    bool publish=false;
-    const bool admitted=XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateLevel,
-        dsiGateDual(),action,dsiGateBlocked,publish);
-    if(publish)publishDSIGateReceipt();
+__attribute__((noinline)) void XE::flushDSIGateReceipt() {
+    if(!__atomic_load_n(&dsiGateDirty,__ATOMIC_ACQUIRE))return;
+    if(__sync_lock_test_and_set(&dsiGatePublishLock,1))return;
+    if(__sync_lock_test_and_set(&dsiGateLock,1)) {
+        __sync_lock_release(&dsiGatePublishLock);return;
+    }
+    // Clear dirty before releasing the receipt lock: an update that
+    // lands after the copy re-marks dirty and is published by the
+    // next flush, never silently folded into this staging.
+    __atomic_store_n(&dsiGateDirty,0U,__ATOMIC_RELEASE);
+    memcpy(dsiGateStaging,dsiGateReceipt,sizeof(dsiGateStaging));
+    memcpy(dsiGateStagingExt,dsiGateReceiptExt,sizeof(dsiGateStagingExt));
+    __sync_lock_release(&dsiGateLock);
+    dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
+    dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
+    dsiGateStaging[13]=__atomic_load_n(&dsiGateNoopTotal,__ATOMIC_RELAXED);
+    dsiGateStagingExt[2]=__atomic_load_n(&dsiGateSharedBlockTotal,
+        __ATOMIC_RELAXED);
+    for(unsigned i=0;i<72;++i)
+        dsiGateStagingExt[8+i]=dsiGateEvidence[i];
+    dsiGateStagingExt[25]=__atomic_load_n(&dsiGateEvidenceValid,
+        __ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<22;++i)
+        dsiGateStagingExt[50+i]=__atomic_load_n(&dsiGateCounters[i],
+            __ATOMIC_RELAXED);
+    auto root=IORegistryEntry::getRegistryRoot();
+    root->setProperty("WEXDSIGateReceipt",dsiGateStaging,
+        sizeof(dsiGateStaging));
+    root->setProperty("WEXDSIGateReceipt2",dsiGateStagingExt,
+        sizeof(dsiGateStagingExt));
+    __sync_lock_release(&dsiGatePublishLock);
+}
+
+bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
+    const bool admitted=XELP::DSI::Gate::allows(dsiGateLevel,
+        dsiGateDual(),action,target);
+    if(!dsiGateDual())return admitted;
+    if(XELP::DSI::Gate::scope(action)==XELP::DSI::Gate::Scope::Target &&
+       !target)return admitted;
+    if(!admitted) {
+        dsiGateSaturatingInc(&dsiGateBlockTotal);
+        if(XELP::DSI::Gate::scope(action)==
+           XELP::DSI::Gate::Scope::Shared)
+            dsiGateSaturatingInc(&dsiGateSharedBlockTotal);
+    }
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,
+            dsiGateLevel,true,action,dsiGateBlocked,target);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     return admitted;
 }
 
-void XE::dsiGateComplete(XELP::DSI::Gate::Action action) {
-    bool publish=false;
-    XELP::DSI::Gate::complete(dsiGateReceipt,dsiGateDual(),action,publish);
-    if(publish)publishDSIGateReceipt();
+void XE::dsiGateComplete(XELP::DSI::Gate::Action action,bool target) {
+    if(!dsiGateDual())return;
+    if(XELP::DSI::Gate::scope(action)==XELP::DSI::Gate::Scope::Target &&
+       !target)return;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::complete(dsiGateReceipt,true,action,target);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-void XE::dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code) {
-    bool publish=false;
-    XELP::DSI::Gate::fail(dsiGateReceipt,dsiGateDual(),action,code,publish);
-    if(publish)publishDSIGateReceipt();
+void XE::dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code,
+                     bool target) {
+    if(!dsiGateDual())return;
+    if(XELP::DSI::Gate::scope(action)==XELP::DSI::Gate::Scope::Target &&
+       !target)return;
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::fail(dsiGateReceipt,true,action,code,target);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-void XE::dsiGateNoop() {
-    bool publish=false;
-    XELP::DSI::Gate::noop(dsiGateReceipt,dsiGateDual(),publish);
-    if(publish)publishDSIGateReceipt();
+void XE::dsiGateNoop(uint32_t kind) {
+    if(!dsiGateDual())return;
+    dsiGateSaturatingInc(&dsiGateNoopTotal);
+    if(kind<8)dsiGateSaturatingInc(&dsiGateCounters[kind]);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+// Transaction entry/exit evidence. Entry is recorded before any
+// noop/org dispatch so an org call that hangs still leaves an
+// entry without a matching exit. Counters are atomic and saturating;
+// no lock and no publication happen here.
+void XE::dsiGateTxnEntry(uint32_t kind,IOService *fb) {
+    if(!dsiGateDual() || kind>1)return;
+    dsiGateSaturatingInc(&dsiGateCounters[8+2*kind]);
+    const bool fb0=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        !Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    dsiGateSaturatingInc(&dsiGateCounters[18+2*kind+(fb0?0:1)]);
+    uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);
+    __atomic_store_n(&dsiGateCounters[16+kind],ns/1000,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+void XE::dsiGateTxnExit(uint32_t kind,uint32_t result) {
+    if(!dsiGateDual() || kind>1)return;
+    dsiGateSaturatingInc(&dsiGateCounters[9+2*kind]);
+    __atomic_store_n(&dsiGateCounters[14+kind],result,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+void XE::dsiGateTxnOrg(uint32_t kind) {
+    if(!dsiGateDual() || kind>1)return;
+    dsiGateSaturatingInc(&dsiGateCounters[12+kind]);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+// Read-only register evidence: PIPE_WM_LINETIME (0x45270, decides
+// the 58 vs 82 canonical question), MBUS/joined (0x4438C) and the
+// current DDB allocation (0x7027C/0x7017C). The caller has already
+// proved pipe0 powered; this only reads. First capture wins so a
+// later WM/DBUF write cannot rewrite the boot-time evidence.
+void XE::dsiGateCaptureRegs(uintptr_t base) {
+    if(!dsiGateDual() || !base)return;
+    uint32_t expected=__atomic_load_n(&dsiGateEvidenceValid,
+        __ATOMIC_ACQUIRE);
+    if(expected&2)return;
+    auto read=[&](uint32_t reg) {
+        return *reinterpret_cast<volatile uint32_t *>(base+reg);
+    };
+    dsiGateEvidence[13]=read(0x45270); // ext[21]
+    dsiGateEvidence[14]=read(0x4438C); // ext[22]
+    dsiGateEvidence[15]=read(0x7027C); // ext[23]
+    dsiGateEvidence[16]=read(0x7017C); // ext[24]
+    __atomic_fetch_or(&dsiGateEvidenceValid,2U,__ATOMIC_RELEASE);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+// WM dual-canonical shadow evidence. The adopted plan keeps the
+// frozen 2880 canonical; the 4060 plan is computed by the caller
+// with identical width/pixel/allocation/latency and recorded here
+// only, so one diag decides the canonical question together with
+// the 0x45270 readback (58 vs 82). First complete pair wins.
+void XE::dsiGateWMShadow(const Display13WM::Plan &canonical,
+                         const Display13WM::Plan &shadow) {
+    if(!dsiGateDual())return;
+    if(__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&4)return;
+    const Display13WM::Plan *plans[2]={&canonical,&shadow};
+    for(unsigned i=0;i<2;++i) {
+        const auto &plan=*plans[i];
+        uint64_t *out=&dsiGateEvidence[18+12*i]; // ext[26+12i..]
+        uint32_t maxMinimum=0,enabledMask=0;
+        for(unsigned level=0;level<6;++level) {
+            if(plan.normal[level].enable)enabledMask|=1U<<level;
+            if(plan.normal[level].minimum>maxMinimum)
+                maxMinimum=plan.normal[level].minimum;
+        }
+        if(plan.transition.enable)enabledMask|=1U<<6;
+        if(plan.sagv.enable)enabledMask|=1U<<7;
+        if(plan.sagvTransition.enable)enabledMask|=1U<<8;
+        if(plan.transition.minimum>maxMinimum)
+            maxMinimum=plan.transition.minimum;
+        if(plan.sagv.minimum>maxMinimum)maxMinimum=plan.sagv.minimum;
+        out[0]=plan.htotal;
+        out[1]=Display13WM::pipeLineTime(plan.htotal,plan.pixelHz);
+        out[2]=uint64_t(static_cast<uint32_t>(plan.status))|
+            (uint64_t(plan.allocation)<<32);
+        out[3]=plan.normal[0].encoded();out[4]=plan.normal[0].minimum;
+        out[5]=plan.transition.encoded();out[6]=plan.transition.minimum;
+        out[7]=plan.sagv.encoded();out[8]=plan.sagv.minimum;
+        out[9]=maxMinimum;
+        out[10]=uint64_t(int64_t(plan.allocation)-int64_t(maxMinimum));
+        out[11]=enabledMask;
+    }
+    __atomic_fetch_or(&dsiGateEvidenceValid,4U,__ATOMIC_RELEASE);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
 // G13 gate flag parse: boolean flags only (boot_arguments.py asserts
 // every literal starts with -wex). Called from display13BoardWiring
 // before the prepared check, so even a rejected wiring records the
 // level; the gate itself only bites when the profile transport==1.
+// G14: the configured level is recorded verbatim, the effective
+// level is hard-capped at L2 (capped bit in both receipts).
 void XE::parseDSIGate() {
     const bool gatePresent[7]={
         checkKernelArgument("-wex-dsi-gate0"),
@@ -62,18 +223,112 @@ void XE::parseDSIGate() {
         checkKernelArgument("-wex-dsi-gate6")};
     dsiGateLevel=XELP::DSI::Gate::parseLevel(gatePresent);
     dsiGateBlocked=false;
-    XELP::DSI::Gate::configure(dsiGateReceipt,dsiGateLevel,gatePresent);
-    publishDSIGateReceipt();
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::configure(dsiGateReceipt,dsiGateReceiptExt,
+            dsiGateLevel,gatePresent);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    flushDSIGateReceipt();
 }
 
-// G13 accepted veto (level<4, dual-link only): accepted=true is the
-// irreversible point with no 15MB fallback, so below L4 it is forced
-// false. Snapshot the pre-veto conditions first, disable IRQ if it
-// was enabled, then latch the memory/clock/watermark/DBUF faults so
-// every donor cleanup hook becomes a no-op and the GOP scanout
-// survives (the G10 poisoned state, deliberate). Flags are set
-// directly, not via adlnFault, so a real first fault keeps its
-// FirstResourceFault record.
+// G14 vblank heartbeat window. Called from setupWorkLoop after the
+// first successful IRQ enable and before adopt, with no owner/FB
+// lock held. It writes no DSI/TE/periodic register and kicks
+// nothing: two short IRQ-lock snapshots bracket a ~120ms unlocked
+// sleep, so delivered vblanks prove the TE->vblank->IRQ chain
+// before the accepted veto freezes the counters. No delivered
+// vblank stops the level: IRQ is disabled, adopt is skipped and
+// the boot falls back to the 15MB GOP desktop with this evidence.
+// The false-stop cost is only that safe fallback.
+bool XE::dsiGateHeartbeat(IOService *controller) {
+    if(!dsiGateDual() || dsiGateEffectiveLevel()<1 ||
+       dsiGateEffectiveLevel()>2)return true;
+    if(__atomic_exchange_n(&dsiGateHeartbeatDone,1U,__ATOMIC_ACQ_REL))
+        return !__atomic_load_n(&dsiGateHeartbeatStopped,__ATOMIC_ACQUIRE);
+    auto &irq=display13FBIRQ;
+    if(!irq.lock || !irq.base || !adlnIRQOwner(controller)) {
+        dsiGateEvidence[0]=uint64_t(XELP::DSI::Gate::Heartbeat::Skipped);
+        __atomic_fetch_or(&dsiGateEvidenceValid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+        flushDSIGateReceipt();return true;
+    }
+    struct Snapshot {
+        uint64_t interrupts,vblanks,flips,dsbCompletions;
+        uint32_t framecount,command,utilPin,iir,ier,imr,master;
+        bool powered,enabled;
+    };
+    const auto snapshot=[&]() {
+        Snapshot s {};
+        Display13FBIRQIO io {irq.base};
+        const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+        s.interrupts=irq.state.interrupts;
+        s.vblanks=irq.state.vblanks[0];s.flips=irq.state.flips[0];
+        s.dsbCompletions=irq.state.dsbCompletions[0];
+        s.enabled=irq.state.enabled && !irq.state.faulted;
+        s.powered=Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),0);
+        if(s.powered) {
+            s.framecount=io.read(0x70040);
+            s.command=io.read(0x6B034);s.utilPin=io.read(0x48408);
+            s.iir=io.read(Display13FBIRQ::PipeIIR(0));
+            s.ier=io.read(Display13FBIRQ::PipeIIR(0)+4);
+            s.imr=io.read(Display13FBIRQ::PipeIIR(0)-4);
+            s.master=io.read(Display13FBIRQ::Master);
+        }
+        IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+        return s;
+    };
+    const auto t0=snapshot();
+    if(!t0.enabled) {
+        dsiGateEvidence[0]=uint64_t(XELP::DSI::Gate::Heartbeat::Skipped);
+        __atomic_fetch_or(&dsiGateEvidenceValid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+        flushDSIGateReceipt();return true;
+    }
+    if(t0.powered)dsiGateCaptureRegs(irq.base);
+    uint64_t startTicks=0,startNs=0;clock_get_uptime(&startTicks);
+    absolutetime_to_nanoseconds(startTicks,&startNs);
+    IOSleep(120);
+    const auto t1=snapshot();
+    uint64_t endTicks=0,endNs=0;clock_get_uptime(&endTicks);
+    absolutetime_to_nanoseconds(endTicks,&endNs);
+    const uint64_t deltaVblanks=t1.vblanks-t0.vblanks;
+    const uint64_t deltaFrames=t0.powered && t1.powered ?
+        uint32_t(t1.framecount-t0.framecount) : 0;
+    const auto verdict=XELP::DSI::Gate::heartbeatVerdict(deltaVblanks,
+        deltaFrames);
+    dsiGateEvidence[0]=uint64_t(verdict);
+    dsiGateEvidence[1]=deltaVblanks;
+    dsiGateEvidence[2]=t1.flips-t0.flips;
+    dsiGateEvidence[3]=t1.interrupts-t0.interrupts;
+    dsiGateEvidence[4]=t1.dsbCompletions-t0.dsbCompletions;
+    dsiGateEvidence[5]=deltaFrames;
+    dsiGateEvidence[6]=(endNs-startNs)/1000;
+    dsiGateEvidence[7]=t0.command;dsiGateEvidence[8]=t1.command;
+    dsiGateEvidence[9]=t0.utilPin;dsiGateEvidence[10]=t1.utilPin;
+    dsiGateEvidence[11]=uint64_t(t0.iir)|(uint64_t(t0.ier)<<32);
+    dsiGateEvidence[12]=uint64_t(t0.imr)|(uint64_t(t0.master)<<32);
+    __atomic_fetch_or(&dsiGateEvidenceValid,1U,__ATOMIC_RELEASE);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    const bool stop=XELP::DSI::Gate::heartbeatStops(verdict);
+    if(stop) {
+        __atomic_store_n(&dsiGateHeartbeatStopped,1U,__ATOMIC_RELEASE);
+        wrapDisplay13FBDisableIRQ(controller);
+    }
+    flushDSIGateReceipt();
+    return !stop;
+}
+
+// G13 accepted veto (effective level<4, dual-link only; always in
+// G14): accepted=true is the irreversible point with no 15MB
+// fallback, so below L4 it is forced false. Snapshot the pre-veto
+// conditions first, disable IRQ if it was enabled, then latch the
+// memory/clock/watermark/DBUF faults so every donor cleanup hook
+// becomes a no-op and the GOP scanout survives (the G10 poisoned
+// state, deliberate). Flags are set directly, not via adlnFault, so
+// a real first fault keeps its FirstResourceFault record. G14 also
+// records what the controller-global veto poisons (admittedPipes,
+// peer-online mask, pre-disable IRQ bank snapshot).
 void XE::applyDSIGateAccepted(IOService *that,bool started,
                               bool irqEnabled,bool &accepted,
                               uint64_t *acceptedReceipt) {
@@ -90,7 +345,33 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         (uint64_t(!power.dbuf.updating)<<9)|
         (uint64_t(!power.watermarkFaulted)<<10)|
         (uint64_t(power.latency.status==Display13WM::Status::Complete)<<11);
-    const bool veto=dsiGateLevel<4;
+    const bool veto=dsiGateEffectiveLevel()<4;
+    uint64_t admittedPipes=0,peerOnline=0;
+    auto &irq=display13FBIRQ;
+    if(irq.lock && irq.base && adlnIRQOwner(that)) {
+        Display13FBIRQIO io {irq.base};
+        const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+        admittedPipes=__atomic_load_n(&irq.admittedPipes,__ATOMIC_ACQUIRE);
+        peerOnline=irq.state.active&~1U;
+        if(Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),0)) {
+            // ext[72..79] veto IRQ snapshot, taken before disable.
+            dsiGateEvidence[64]=io.read(Display13FBIRQ::PipeIIR(0)+4);
+            dsiGateEvidence[65]=io.read(Display13FBIRQ::PipeIIR(0)-4);
+            dsiGateEvidence[66]=io.read(Display13FBIRQ::Master);
+            dsiGateEvidence[67]=io.read(Display13FBIRQ::GfxMaster);
+            for(unsigned d=0;d<3;++d)
+                dsiGateEvidence[68+d]=io.read(
+                    Display13FBIRQ::DSBInterrupt(0,d));
+            dsiGateEvidence[71]=admittedPipes|
+                (uint64_t(irq.state.active)<<32);
+            for(unsigned i=0;i<8;++i)
+                irq.vetoSnapshot[i]=dsiGateEvidence[64+i];
+            __atomic_fetch_or(&dsiGateEvidenceValid,8U,__ATOMIC_RELEASE);
+        }
+        IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+        if(__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&8)
+            dsiGateCaptureRegs(irq.base);
+    }
     if(veto) {
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(irqEnabled)wrapDisplay13FBDisableIRQ(that);
@@ -109,10 +390,16 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         if(accepted)dsiGateComplete(XELP::DSI::Gate::Accepted);
         else dsiGateFail(XELP::DSI::Gate::Accepted,acceptedReceipt[18]);
     }
-    XELP::DSI::Gate::snapshotAccepted(dsiGateReceipt,conditions,
-        conditions==0xFFF,veto,accepted,acceptedReceipt[18]);
-    publishDSIGateReceipt();
+    if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
+        XELP::DSI::Gate::snapshotAccepted(dsiGateReceipt,
+            dsiGateReceiptExt,conditions,conditions==0xFFF,veto,
+            accepted,acceptedReceipt[18],admittedPipes,peerOnline);
+        __sync_lock_release(&dsiGateLock);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    flushDSIGateReceipt();
 }
+
 
 // G11: copy under the receipt spinlock into member staging (three
 // 112-word stack copies would exceed the kernel frame budget), then
@@ -696,9 +983,16 @@ uint32_t XE::setDSIPortMode(OSObject *port,uint32_t wanted) {
 // been qualified. Keep the FB mutex across mode publication; never call the
 // native timing setter or registry code with the display-owner lock held.
 bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
+    // G14: a stopped heartbeat window forbids adopt outright; the
+    // verdict in the receipt is the conclusion, IRQ already off.
+    if(__atomic_load_n(&dsiGateHeartbeatStopped,__ATOMIC_ACQUIRE))
+        return false;
     // G13: adopt is L1; at L0 return benignly before any scope or
     // qualification, latching nothing (G10 fallback replication).
-    if(!dsiGateEnter(XELP::DSI::Gate::Adopt))return false;
+    // G14 strict target identity.
+    const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,path);
+    if(!dsiGateEnter(XELP::DSI::Gate::Adopt,gateTarget))return false;
     auto &c=display13FBPower;auto &irq=display13FBIRQ;
     if(!c.lock || !fb || !path || fb->getMetaClass()->getClassSize()<0x4B90 ||
        path->getMetaClass()->getClassSize()<0x3730)return false;
@@ -745,8 +1039,8 @@ bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
     }
     IOLockUnlock(c.lock);
     if(!ready && dsiModeTarget(fb))fb->setProperty("WEXDSIFixedModeReady",false);
-    if(ready)dsiGateComplete(XELP::DSI::Gate::Adopt);
-    else dsiGateFail(XELP::DSI::Gate::Adopt,before?2:1);
+    if(ready)dsiGateComplete(XELP::DSI::Gate::Adopt,gateTarget);
+    else dsiGateFail(XELP::DSI::Gate::Adopt,before?2:1,gateTarget);
     return ready;
 }
 

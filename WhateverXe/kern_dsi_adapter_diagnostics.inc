@@ -228,9 +228,9 @@ namespace {
 static bool dsiIRQLiveSerialize(void *,void *,OSSerialize *serializer) {
     auto &c=display13FBIRQ;
     if(!__atomic_load_n(&c.controller,__ATOMIC_ACQUIRE) || !c.lock)return false;
-    uint64_t record[32] {};
+    uint64_t record[64] {};
     const auto saved=IOSimpleLockLockDisableInterrupt(c.lock);
-    adlnIRQRecord(record,3);
+    adlnIRQRecordV2(record,3);
     IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
     auto data=OSData::withBytes(record,sizeof(record));if(!data)return false;
     const bool ok=data->serialize(serializer);data->release();return ok;
