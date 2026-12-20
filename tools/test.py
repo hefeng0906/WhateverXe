@@ -262,8 +262,11 @@ def main(argv=None):
         detail = []
         for name in failed[:5]:
             log = output/name/'test.log'
-            tail = log.read_text(errors='replace')[-1200:] \
+            raw = log.read_text(errors='replace') \
                 if log.is_file() else ''
+            errs = [line for line in raw.splitlines()
+                    if 'error:' in line or 'FAIL' in line]
+            tail = '\n'.join(errs[-20:]) or raw[-1200:]
             detail.append(name+': '+tail)
         text = '\n'.join(detail)[-3500:]
         print('::error::'+text.replace('%','%25').

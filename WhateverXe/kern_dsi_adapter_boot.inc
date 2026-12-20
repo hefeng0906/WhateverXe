@@ -618,8 +618,8 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     auto check=[&](unsigned index,bool ok) {
         if(ok)pass|=1U<<index;
     };
-    check(0,bindingStatus==
-        TGLFBBinding::Status::Complete &&
+    check(0,bindingStatus==static_cast<uint32_t>(
+            TGLFBBinding::Status::Complete) &&
         bindingPipe==0 && bindingDdi==0);
     check(1,g18ScalerSize>=0x58 && !g18FbByte &&
         !g18PathField);
@@ -632,11 +632,11 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     check(4,primaryRawExpected!=UINT32_MAX &&
         cursorRawExpected!=UINT32_MAX);
     check(5,fitsValid &&
-        *canonicalPlanFits);
-    check(6,*canonicalPlan.status==
+        canonicalFits);
+    check(6,canonicalPlan->status==
         Display13WM::Status::Complete &&
-        *canonicalPlan.normal[0].enable &&
-        *canonicalPlan.sagv.enable);
+        canonicalPlan->normal[0].enable &&
+        canonicalPlan->sagv.enable);
     check(7,powered);
     check(8,g18TimingHt!=UINT32_MAX &&
         g18TimingVt!=UINT32_MAX && htTotal==1440 &&
@@ -717,7 +717,7 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     r18[8]=uint64_t(firstFail)|(uint64_t(failReg)<<32);
     r18[9]=uint64_t(failExp)|(uint64_t(failObs)<<32);
     r18[10]=uint64_t(fitsValid &&
-            *shadowPlanFits)|
+            shadowFits)|
         (uint64_t(hwLinetime==shadowLinetime)<<1)|
         (uint64_t(!wmMismatch[1])<<2)|
         (uint64_t(wmFirstIndex[1]&0xFF)<<8)|
@@ -787,12 +787,12 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
         (uint64_t(controllerIPC&0xFF)<<40)|
         (uint64_t(ipc)<<48);
     r18[78]=uint64_t(hwWM[0]&0xFFF)|
-        (uint64_t(*canonicalPlan.normal[0].
+        (uint64_t(canonicalPlan->normal[0].
             blocks&0xFFF)<<16)|
-        (uint64_t(*shadowPlan.normal[0].
+        (uint64_t(shadowPlan->normal[0].
             blocks&0xFFF)<<32);
     r18[79]=uint64_t(fitsValid &&
-            *shadowPlanFits)|
+            shadowFits)|
         (uint64_t(hwLinetime==shadowLinetime)<<1)|
         (uint64_t(enabledShadow.complete)<<2)|
         (uint64_t(!wmMismatch[1])<<3);
