@@ -1,19 +1,37 @@
 // Firmware profile, native boot/cache binding and resource qualification.
 // Included only by kern_xe.cpp; retains its private owners and lock ordering.
 
+void XE::publishDSILiveGate() {
+    dsiLiveGate[0]=1;
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSILiveGate",dsiLiveGate,sizeof(dsiLiveGate));
+}
+
 bool XE::prepareDSIFirmware(IOService *provider) {
+    ++dsiLiveGate[5];
     auto source=provider ? OSDynamicCast(OSData,provider->getProperty("TGLVBT")) : nullptr;
-    if(!source || !source->getLength() || source->getLength()>65536)return false;
-    if(dsiFirmware)return dsiProfile.valid() && dsiFirmware->getLength()==source->getLength() &&
-        !memcmp(dsiFirmware->getBytesNoCopy(),source->getBytesNoCopy(),source->getLength());
+    if(!source || !source->getLength() || source->getLength()>65536) {
+        dsiLiveGate[6]=1;publishDSILiveGate();return false;
+    }
+    if(dsiFirmware) {
+        const bool cached=dsiProfile.valid() && dsiFirmware->getLength()==source->getLength() &&
+            !memcmp(dsiFirmware->getBytesNoCopy(),source->getBytesNoCopy(),source->getLength());
+        dsiLiveGate[6]=cached?2:3;
+        dsiLiveGate[7]=uint64_t(dsiProfile.valid())|(uint64_t(dsiProfile.transport)<<8)|
+            (uint64_t(dsiProfile.status)<<16);
+        publishDSILiveGate();return cached;
+    }
     auto copy=OSData::withBytes(source->getBytesNoCopy(),source->getLength());
-    if(!copy)return false;
+    if(!copy){dsiLiveGate[6]=4;publishDSILiveGate();return false;}
     auto parsed=XELP::DSI::parseProfile({static_cast<const uint8_t *>(copy->getBytesNoCopy()),copy->getLength()},true);
     // G2 gate: dual-link profile becomes live only under the explicit
     // -wex-dsi-adopt-dual arg (certificate gates run in captureBoot);
     // single-link adopt must never claim it, and vice versa.
     const bool dualArg=checkKernelArgument("-wex-dsi-adopt-dual");
-    if(!parsed.valid() || (parsed.auditOnly()!=dualArg)){copy->release();return false;}
+    dsiLiveGate[7]=uint64_t(parsed.valid())|(uint64_t(parsed.transport)<<8)|
+        (uint64_t(parsed.status)<<16)|(uint64_t(dualArg)<<24);
+    if(!parsed.valid() || (parsed.auditOnly()!=dualArg)){
+        dsiLiveGate[6]=4;publishDSILiveGate();copy->release();return false;
+    }
     // Explicit override for the captured MiniBook X panel tables. Hash the
     // declared VBT supplied by the provider, without Linux debugfs padding.
     if(checkKernelArgument("-wex-dsi-60hz")) {
@@ -37,7 +55,7 @@ bool XE::prepareDSIFirmware(IOService *provider) {
             Buffer::deleter(digest);
         }
     }
-    dsiProfile=parsed;dsiFirmware=copy;return true;
+    dsiProfile=parsed;dsiFirmware=copy;dsiLiveGate[6]=5;publishDSILiveGate();return true;
 }
 
 // Keep profile parsing temporaries out of the already large bootstrap frame.

@@ -29,6 +29,7 @@ struct XE {
  bool display13PanelProbeReady=true,display13PanelPowerReady=true;
  bool dsiResourcesReady=false,profileReady=true;
  bool prepareDSIFirmware(IOService *){return profileReady;}
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  bool display13FBTopologyHooksReady=true,display13TCProbeReady=true,display13FBTCHooksReady=true;
  bool display13DPAltProbeReady=true,display13TCDPProbeReady=true,display13DPProbeReady=false,display13FBSSTHooksReady=true,display13FBAUXHooksReady=true;
  uintptr_t xelpProviderProbe=1,xelpProviderConfigureProbe=reinterpret_cast<uintptr_t>(configure);

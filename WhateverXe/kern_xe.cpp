@@ -4052,27 +4052,44 @@ void XE::selectProfile(const XELP::Profile &profile) {
 void XE::deinit() {}
 
 Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
+    // G3 receipt: record which live gate decides, never change the decision.
+    ++dsiLiveGate[1];
+    const auto pack=[](const Display13OutputWiring &w) {
+        return uint64_t(w.valid)|(uint64_t(w.hdmi)<<8)|(uint64_t(w.dp)<<16)|
+            (uint64_t(w.panel)<<24)|(uint64_t(w.typeC)<<32)|(uint64_t(w.dsi)<<40)|
+            (uint64_t(w.selected())<<48);
+    };
     auto property=provider->getProperty("xelp-hdmi-wiring");
     if(!property)property=provider->getProperty("tgl-hdmi-wiring");
-    if(!xeProfile.displayAdmitted() || xeProfile.display!=XELP::Display::XeLPD)return {};
+    if(!xeProfile.displayAdmitted() || xeProfile.display!=XELP::Display::XeLPD) {
+        dsiLiveGate[2]=1;publishDSILiveGate();return {};
+    }
     // Display13 physical capacity is shared by ADL-N and mobile ADL/RPL.
     // VBT chooses board routing; a family name must not exclude TC PHYs.
     Display13OutputWiring board;
     if(!property)board=XELP::VBT::display13Fixed(firmwarePorts,Display13OutputWiring::Physical,xeProfile.family);
     else {
         // Preserve the older ADL-N Combo property contract. It cannot select TC.
-        if(adlpDisplaySelected)return {};
+        if(adlpDisplaySelected){dsiLiveGate[2]=7;publishDSILiveGate();return {};}
         auto wiring=OSDynamicCast(OSData,property);
         board=XELP::VBT::selectHDMI(true,wiring?wiring->getBytesNoCopy():nullptr,
             wiring?wiring->getLength():0,firmwarePorts,3);
     }
+    dsiLiveGate[3]=pack(board);
     const bool adoptDual=checkKernelArgument("-wex-dsi-adopt-dual");
     if(checkKernelArgument("-wex-dsi-adopt") || adoptDual) {
-        if(adoptDual && checkKernelArgument("-wex-dsi-adopt"))return {};
+        if(adoptDual && checkKernelArgument("-wex-dsi-adopt")) {
+            dsiLiveGate[2]=2;publishDSILiveGate();return {};
+        }
         // The old HDMI experiment tears down the firmware DSI link. Never
         // combine that handoff with adoption, or replace an existing A route.
-        if(checkKernelArgument("-wex-dsi-hdmi-test") || !board.valid || board.panel ||
-           (board.selected()&1) || !prepareDSIFirmware(provider))return {};
+        const bool hdmiTest=checkKernelArgument("-wex-dsi-hdmi-test");
+        const bool prepared=!hdmiTest && board.valid && !board.panel &&
+            !(board.selected()&1) && prepareDSIFirmware(provider);
+        dsiLiveGate[21]=uint64_t(hdmiTest)|(uint64_t(board.valid)<<1)|
+            (uint64_t(board.panel!=0)<<2)|(uint64_t((board.selected()&1)!=0)<<3)|
+            (uint64_t(prepared)<<4)|(uint64_t(adoptDual)<<5);
+        if(!prepared){dsiLiveGate[2]=3;dsiLiveGate[4]=pack(board);publishDSILiveGate();return {};}
         board.dsi=1;
         dsiPanelOnly=checkKernelArgument("-wex-dsi-panel-only");
         dsiCommandTest=checkKernelArgument("-wex-dsi-command-test");
@@ -4081,8 +4098,11 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
         dsiPowerTest=checkKernelArgument("-wex-dsi-power-test");
         dsiPanelTest=checkKernelArgument("-wex-dsi-panel-test") || dsiHostTest;
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPanelOnly",dsiPanelOnly);
-        if(!board.described())return {};
+        dsiLiveGate[4]=pack(board);
+        if(!board.described()){dsiLiveGate[2]=4;publishDSILiveGate();return {};}
+        dsiLiveGate[2]=5;publishDSILiveGate();return board;
     }
+    dsiLiveGate[2]=6;dsiLiveGate[4]=pack(board);publishDSILiveGate();
     return board;
 }
 
@@ -4096,20 +4116,30 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         !checkKernelArgument("-wex-noaccel");
     const bool displayRequested = display13FramebufferRequested && xelpDisplay13Device(pci);
     const bool admitted = renderRequested || displayRequested;
+    dsiLiveGate[8]=1;
+    dsiLiveGate[9]=uint64_t(displayRequested)|(uint64_t(renderRequested)<<1)|(uint64_t(admitted)<<2);
+    publishDSILiveGate();
 	pci->setProperty("N97Admission", admitted);
 	pci->setProperty("N97PhysicalIdentity", pci->configRead32(0), 32);
 	pci->setProperty("N97PhysicalRevision", revision, 32);
-	if (!admitted) return;
+	if (!admitted) {dsiLiveGate[8]=2;publishDSILiveGate();return;}
     xelpMemory=xelpPhysicalMemory(pci);xelpMemoryGGC=pci->configRead16(0x50);
     uint64_t memory[] {1,xelpMemory.valid,xelpMemory.base,xelpMemory.bytes,xelpMemory.gttBytes,xelpMemory.apertureBytes};
     pci->setProperty("N97PhysicalMemoryLayout",memory,sizeof(memory));
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
+    dsiLiveGate[22]=uint64_t(board.valid)|(uint64_t(board.hdmi)<<8)|(uint64_t(board.dp)<<16)|
+        (uint64_t(board.panel)<<24)|(uint64_t(board.typeC)<<32)|(uint64_t(board.dsi)<<40)|
+        (uint64_t(board.selected())<<48);
+    if(board.dsi)dsiLiveGate[9]|=1ULL<<3;
+    publishDSILiveGate();
     if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual")))) {
-        pci->setProperty("N97NativeRoutingUnavailable",true);return;
+        pci->setProperty("N97NativeRoutingUnavailable",true);
+        dsiLiveGate[8]=3;publishDSILiveGate();return;
     }
-    if(board.dsi && !prepareDSIFirmware(pci))return;
+    dsiLiveGate[9]|=1ULL<<4;
+    if(board.dsi && !prepareDSIFirmware(pci)){dsiLiveGate[8]=4;publishDSILiveGate();return;}
 	auto bootDDI=displayRequested ? UINT32_MAX : 1U;
 	uint64_t connector[] {1,displayRequested,pci->getProperty("xelp-hdmi-wiring")!=nullptr,board.valid,board.hdmi,bootDDI};
 	pci->setProperty("N97NativeBootConnector",connector,sizeof(connector));
@@ -4164,6 +4194,9 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     const bool reservationReady=XELPMemory::reservation(xelpMemory,reserved);
     uint64_t reservation[] {1,reservationReady,reserved,xelpMemory.usable()};
     pci->setProperty("N97StolenReservation",reservation,sizeof(reservation));
+    if(barReady)dsiLiveGate[9]|=1ULL<<5;
+    if(reservationReady)dsiLiveGate[9]|=1ULL<<6;
+    dsiLiveGate[8]=5;publishDSILiveGate();
 	AlderLakeN::readDisplay(io,barReady,result);
 	pci->setProperty("N97Display13Boot", &result, sizeof(result));
     // Observe the separate DSI transcoder without treating it as a normal
@@ -4242,6 +4275,17 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             physicalOptions && (pci->configRead16(4)&6)==6 &&
             checkKernelArgument("-allow3d") && checkKernelArgument("-disablegfxfirmware") &&
             !checkKernelArgument("-wex-adln-scanout") && !checkKernelArgument("-wex-adln-gpu");
+        dsiLiveGate[15]=uint64_t(aperture && aperture->getLength()==0x10000000)|
+            (uint64_t(physicalOptions)<<1)|(uint64_t((pci->configRead16(4)&6)==6)<<2)|
+            (uint64_t(checkKernelArgument("-allow3d"))<<3)|
+            (uint64_t(checkKernelArgument("-disablegfxfirmware"))<<4)|
+            (uint64_t(!checkKernelArgument("-wex-adln-scanout"))<<5)|
+            (uint64_t(!checkKernelArgument("-wex-adln-gpu"))<<6)|
+            (uint64_t(page_size==4096)<<7)|(uint64_t(memoryReady)<<8)|
+            (uint64_t(systemMapper!=0)<<9)|(uint64_t(optionProperty!=nullptr)<<10);
+        dsiLiveGate[16]=mapperOptions;
+        if(memoryReady)dsiLiveGate[9]|=1ULL<<10;
+        publishDSILiveGate();
         return memoryReady;
     };
     bool mirrorPrepared=false,mirrorFailed=false;
@@ -4255,7 +4299,14 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     }
     if(displayRequested && board.dsi)
         captureDSIBoot(io.base,io.length,result,barReady && reservationReady && !mirrorFailed,mirrorPrepared);
+	dsiLiveGate[8]=7;
+	if(mirrorFailed)dsiLiveGate[9]|=1ULL<<7;
+	dsiLiveGate[11]=uint64_t(dsiBoot.status)|(uint64_t(dsiBoot.source.status)<<8)|
+	    (uint64_t(dsiBoot.verifiedPages)<<16);
+	dsiLiveGate[12]=uint64_t(result.activePipes)|(uint64_t(result.poweredPipes)<<8);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
+	if(bootstrapReady)dsiLiveGate[9]|=1ULL<<8;
+	publishDSILiveGate();
     const bool singleBoot=result.activePipes==1;
     const Display13TC::Boot *retainedAlt=nullptr;
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
@@ -4445,6 +4496,13 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13BootReady",display13BootReady);
         pci->setProperty("N97NativePreflight",adlnNativeReady);
         pci->setProperty("N97NativeReservedGGTT",prefix);
+        if(prefix)dsiLiveGate[9]|=1ULL<<9;
+        if(display13BootReady)dsiLiveGate[9]|=1ULL<<11;
+        if(linearTest)dsiLiveGate[9]|=1ULL<<12;
+        dsiLiveGate[10]=bootDDI;
+        dsiLiveGate[11]=uint64_t(dsiBoot.status)|(uint64_t(dsiBoot.source.status)<<8)|
+            (uint64_t(dsiBoot.verifiedPages)<<16);
+        dsiLiveGate[8]=10;publishDSILiveGate();
     }
 	if (gtTest && checkKernelArgument("-wex-adln-gpu")) {
 		AlderLakeN::GPUResult gpu;
@@ -4669,6 +4727,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
         xelpLoadDisplayPool(physicalGPU);
 		adlnBootstrap(physicalGPU);
         SYSLOG("igfx","Display13 bootstrap ready=%u",display13BootReady);
+        dsiLiveGate[20]=uint64_t(display13BootReady);publishDSILiveGate();
 		if (display13BootReady) {
 			tglVMPrepare(patcher,physicalGPU);
 			tglPrepareMMIOUC(patcher,physicalGPU);
@@ -4676,6 +4735,9 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			if (map) {tglUpdateMMIOMap(map);map->release();}
 			tglActive=tglVM.enabled && tglMMIOUCRouted && tglMMIOUCReady;
 			physicalGPU->setProperty("N97NativeKernelReady",tglActive);
+			dsiLiveGate[20]|=(uint64_t(tglActive)<<1)|(uint64_t(tglVM.enabled)<<2)|
+			    (uint64_t(tglMMIOUCRouted)<<3)|(uint64_t(tglMMIOUCReady)<<4);
+			publishDSILiveGate();
 		}
 		return;
 	}
@@ -9322,13 +9384,16 @@ static void abandonAltBoot() {
 
 bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	auto s=callbackXE;auto pci=OSDynamicCast(IOPCIDevice,provider);
+	++s->dsiLiveGate[13];s->publishDSILiveGate();
 	if(s->tglObservationController==that)s->tglObservationController=nullptr;
 	if(!pci)return false;
     const auto board=s->display13BoardWiring(provider);
     const auto &bootWiring=s->adlnOutputWiring;
     if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) ||
        board.hdmi!=bootWiring.hdmi || board.dp!=bootWiring.dp || board.typeC!=bootWiring.typeC ||
-       board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
+       board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc))) {
+       s->dsiLiveGate[14]=1;s->publishDSILiveGate();return false;
+    }
     if(board.dsi) {
         const bool disposal=s->dsiFreePlane && s->dsiFreeScaler && s->dsiDetachPath && s->dsiRemovePath && s->dsiPipeMap;
         const bool ready=s->display13DSIModeHooksReady && s->dsiNativeWriterHooksReady &&
@@ -9336,7 +9401,10 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
         uint64_t record[] {1,ready,s->display13DSIModeHooksReady,s->dsiNativeWriterHooksReady,
             s->dsiBootProbeReady,s->dsiCacheHooksReady,disposal};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIStartupHooks",record,sizeof(record));
-        if(!ready)return false;
+        s->dsiLiveGate[18]=uint64_t(ready)|(uint64_t(s->display13DSIModeHooksReady)<<1)|
+            (uint64_t(s->dsiNativeWriterHooksReady)<<2)|(uint64_t(s->dsiBootProbeReady)<<3)|
+            (uint64_t(s->dsiCacheHooksReady)<<4)|(uint64_t(disposal)<<5);
+        if(!ready){s->dsiLiveGate[14]=2;s->publishDSILiveGate();return false;}
     }
  const auto contract=XELP::DisplayContract::display13(s->display13Available());
  uint64_t contractRecord[]={1,contract.required,contract.available,contract.missing()};
@@ -9364,7 +9432,12 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	    contract.ready() && xelpDisplay13Device(pci) &&
 	    (!Display13FBTopology::multiOutputWiring(s->adlnOutputWiring) || dualReady);
 	that->setProperty("N97FramebufferBackendReady",ready);
-	if(!ready)return false;
+	s->dsiLiveGate[19]=contract.missing();
+	s->dsiLiveGate[17]=uint64_t(ready)|(uint64_t(dualReady)<<1)|(uint64_t(contract.ready())<<2)|
+	    (uint64_t(s->display13BootReady)<<3)|(uint64_t(s->tglActive)<<4)|
+	    (uint64_t(s->display13FramebufferRequested)<<5);
+	if(!ready){s->dsiLiveGate[14]=3;s->publishDSILiveGate();return false;}
+	s->publishDSILiveGate();
 	// Native provider-workloop mode creates/binds the PCI interrupt source in
 	// controller start, rather than waiting for an accelerator or FB open.
 	// This backend supports linear boot surfaces and Y-tiled native scanout,
@@ -9381,11 +9454,13 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 		that->setProperty("FeatureControl",features) &&
 		(provider->getProperty("AAPL,GfxYTile") || provider->setProperty("AAPL,GfxYTile",&enabled,sizeof(enabled)));
 	OSSafeReleaseNULL(yTiling);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
-	if(!featuresSelected)return false;
+	if(!featuresSelected){s->dsiLiveGate[14]=4;s->publishDSILiveGate();return false;}
     if(Display13FBTopology::deferredBootPrepare(board,s->adlpDisplaySelected) &&
        !(s->display13Selection.optionalPanel && s->display13PreparedDDI==s->display13Selection.retained &&
          !s->adlpDisplaySelected && !(board.selected()&0x78)) &&
-       !s->prepareDisplay13BootScanout(pci))return false;
+       !s->prepareDisplay13BootScanout(pci)) {
+       s->dsiLiveGate[14]=5;s->publishDSILiveGate();return false;
+    }
 	SYSLOG("igfx","Display13 native controller start enter offline=%u",display13Offline);
 	const auto started=FunctionCast(wrapDisplay13FramebufferStart,s->orgFramebufferStart)(that,provider);
 	SYSLOG("igfx","Display13 native controller start return=%u",started);
@@ -9423,6 +9498,10 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
         IOLockUnlock(c.lock);
     }
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferStartAccepted",accepted);
+	s->dsiLiveGate[14]=6;
+	s->dsiLiveGate[17]|=(uint64_t(started)<<6)|(uint64_t(accepted)<<7)|
+	    (uint64_t(irqEnabled)<<8)|(uint64_t(display13FBPower.bridge.bootAdopted)<<9);
+	s->publishDSILiveGate();
 	return accepted;
 }
 

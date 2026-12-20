@@ -239,6 +239,7 @@ struct XE {
  bool adlnNativeReady=false;
  XELP::Profile xeProfile=XELP::identify(0x46A68086,1);
  XELP::DSI::Boot dsiBoot;
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  unsigned display13AltDDI=UINT32_MAX,display13PreparedDDI=UINT32_MAX;
  void *tglObservationController=nullptr,*adlnTopologyController=nullptr,*adlnPlatform=nullptr,*tglPlatformCopy=nullptr,*currentFramebuffer=nullptr;
  Display13BootSelection display13Selection;

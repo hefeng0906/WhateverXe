@@ -120,6 +120,7 @@ struct XE {
  void *tglObservationController=nullptr;
  Display13BootSelection display13Selection;
  Display13OutputWiring adlnOutputWiring;
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  Display13OutputWiring display13BoardWiring(IOService *){return board;}
  C::Mask installed=~C::DPAltBoot13;
  C::Mask display13Available() const{return installed;}

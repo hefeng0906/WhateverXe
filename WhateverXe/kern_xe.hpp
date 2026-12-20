@@ -186,6 +186,11 @@ private:
     XELP::DSI::Profile dsiProfile;
     uint32_t dsi60HzClockKHz {};
     XELP::DSI::Boot dsiBoot;
+    // G3 live-gate receipt (WEXDSILiveGate, 24x uint64, root property).
+    // Diagnostic only: recording a gate never changes its decision.
+    // Field map lives in diag-g3 decode notes; keep indices stable.
+    uint64_t dsiLiveGate[24] {};
+    void publishDSILiveGate();
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
     bool dsiResourcesReady {};

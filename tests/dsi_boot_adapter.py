@@ -69,6 +69,7 @@ struct XE {
  bool xelpMemoryMatches(IOPCIDevice *){return memoryOK;}
  void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
  bool prepareDSIFirmware(IOService *);
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  bool display13PortReady(unsigned,bool){assert(false);return false;}
  unsigned display13PreparedDDI=UINT32_MAX,display13AltDDI=UINT32_MAX;
  bool prepareDisplay13BootScanout(IOPCIDevice *);
