@@ -4066,7 +4066,9 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
         board=XELP::VBT::selectHDMI(true,wiring?wiring->getBytesNoCopy():nullptr,
             wiring?wiring->getLength():0,firmwarePorts,3);
     }
-    if(checkKernelArgument("-wex-dsi-adopt")) {
+    const bool adoptDual=checkKernelArgument("-wex-dsi-adopt-dual");
+    if(checkKernelArgument("-wex-dsi-adopt") || adoptDual) {
+        if(adoptDual && checkKernelArgument("-wex-dsi-adopt"))return {};
         // The old HDMI experiment tears down the firmware DSI link. Never
         // combine that handoff with adoption, or replace an existing A route.
         if(checkKernelArgument("-wex-dsi-hdmi-test") || !board.valid || board.panel ||
@@ -4104,7 +4106,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
-    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"))) {
+    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) {
         pci->setProperty("N97NativeRoutingUnavailable",true);return;
     }
     if(board.dsi && !prepareDSIFirmware(pci))return;
@@ -4173,7 +4175,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             0xC7200,0xC7204,0xC8250,0xC8254,0xC8258,0x48400,0x51004,0x46070,0x46008,
             0x44300,0x45008,0x4500C,0x45500,0x45504,0x7017C,0x7027C,0x7037C,
             0x162028,0x6C028,0x6C100,0x6C104,0x6C10C,0x6C120,0x6C124,0x6C128,0x64C04,
-            0x6C804,0x6C014,0x6C894,0x6C888,0x6C890,0x6C89C,0x6C898};
+            0x6C804,0x6C014,0x6C894,0x6C888,0x6C890,0x6C89C,0x6C898,
+            0x48408,0x78000,0x78004,0x78200,0x78204,0x78400,0x78404,0x6B0D0,
+            0x6B800,0x6B804,0x6B808,0x6B80C,0x6B810,0x6B814,0x6B830,0x6B834,
+            0x70B08,0x70C08,0x70D08,0x71B08,0x71C08,0x71D08,0x72B08,0x72C08,0x72D08};
         auto words=static_cast<uint32_t *>(IOMalloc(sizeof(regs)*2));
         if(words) {
             for(unsigned i=0;i<arrsize(regs);++i){words[2*i]=regs[i];words[2*i+1]=io.read(regs[i]);}
@@ -4190,7 +4195,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
                 };
                 uint32_t dssm=UINT32_MAX;cached(0x51004,dssm);
                 const uint32_t references[]={24000,19200,38400};const auto index=(dssm>>29)&7;
-                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0);
+                const auto vbt=OSDynamicCast(OSData,pci->getProperty("TGLVBT"));
+                const auto prof=XELP::DSI::parseProfile({vbt?static_cast<const uint8_t *>(vbt->getBytesNoCopy()):nullptr,
+                    vbt?vbt->getLength():0U},true);
+                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0,prof.valid()?prof.transport:0);
                 pci->setProperty("WEXDSIReadout",&decoded,sizeof(decoded));
             }
             IOFree(words,sizeof(regs)*2);
@@ -7082,7 +7090,7 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 bool XE::wrapAlderLakeNGetOSInformation(IOService *controller) {
 	auto s=callbackXE;
 	if(!s->display13FBTopologyHooksReady || !controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt")) || !checkKernelArgument("-disablegfxfirmware"))return false;
+		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) || !checkKernelArgument("-disablegfxfirmware"))return false;
 	if(!FunctionCast(wrapAlderLakeNGetOSInformation,s->orgAlderLakeNGetOSInformation)(controller))return false;
 	auto platform=Display13FBMemory::field<void *>(controller,0xD40);
 	if(!Display13FBTopology::apply(s->adlnPlatform,sizeof(s->adlnPlatform),platform,s->adlnOutputWiring))return false;
@@ -9317,7 +9325,7 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	if(!pci)return false;
     const auto board=s->display13BoardWiring(provider);
     const auto &bootWiring=s->adlnOutputWiring;
-    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt")) ||
+    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) ||
        board.hdmi!=bootWiring.hdmi || board.dp!=bootWiring.dp || board.typeC!=bootWiring.typeC ||
        board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
     if(board.dsi) {

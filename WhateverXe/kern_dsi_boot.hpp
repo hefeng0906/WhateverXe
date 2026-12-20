@@ -19,7 +19,7 @@ struct Boot {
 };
 // No active normal transcoder, secondary DSI, cursor, overlay, scaler, DSC or
 // DSB is adopted implicitly. Recheck power before reading any pipe-local bank.
-template<class IO> bool bootPeers(IO &io,uint32_t poweredPipes) {
+template<class IO> bool bootPeers(IO &io,uint32_t poweredPipes,uint32_t transportKind=0) {
     if(!(poweredPipes&1) || (poweredPipes&~7U))return false;
     const auto value=[&](uint32_t reg,uint32_t mask,uint32_t expected) {
         if(!io.readable(reg))return false;const auto v=io.read(reg);
@@ -29,11 +29,19 @@ template<class IO> bool bootPeers(IO &io,uint32_t poweredPipes) {
     const auto power=io.read(0x45404);
     if(power==UINT32_MAX || (power&3)!=3 ||
        (((power>>10)&1)|((power>>11)&2)|((power>>12)&4))!=poweredPipes ||
-       ((poweredPipes&6) && (power&5)!=5) || !value(0x7B808,0xC0000000U,0))return false;
+       ((poweredPipes&6) && (power&5)!=5))return false;
+    if(transportKind==1) {
+        if(!value(0x7B808,0xFFFFFFFFU,0xC0000000U) ||
+           !value(0x6BC00,0xFFFFFFFFU,0x80030006U) || !value(0x6B894,0xFFFFFFFFU,1))return false;
+    } else if(transportKind || !value(0x7B808,0xC0000000U,0))return false;
     for(unsigned p=0;p<3;++p)if(poweredPipes&(1U<<p)) {
         const auto bank=p*0x1000;
         if(!value(0x60400+bank,0x80000000U,0) || !value(0x70008+bank,0xC0000000U,0) ||
-           !value(0x70080+bank,63,0) || !value(0x78000+0x200*p,0xF0300000U,0) ||
+           !value(0x70080+bank,63,0))return false;
+        if(transportKind==1 && p==0) {
+            if(!value(0x78000,0xFFFFFFFFU,0x80000500U) ||
+               !value(0x78004,0xFFFFFFFFU,0x80008500U))return false;
+        } else if(!value(0x78000+0x200*p,0xF0300000U,0) ||
            !value(0x78004+0x200*p,0x80008000U,0))return false;
         for(unsigned plane=p ? 0 : 1;plane<7;++plane)
             if(!value(0x70180+bank+0x100*plane,0x80000000U,0))return false;
@@ -44,14 +52,18 @@ template<class IO> bool bootPeers(IO &io,uint32_t poweredPipes) {
     }
     return true;
 }
+inline uint32_t effectiveHtotal(const Readout &s) {
+    // Dual-link: per-link 1280 active / 1440 total -> full 2560 / 2880.
+    return s.transportKind==1 ? 0x0B3F09FFU : s.htotal;
+}
 template<class IO> bool bootUnchanged(IO &io,const Boot &boot,const XELPMemory::Layout &memory) {
     if(!boot.usable() || !XELPMemory::same(boot.memory,memory) ||
-       !sourceUnchanged(io,boot.source) || !bootPeers(io,boot.poweredPipes))return false;
+       !sourceUnchanged(io,boot.source) || !bootPeers(io,boot.poweredPipes,boot.source.transportKind))return false;
     const uint32_t regs[]={0x42084,0x70180,0x70188,0x70190,0x7019C,0x701AC,0x7018C,0x701A4};
     const uint32_t expected[]={boot.dpt,boot.control,boot.stride,boot.size,boot.surface,boot.surface,0,0};
     for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i)
         if(!io.readable(regs[i]) || io.read(regs[i])!=expected[i])return false;
-    return (!boot.clipped || (io.readable(0x6001C) && XELPGeometry::insideCanvas(boot.geometry,boot.source.htotal,boot.source.vtotal,io.read(0x6001C)))) && sourceUnchanged(io,boot.source);
+    return (!boot.clipped || (io.readable(0x6001C) && XELPGeometry::insideCanvas(boot.geometry,effectiveHtotal(boot.source),boot.source.vtotal,io.read(0x6001C)))) && sourceUnchanged(io,boot.source);
 }
 template<class IO> void captureBoot(IO &io,const AlderLakeN::DisplayReadout &normal,
                                     const Profile &profile,const XELPMemory::Layout &memory,bool admitted,Boot &r,bool mirrorPrepared=false) {
@@ -61,14 +73,14 @@ template<class IO> void captureBoot(IO &io,const AlderLakeN::DisplayReadout &nor
        memory.bytes>XELPMemory::Aperture || memory.bytes>memory.apertureBytes || !io.readable(0x800000+8*(memory.bytes/4096)-1))return;
     r.memory=memory;r.poweredPipes=normal.poweredPipes;r.status=BootStatus::Peers;
     if(normal.status!=AlderLakeN::ReadoutStatus::Complete || normal.activePipes ||
-       !bootPeers(io,r.poweredPipes))return;
+       !bootPeers(io,r.poweredPipes,profile.transport))return;
     r.status=BootStatus::Source;
     if(!io.readable(0x51004))return;
     const auto ref=(io.read(0x51004)>>29)&7;const uint32_t references[]={24000,19200,38400};
     if(ref>=3)return;
     r.source=decodeReadout([&](uint32_t reg,uint32_t &v) {
         if(!io.readable(reg))return false;v=io.read(reg);return true;
-    },references[ref]);
+    },references[ref],profile.transport);
     if(r.source.identity.pipe!=0 || !r.source.matches(profile))return;
     r.status=BootStatus::Geometry;
     const uint32_t regs[]={0x42084,0x70180,0x70188,0x70190,0x7019C,0x701AC,0x7018C,0x701A4};
@@ -77,9 +89,9 @@ template<class IO> void captureBoot(IO &io,const AlderLakeN::DisplayReadout &nor
     r.dpt=words[0];r.control=words[1];r.stride=words[2];r.size=words[3];r.surface=words[4];
     r.geometry=XELPGeometry::linear(r.control,r.stride,r.size,words[6],words[7]);
     // LINEAR uses byte GGTT offsets even with global DPT-disable clear.
-    r.clipped=mirrorPrepared && !XELPGeometry::timing(r.geometry,r.source.htotal,r.source.vtotal) &&
-        io.readable(0x6001C) && XELPGeometry::insideCanvas(r.geometry,r.source.htotal,r.source.vtotal,io.read(0x6001C));
-    if((!r.clipped && !XELPGeometry::timing(r.geometry,r.source.htotal,r.source.vtotal)) || r.surface!=words[5] ||
+    r.clipped=mirrorPrepared && !XELPGeometry::timing(r.geometry,effectiveHtotal(r.source),r.source.vtotal) &&
+        io.readable(0x6001C) && XELPGeometry::insideCanvas(r.geometry,effectiveHtotal(r.source),r.source.vtotal,io.read(0x6001C));
+    if((!r.clipped && !XELPGeometry::timing(r.geometry,effectiveHtotal(r.source),r.source.vtotal)) || r.surface!=words[5] ||
        !memory.range(r.surface,r.geometry.bytes,true))return;
     r.status=BootStatus::Candidate;
     if(!bootUnchanged(io,r,memory))r.status=BootStatus::Changed;

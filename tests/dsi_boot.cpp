@@ -1,4 +1,5 @@
 #include "kern_dsi_boot.hpp"
+#include "kern_dsi_restart.hpp"
 #include "kern_display13_boot.hpp"
 #include <cassert>
 #include <cstdio>
@@ -61,6 +62,31 @@ int main(int argc,char **argv){
   observed.changeAt=4;observed.changeReg=0x45404;
   auditBoot(observed,normal,profile(),observed.memory,true,scratch,audit);
   assert(audit.words[1]==uint32_t(BootStatus::Changed) && observed.reads.back()==0x45404 && observed.writes.empty());
+ }
+
+ // G2 dual-link command DSC certificate from the DRR-WXX G1 snapshot.
+ {
+  IO io;Profile p;p.status=ProfileStatus::Valid;p.lanes=4;p.transport=1;
+  p.mode={397550,2560,1500,1000,12,1600,32,20,4,271,170};
+  auto plan=linkPlan(p);assert(plan.valid && plan.afeKHz==397550 && !plan.escapeDivider && !plan.clockTiming);
+  assert(!Restart::plan(p,38400).valid); // adopt-preserve, never reprogram
+  io.regs[0x7B808]=0xC0000000;io.regs[0x6BC00]=0x80030006;io.regs[0x6B894]=1;
+  io.regs[0x6B030]=0x18160300;io.regs[0x6B404]=0x10;io.regs[0x6B034]=0x20000001;
+  io.regs[0x78000]=0x80000500;io.regs[0x78004]=0x80008500;
+  io.regs[0x48400]=0x80080000;io.regs[0x48408]=0x1234;
+  io.regs[0x164280]=0x01E07005;io.regs[0x16428C]=0x00F001F0;io.regs[0x164290]=0x1A84;
+  io.regs[0x6B000]=0x059F04FF;io.regs[0x6B008]=0x02530251;
+  io.regs[0x6B00C]=0x0681063F;io.regs[0x6B014]=0x06570653;
+  io.regs[0x70188]=160;io.regs[0x70190]=0x063F09FF;io.regs[0x6001C]=0x09FF063F;
+  auto b=captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true);
+  assert(b.usable() && b.source.complete() && b.source.afeKHz==397550);
+  assert(b.geometry.width==2560 && b.geometry.height==1600 && b.geometry.pitch==10240);
+  assert(verifyBootPrefix(io,b,io.memory) && b.complete() && io.writes.empty());
+  for(auto change:std::map<uint32_t,uint32_t>{{0x6B404,0},{0x6B034,0},{0x78000,0},
+   {0x7B808,0},{0x6B894,0},{0x6B000,0x059F04FE},{0x78200,0x80000500}}){
+   IO bad=io;bad.ptes=0;bad.regs[change.first]=change.second;
+   assert(!captureBoot(bad,AlderLakeN::readDisplay(bad,true),p,bad.memory,true).usable());
+  }
  }
  IO io;auto boot=capture(io);assert(boot.status==BootStatus::Candidate && !boot.complete());
  assert(boot.geometry.width==1080 && boot.geometry.height==1920 && boot.geometry.pitch==4352 && boot.dpt==0);

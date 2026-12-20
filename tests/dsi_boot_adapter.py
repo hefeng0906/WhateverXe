@@ -34,7 +34,7 @@ bool request60=false;
 namespace Crypto {uint8_t *hash(const uint8_t *p,unsigned n){
  auto out=static_cast<uint8_t *>(malloc(CC_SHA256_DIGEST_LENGTH));return CC_SHA256(p,n,out);}}
 namespace Buffer {void deleter(uint8_t *p){free(p);}}
-bool checkKernelArgument(const char *key){if(!strcmp(key,"-wex-dsi-60hz"))return request60;assert(!strcmp(key,"-wex-dsi-audit"));return auditEnabled;}
+bool checkKernelArgument(const char *key){if(!strcmp(key,"-wex-dsi-60hz"))return request60;if(!strcmp(key,"-wex-dsi-adopt-dual"))return false;assert(!strcmp(key,"-wex-dsi-audit"));return auditEnabled;}
 void *IOMalloc(size_t bytes){++allocations;return calloc(1,bytes);}
 void IOFree(void *p,size_t){--allocations;free(p);}
 struct OSObject {OSObject(){++alive;}virtual ~OSObject(){--alive;}void release(){delete this;}};
