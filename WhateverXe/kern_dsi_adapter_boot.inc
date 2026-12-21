@@ -173,6 +173,25 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         const uint64_t hb=dsiG64Staging[13];
         dsiG64Staging[93]=hb>=dsiG64Staging[25] ?
             hb-dsiG64Staging[25] : 0;
+        // Stage64e overlay: newUserClient admission + started/
+        // registered sampling (record-only).
+        dsiG64Staging[94]=__atomic_load_n(&dsiG64ClientCalls,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[95]=__atomic_load_n(&dsiG64ClientLast,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[96]=__atomic_load_n(&dsiG64ClientFirstMs,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[97]=__atomic_load_n(&dsiG64ClientLastMs,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[98]=__atomic_load_n(&dsiG64StartedFirstMs,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[99]=__atomic_load_n(
+            &dsiG64RegisteredFirstMs,__ATOMIC_RELAXED);
+        dsiG64Staging[100]=__atomic_load_n(
+            &framebufferStartedController,__ATOMIC_ACQUIRE)!=nullptr;
+        dsiG64Staging[101]=ctl && ctl->getMetaClass()->
+            getClassSize()>=0x1C20 &&
+            Display13FBMemory::field<uintptr_t>(ctl,0x1BF8)!=0;
     }
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
@@ -236,7 +255,7 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             dsiG23Staging,sizeof(dsiG23Staging));
     }
     if(g64Valid) {
-        dsiG64Staging[0]=3;
+        dsiG64Staging[0]=4;
         root->setProperty("WEXDSIG64Receipt",
             dsiG64Staging,sizeof(dsiG64Staging));
     }
@@ -348,7 +367,7 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
         kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
             __ATOMIC_RELAXED) : 0;
     if(firstSeen || (total && total%60==0))
-        SYSLOG("igfx","WEX64d trace kind=%u code=%u ms=%llu "
+        SYSLOG("igfx","WEX64e trace kind=%u code=%u ms=%llu "
             "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
             "pcode8Blocked=%llu",kind,code,
             (unsigned long long)ms,
@@ -368,19 +387,52 @@ void XE::dsiG64Entry(uint32_t id,bool enter) {
     if(id>=16 || !dsiGateAcceptedReleased())return;
     const uint64_t ms=dsiG64NowMs();
     if(enter) {
-        __atomic_add_fetch(&dsiG64EntryEnter[id],1,
-            __ATOMIC_RELAXED);
+        const uint64_t n=__atomic_add_fetch(
+            &dsiG64EntryEnter[id],1,__ATOMIC_RELAXED);
         uint64_t expected=0;
         __atomic_compare_exchange_n(&dsiG64EntryFirstMs[id],
             &expected,ms,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
-    } else __atomic_add_fetch(&dsiG64EntryExit[id],1,
-        __ATOMIC_RELAXED);
+        // Stage64e: first enter per id is photo evidence; the
+        // 64d alive line overflowed the screen before entryOut.
+        if(n==1)SYSLOG("igfx","WEX64e ent id=%u ms=%llu",id,
+            (unsigned long long)ms);
+    } else {
+        const uint64_t n=__atomic_add_fetch(
+            &dsiG64EntryExit[id],1,__ATOMIC_RELAXED);
+        if(n==1)SYSLOG("igfx","WEX64e exit id=%u ms=%llu in=%llu",
+            id,(unsigned long long)ms,
+            (unsigned long long)__atomic_load_n(
+                &dsiG64EntryEnter[id],__ATOMIC_RELAXED));
+    }
     __atomic_store_n(&dsiG64LastEntry,
         uint64_t(enter?6:7)|(uint64_t(id)<<8)|(ms<<16),
         __ATOMIC_RELAXED);
     __atomic_store_n(&dsiG64LastAction,
         uint64_t(enter?6:7)|(uint64_t(id)<<8)|(ms<<16),
         __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+void XE::dsiG64ClientRecord(uint32_t type,bool bound,bool started,
+    bool registered,uint32_t result) {
+    if(!dsiGateAcceptedReleased())return;
+    const uint64_t ms=dsiG64NowMs();
+    const uint64_t n=__atomic_add_fetch(&dsiG64ClientCalls,1,
+        __ATOMIC_RELAXED);
+    uint64_t expected=0;
+    __atomic_compare_exchange_n(&dsiG64ClientFirstMs,&expected,ms,
+        false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG64ClientLastMs,ms,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG64ClientLast,
+        uint64_t(type)|(uint64_t(bound)<<8)|(uint64_t(started)<<16)|
+        (uint64_t(registered)<<24)|(uint64_t(result)<<32),
+        __ATOMIC_RELAXED);
+    if(n<=8 || n%60==0)
+        SYSLOG("igfx","WEX64e client n=%llu type=%u bound=%u "
+            "started=%u reg=%u result=0x%x ms=%llu accMs=%llu",
+            (unsigned long long)n,type,bound,started,registered,
+            result,(unsigned long long)ms,
+            (unsigned long long)__atomic_load_n(&dsiG64FirstMs[0],
+                __ATOMIC_RELAXED));
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 void XE::dsiG64CaptureIrqBase() {
@@ -437,6 +489,30 @@ void XE::dsiG64PublisherTick(void *,void *) {
             __atomic_store_n(&xe->dsiG64AccelFirstMs,
                 dsiG64NowMs(),__ATOMIC_RELAXED);
     }
+    // Stage64e: sample started/registered first-seen here so
+    // the photo line answers "was admission ever satisfiable".
+    if(__atomic_load_n(&xe->framebufferStartedController,
+           __ATOMIC_ACQUIRE)) {
+        uint64_t expected=0;
+        if(__atomic_compare_exchange_n(&xe->dsiG64StartedFirstMs,
+               &expected,dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
+               __ATOMIC_RELAXED))
+            SYSLOG("igfx","WEX64e started seen ms=%llu",
+                (unsigned long long)__atomic_load_n(
+                    &xe->dsiG64StartedFirstMs,__ATOMIC_RELAXED));
+    }
+    if(ctl && ctl->getMetaClass()->getClassSize()>=0x1C20 &&
+       Display13FBMemory::field<uintptr_t>(ctl,0x1BF8)) {
+        uint64_t expected=0;
+        if(__atomic_compare_exchange_n(
+               &xe->dsiG64RegisteredFirstMs,&expected,
+               dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
+               __ATOMIC_RELAXED))
+            SYSLOG("igfx","WEX64e registered seen ms=%llu",
+                (unsigned long long)__atomic_load_n(
+                    &xe->dsiG64RegisteredFirstMs,
+                    __ATOMIC_RELAXED));
+    }
     // Flush first, print second: a stalled SYSLOG then leaves a
     // fresh registry receipt behind instead of a stale one.
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
@@ -445,35 +521,40 @@ void XE::dsiG64PublisherTick(void *,void *) {
         __ATOMIC_RELAXED);
     const uint64_t last=__atomic_load_n(&xe->dsiG64LastEntry,
         __ATOMIC_RELAXED);
-    uint64_t enterTotal=0,exitTotal=0;
+    uint64_t enterTotal=0,exitTotal=0,enterMask=0,exitMask=0;
     for(unsigned i=0;i<16;++i) {
-        enterTotal+=__atomic_load_n(&xe->dsiG64EntryEnter[i],
+        const uint64_t e=__atomic_load_n(&xe->dsiG64EntryEnter[i],
             __ATOMIC_RELAXED);
-        exitTotal+=__atomic_load_n(&xe->dsiG64EntryExit[i],
+        const uint64_t x=__atomic_load_n(&xe->dsiG64EntryExit[i],
             __ATOMIC_RELAXED);
+        enterTotal+=e;exitTotal+=x;
+        if(e)enterMask|=1ULL<<i;
+        if(x)exitMask|=1ULL<<i;
     }
-    SYSLOG("igfx","WEX64d alive sec=%llu pub=%llu noop=%llu "
-        "blocked=%llu modeNoop=%llu flipNoop=%llu "
-        "pcode8Blocked=%llu entryIn=%llu entryOut=%llu "
-        "lastEntryKind=%llu lastEntryId=%llu lastEntryMs=%llu "
-        "accelEver=%llu",
-        (unsigned long long)sec,(unsigned long long)pub,
-        (unsigned long long)__atomic_load_n(&xe->dsiGateNoopTotal,
-            __ATOMIC_RELAXED),
-        (unsigned long long)__atomic_load_n(&xe->dsiGateBlockTotal,
-            __ATOMIC_RELAXED),
-        (unsigned long long)__atomic_load_n(&xe->dsiGateCounters[7],
-            __ATOMIC_RELAXED),
-        (unsigned long long)__atomic_load_n(&xe->dsiGateCounters[2],
+    // Stage64e short alive: key counts first, whole line fits
+    // the verbose screen (64d overflowed before entryOut).
+    // em/xm = entered/exited id bitmaps.
+    SYSLOG("igfx","WEX64e alive s=%llu in=%llu out=%llu "
+        "last=%llu/%llu em=%llx xm=%llx cli=%llu st=%llu "
+        "reg=%llu acc=%llu pc=%llu noop=%llu",
+        (unsigned long long)sec,
+        (unsigned long long)enterTotal,
+        (unsigned long long)exitTotal,
+        (unsigned long long)((last>>8)&0xFF),
+        (unsigned long long)(last&0xFF),
+        (unsigned long long)enterMask,
+        (unsigned long long)exitMask,
+        (unsigned long long)__atomic_load_n(
+            &xe->dsiG64ClientCalls,__ATOMIC_RELAXED),
+        (unsigned long long)(__atomic_load_n(
+            &xe->dsiG64StartedFirstMs,__ATOMIC_RELAXED)!=0),
+        (unsigned long long)(__atomic_load_n(
+            &xe->dsiG64RegisteredFirstMs,__ATOMIC_RELAXED)!=0),
+        (unsigned long long)__atomic_load_n(&xe->dsiG64AccelEver,
             __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED),
-        (unsigned long long)enterTotal,
-        (unsigned long long)exitTotal,
-        (unsigned long long)(last&0xFF),
-        (unsigned long long)((last>>8)&0xFF),
-        (unsigned long long)(last>>16),
-        (unsigned long long)__atomic_load_n(&xe->dsiG64AccelEver,
+        (unsigned long long)__atomic_load_n(&xe->dsiGateNoopTotal,
             __ATOMIC_RELAXED));
     if(pub<3600 && dsiG64PublisherCall) {
         uint64_t deadline;
@@ -490,13 +571,13 @@ void XE::dsiG64StartHeartbeat() {
         XE::dsiG64PublisherTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
         THREAD_CALL_OPTIONS_ONCE);
     if(!dsiG64HeartbeatCall || !dsiG64PublisherCall) {
-        SYSLOG("igfx","WEX64d heartbeat alloc failed");return;
+        SYSLOG("igfx","WEX64e heartbeat alloc failed");return;
     }
     uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
     thread_call_enter_delayed(dsiG64PublisherCall,deadline);
-    SYSLOG("igfx","WEX64d heartbeat started");
+    SYSLOG("igfx","WEX64e heartbeat started");
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -666,13 +747,13 @@ void XE::parseDSIGate() {
         __sync_lock_release(&dsiGateLock);
     }
     if(dsiGateAcceptedReleased()) {
-        dsiG64Receipt[0]=3;
+        dsiG64Receipt[0]=4;
         dsiG64Receipt[1]=dsiGateLevel|
             (uint64_t(dsiGateEffectiveLevel())<<8)|(1ULL<<16)|
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX64d gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX64e gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
@@ -5716,7 +5797,7 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX64d accepted release "
+            SYSLOG("igfx","WEX64e accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,

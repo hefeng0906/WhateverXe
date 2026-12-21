@@ -332,8 +332,8 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 96 words; v3 stage64d):
-    // [0]=3 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // G64 receipt (WEXDSIG64Receipt, 112 words; v4 stage64e):
+    // [0]=4 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
     // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
@@ -353,7 +353,12 @@ private:
     // flips0 underruns0 dsbErrors0 collectFailures foreign rawOr0
     // processIRQ processDE configureVBLReq configureVBLSuppressed
     // [92]=irq enabled|faulted<<8|active<<16|configured<<24
-    // [93]=heartbeat-publisher lag [94..95]=reserved.
+    // [93]=heartbeat-publisher lag [94]=newUserClient calls
+    // [95]=last client type|bound<<8|started<<16|reg<<24|result<<32
+    // [96]=client first ms [97]=client last ms
+    // [98]=startedController first-seen ms (publisher sample)
+    // [99]=registered 0x1BF8 first-seen ms [100]=started now
+    // [101]=registered now [102..111]=reserved.
     // Entry ids: 0 newUserClient 1 getApertureRange
     // 2 getPixelInformation 3 getAttributeForConnection
     // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
@@ -364,7 +369,7 @@ private:
     // Member storage; flushDSIGateReceipt publishes, SYSLOG
     // lines at parse/release carry the same facts to the
     // OpenCore file log (receipt persistence before 64).
-    uint64_t dsiG64Receipt[96] {},dsiG64Staging[96] {};
+    uint64_t dsiG64Receipt[112] {},dsiG64Staging[112] {};
     volatile uint32_t dsiG64Valid {};
     volatile uint32_t dsiG64PcodeStage {};
     volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
@@ -374,7 +379,9 @@ private:
         dsiG64EntryEnter[16] {},dsiG64EntryExit[16] {},
         dsiG64EntryFirstMs[16] {},dsiG64IrqBase[12] {},
         dsiG64Publisher {},dsiG64AccelEver {},dsiG64AccelFirstMs {},
-        dsiG64LastEntry {};
+        dsiG64LastEntry {},dsiG64ClientCalls {},dsiG64ClientLast {},
+        dsiG64ClientFirstMs {},dsiG64ClientLastMs {},
+        dsiG64StartedFirstMs {},dsiG64RegisteredFirstMs {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -428,6 +435,9 @@ private:
     // first ms + last entry. Atomic stores only; never prints,
     // never publishes, never writes hardware (gate4 only).
     void dsiG64Entry(uint32_t id,bool enter);
+    // Stage64e record-only: newUserClient admission evidence.
+    void dsiG64ClientRecord(uint32_t type,bool bound,bool started,
+        bool registered,uint32_t result);
     struct G64EntryGuard {
         XE *xe;uint32_t id;
         G64EntryGuard(XE *x,uint32_t i):xe(x),id(i) {

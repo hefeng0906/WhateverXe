@@ -9638,8 +9638,11 @@ uint32_t XE::wrapDisplay13TrialCommit(void *controller,void *request,void *outpu
 
 uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,uint32_t type,void **client) {
     G64EntryGuard g64Entry(callbackXE,0);
+    bool g64Bound=false,g64Started=false,g64Registered=false;
  FramebufferDonor::Call admission(callbackXE->framebufferProtocolCalls);
- if(!admission){if(client)*client=nullptr;return kIOReturnNotReady;}
+ if(!admission){if(client)*client=nullptr;
+    callbackXE->dsiG64ClientRecord(type,false,false,false,
+        kIOReturnNotReady);return kIOReturnNotReady;}
     // Only type0 enters IOFramebuffer::open. Refuse before entering IOG: an
     // error from enableController permanently sets IOG's dead flag instead.
     // Native controller start publishes FB children before its AGDC nub.
@@ -9655,16 +9658,21 @@ uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,u
         // controller pointer that a training adapter can populate early.
         const bool started=bound && controller==__atomic_load_n(&s->framebufferStartedController,__ATOMIC_ACQUIRE);
         const bool registered=bound && Display13FBMemory::field<uintptr_t>(controller,0x1BF8);
+        g64Bound=bound;g64Started=started;g64Registered=registered;
         uint64_t record[]={1,bound,started,registered,
             bound && Display13FBMemory::field<uintptr_t>(controller,0x1C00),
             framebuffer ? Display13FBMemory::field<uint32_t>(fb,0x1DC) : UINT32_MAX};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ClientReadiness",record,sizeof(record));
         if(!started || !registered) {
             if(client)*client=nullptr;
+            callbackXE->dsiG64ClientRecord(type,bound,started,
+                registered,kIOReturnNotReady);
             return kIOReturnNotReady;
         }
     }
     const auto result=FunctionCast(wrapFramebufferUserClient,callbackXE->orgFramebufferUserClient)(fb,task,security,type,client);
+    callbackXE->dsiG64ClientRecord(type,g64Bound,g64Started,
+        g64Registered,result);
     if(!callbackXE->display13FramebufferRequested)observeFramebufferUserClient(fb,type,client,result);
     return result;
 }
