@@ -79,6 +79,7 @@ void endTGLBootMode(void *path) {
 }
 
 #include "kern_display13_fb_gtt.hpp"
+#include "kern_dsi_own_backing.hpp"
 #include "kern_display13_fb_sysmem.hpp"
 #include "kern_display13_fb_topology.hpp"
 #include "kern_tgl_fb_binding.hpp"
@@ -5067,6 +5068,129 @@ static Display13FBIRQContext display13FBIRQ;
 static IOService *adlnSharedOwner;
 static uintptr_t adlnSharedCallback;
 static bool adlnSharedRegistered;
+// G23b/stage63a2 fork-owned GGTT allocation table. Every
+// fork-owned segment registers here before its first PTE
+// write; the SysMem slot allocator and the shared-reservation
+// publication consult it, so a segment held across the
+// stage-64 Accepted crossing cannot be re-handed to the
+// donor. Discard unregisters after scratch-PTE proof.
+// Guarded by display13FBPower.lock at every call site.
+static XELP::DSI::OwnBacking::AllocTable dsiOwnGGTTTable;
+// G23b read-only collection: provider identity, register /
+// veto sequence numbers and the 11 register conditions.
+// Written by wrapTGLAcceleratorRegister and the veto point,
+// overlaid into the G23 receipt staging at flush time so a
+// register attempt after the experiment is still recorded.
+// No locks, no MMIO, no publication from the writers.
+struct G23Collect {
+    volatile uint32_t seq {},vetoSeq {},registerSeq {};
+    volatile uint32_t registerAttempts {};
+    uint32_t ready {},providerSame {},memoryFaulted {};
+    uint32_t gttInitialized {},fieldC0Present {};
+    uint32_t ownerPresent {},sharedRegistered {};
+    uint32_t nativePrefix {},conditionMask {};
+    uint32_t controllerClassSize {},acceleratorClassSize {};
+    uint32_t controllerProviderSize {};
+    uint32_t acceleratorProviderSize {};
+    char names[4][16] {}; // ctrlProv, accelProv, ctrl, accel
+    volatile uint32_t captured {}; // 1 provider,2 register,4 veto
+};
+static G23Collect g23Collect;
+static uint32_t g23CollectNextSeq() {
+    return __atomic_add_fetch(&g23Collect.seq,1U,
+        __ATOMIC_ACQ_REL);
+}
+static void g23CaptureClassName(char (&dst)[16],
+                                IOService *object) {
+    for(unsigned i=0;i<16;++i)dst[i]=0;
+    if(!object)return;
+    const char *name=object->getMetaClass()->getClassName();
+    if(!name)return;
+    for(unsigned i=0;i<15 && name[i];++i)dst[i]=name[i];
+}
+static uint64_t g23PackName(const char *name,unsigned half) {
+    uint64_t word=0;
+    memcpy(&word,name+half*8,8);
+    return word;
+}
+// Overlay collection words into G23 staging (flush only).
+// Own-backing words [444..467,469] are written by the
+// experiment itself and are never touched here.
+static void g23OverlayCollect(uint64_t *staging) {
+    auto &g=g23Collect;
+    staging[432]=uint64_t(__atomic_load_n(&g.vetoSeq,
+            __ATOMIC_ACQUIRE)) |
+        (uint64_t(__atomic_load_n(&g.registerSeq,
+            __ATOMIC_ACQUIRE))<<32);
+    staging[433]=uint64_t(__atomic_load_n(
+            &g.registerAttempts,__ATOMIC_ACQUIRE)) |
+        (uint64_t(g.ready&0xFF)<<32) |
+        (uint64_t(g.providerSame&0xFF)<<40) |
+        (uint64_t(g.memoryFaulted&0xFF)<<48) |
+        (uint64_t(g.gttInitialized&0xFF)<<56);
+    staging[434]=uint64_t(g.controllerProviderSize) |
+        (uint64_t(g.acceleratorProviderSize)<<32);
+    for(unsigned n=0;n<4;++n) {
+        staging[435+2*n]=g23PackName(g.names[n],0);
+        staging[436+2*n]=g23PackName(g.names[n],1);
+    }
+    staging[443]=uint64_t(g.fieldC0Present&0xFF) |
+        (uint64_t(g.ownerPresent&0xFF)<<8) |
+        (uint64_t(g.sharedRegistered&0xFF)<<16) |
+        (uint64_t(g.nativePrefix)<<32);
+    staging[468]=__atomic_load_n(&g.captured,__ATOMIC_ACQUIRE);
+    staging[470]=g.conditionMask;
+    staging[471]=uint64_t(g.controllerClassSize) |
+        (uint64_t(g.acceleratorClassSize)<<32);
+}
+// G23b native-writer source tracking. Kinds: 0 cursor image,
+// 1 cursor state, 2 framebuffer transaction body, 3 other.
+// All fields are guarded by display13FBPower.lock, which
+// begin/endDSINativeWriter already hold when they update.
+struct DSIWriterTrack {
+    uint32_t active[4] {},entered[4] {},exited[4] {};
+    uintptr_t thread[8] {};
+    uint32_t depth[8] {};
+    uint32_t lastKind {UINT32_MAX};
+    uintptr_t lastCaller {};
+};
+static DSIWriterTrack dsiWriterTrack;
+static void dsiWriterEnterLocked(uint32_t kind,
+                                 uintptr_t caller) {
+    auto &w=dsiWriterTrack;
+    if(kind>3)kind=3;
+    ++w.active[kind];++w.entered[kind];
+    w.lastKind=kind;w.lastCaller=caller;
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i) {
+        if(w.thread[i]==self) {++w.depth[i];return;}
+        if(!w.thread[i]) {
+            w.thread[i]=self;w.depth[i]=1;return;
+        }
+    }
+}
+static void dsiWriterExitLocked(uint32_t kind) {
+    auto &w=dsiWriterTrack;
+    if(kind>3)kind=3;
+    if(w.active[kind])--w.active[kind];
+    ++w.exited[kind];
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i) {
+        if(w.thread[i]!=self)continue;
+        if(w.depth[i] && !--w.depth[i])w.thread[i]=0;
+        return;
+    }
+}
+static uint32_t dsiWriterOwnDepthLocked() {
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i)
+        if(dsiWriterTrack.thread[i]==self)
+            return dsiWriterTrack.depth[i];
+    return 0;
+}
 static uintptr_t display13FBExpectedOwner(const void *controller) {
  auto owner=__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE);
  return owner && controller==display13FBGTT.controller &&
@@ -6904,6 +7028,16 @@ void XE::adlnSysMemOperation(IOService *controller,uint32_t slot,bool release) {
 		IOLockUnlock(sys.lock);IORecursiveLockUnlock(mutex);fb->release();return;
 	}
 	stage=4;bool ready=poolValid;
+	// G23b: a fork-owned GGTT segment registered in the table
+	// (held across Accepted) must never be re-installed as a
+	// SysMem slot window. Discard unregisters it first.
+	if(ready && !release) {
+		IOLockLock(power.lock);
+		const bool overlap=dsiOwnGGTTTable.overlaps(
+			layout.slots[slot].base,layout.slots[slot].bytes);
+		IOLockUnlock(power.lock);
+		if(overlap)ready=false;
+	}
 	if(ready) {stage=5;ready=adlnSysMemOwner(controller,layout.slots[slot]);}
 	if(!release) {
 		if(ready)stage=6;
@@ -7035,7 +7169,19 @@ IOReturn XE::wrapDisplay13FramebufferPlatformCall(IOService *controller,const OS
 	const auto layout=Display13FBMemory::poolLayout(controller,controller->getMetaClass()->getClassSize(),
 		adlnFixedSysMemEnabled ? 0x10000000 : UINT32_MAX);
 	const auto plan=Display13FBMemory::sharedReservation(layout,0x10000000,adlnFixedSysMemEnabled);
+	// G23b: the donor task allocator starts at the reserved
+	// prefix; a registered fork-owned segment at or above it
+	// would collide, so publication fails closed instead.
+	bool ownSegmentClear=true;
+	if(plan.valid && display13FBPower.lock) {
+		IOLockLock(display13FBPower.lock);
+		ownSegmentClear=!dsiOwnGGTTTable.overlaps(
+			plan.reservedPrefix,
+			0x10000000-plan.reservedPrefix);
+		IOLockUnlock(display13FBPower.lock);
+	}
 	const bool ready=Display13FBTopology::xeLPDWiring(self->adlnOutputWiring) && plan.valid &&
+		ownSegmentClear &&
 		display13FBGTT.initialized && !display13FBGTT.faulted && !display13FBPower.memoryFaulted &&
 		arg1 && arg1==__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE) && arg2 && arg3;
 	if(!ready)return kIOReturnNotReady;
@@ -17303,6 +17449,61 @@ bool XE::wrapTGLAcceleratorRegister(IOService *that) {
   controller ? Display13FBMemory::field<uint32_t>(controller,0xDF8) : 0,display13FBGTT.initialized,display13FBGTT.faulted,display13FBPower.memoryFaulted};
  IORegistryEntry::getRegistryRoot()->setProperty("N97SharedRegisterCheck",before,sizeof(before));
  IORegistryEntry::getRegistryRoot()->setProperty("N97SharedRegisterPrerequisites",ready);
+ // G23b read-only collection: provider identity, sequence
+ // number and the 11 register conditions, overlaid into the
+ // G23 receipt at flush. Condition bits: 0 controllerSame,
+ // 1 callback, 2 classSize, 3 providerSame, 4 field0xC0
+ // empty, 5 nativePrefix, 6 gttInitialized, 7 !gttFaulted,
+ // 8 !memoryFaulted, 9 no prior owner, 10 ready.
+ {
+  auto &g=g23Collect;
+  __atomic_store_n(&g.registerSeq,g23CollectNextSeq(),
+   __ATOMIC_RELEASE);
+  __atomic_add_fetch(&g.registerAttempts,1U,__ATOMIC_ACQ_REL);
+  g.ready=ready;
+  g.providerSame=controller &&
+   controller->getProvider()==that->getProvider();
+  g.memoryFaulted=display13FBPower.memoryFaulted;
+  g.gttInitialized=display13FBGTT.initialized;
+  g.fieldC0Present=controller &&
+   Display13FBMemory::field<uintptr_t>(controller,0xC0)!=0;
+  g.ownerPresent=adlnSharedOwner!=nullptr;
+  g.sharedRegistered=
+   __atomic_load_n(&adlnSharedRegistered,__ATOMIC_ACQUIRE);
+  g.nativePrefix=controller ?
+   Display13FBMemory::field<uint32_t>(controller,0xDF8) : 0;
+  g.controllerClassSize=controller ?
+   uint32_t(controller->getMetaClass()->getClassSize()) : 0;
+  g.acceleratorClassSize=
+   uint32_t(that->getMetaClass()->getClassSize());
+  auto ctrlProvider=controller ? controller->getProvider() :
+   nullptr;
+  auto accelProvider=that->getProvider();
+  g.controllerProviderSize=ctrlProvider ?
+   uint32_t(ctrlProvider->getMetaClass()->getClassSize()) : 0;
+  g.acceleratorProviderSize=accelProvider ?
+   uint32_t(accelProvider->getMetaClass()->getClassSize()) : 0;
+  g23CaptureClassName(g.names[0],ctrlProvider);
+  g23CaptureClassName(g.names[1],accelProvider);
+  g23CaptureClassName(g.names[2],controller);
+  g23CaptureClassName(g.names[3],that);
+  uint32_t mask=0;
+  if(controller==callbackXE->tglObservationController)mask|=1U<<0;
+  if(adlnSharedCallback)mask|=1U<<1;
+  if(that->getMetaClass()->getClassSize()>=0x1400)mask|=1U<<2;
+  if(g.providerSame)mask|=1U<<3;
+  if(!g.fieldC0Present)mask|=1U<<4;
+  if(g.nativePrefix>=xelpMemory.minimumReservation())mask|=1U<<5;
+  if(g.gttInitialized)mask|=1U<<6;
+  if(!display13FBGTT.faulted)mask|=1U<<7;
+  if(!g.memoryFaulted)mask|=1U<<8;
+  if(!g.ownerPresent)mask|=1U<<9;
+  if(ready)mask|=1U<<10;
+  g.conditionMask=mask;
+  __atomic_fetch_or(&g.captured,3U,__ATOMIC_RELEASE);
+  if(callbackXE)__atomic_store_n(&callbackXE->dsiGateDirty,1U,
+   __ATOMIC_RELEASE);
+ }
 	 if(!ready)return false;
 	 __atomic_store_n(&adlnSharedOwner,that,__ATOMIC_RELEASE);
 	}

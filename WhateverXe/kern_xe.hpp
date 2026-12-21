@@ -282,12 +282,12 @@ private:
     uint64_t dsiG22Receipt[432] {},dsiG22Staging[432] {};
     uint64_t dsiG22Context[640] {};
     volatile uint32_t dsiG22Done {},dsiG22Valid {};
-    // G23/stage63a backing allocate/validate/pattern/discard
-    // (WEXDSIG23BackingReceipt, 432 words; layout in
-    // kern_dsi_gate.hpp). One-shot pre-veto after the
+    // G23/stage63a2 fork-owned backing allocate/pattern/
+    // discard (WEXDSIG23BackingReceipt v2, 512 words; layout
+    // in kern_dsi_gate.hpp). One-shot pre-veto after the
     // G16-G19 capture, replacing the G22 program this round;
     // member storage only, published by flushDSIGateReceipt.
-    uint64_t dsiG23Receipt[432] {},dsiG23Staging[432] {};
+    uint64_t dsiG23Receipt[512] {},dsiG23Staging[512] {};
     uint64_t dsiG23Context[640] {};
     volatile uint32_t dsiG23Done {},dsiG23Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
@@ -307,9 +307,10 @@ private:
     // adlnWMEnable and the restore arm. Result cannot change
     // the veto.
     void dsiGateG22DBUF(IOService *that);
-    // G23 backing alloc-only/discard; own lock acquisition,
-    // empty-list permit windows around allocscanmem and
-    // freescanmem. Result cannot change the veto.
+    // G23b fork-owned backing alloc/pattern/discard; own
+    // lock acquisition, empty-list windows around the PTE
+    // install and scratch discard. Result cannot change
+    // the veto.
     void dsiGateG23Backing(IOService *that);
     void flushDSIGateReceipt();
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
@@ -582,6 +583,7 @@ private:
 
     mach_vm_address_t orgDSICursor[2] {};
     static int beginDSINativeWriter(IOService *,IOService *);
+    static int beginDSINativeWriterKind(IOService *,IOService *,uint32_t,uintptr_t);
     static void endDSINativeWriter(int);
     static uint32_t wrapDSICursorImage(IOService *,IOService *,void *);
     static uint32_t wrapDSICursorState(IOService *,IOService *,int32_t,int32_t,bool,bool);

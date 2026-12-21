@@ -34,6 +34,14 @@ bool XE::dsiSharedWriterStopped(IOService *fb,unsigned pipe) {
 // native FB-lock intervals. Count admitted DSI calls instead. Stop takes the
 // same FB mutex before testing the count and cannot start until it is zero.
 int XE::beginDSINativeWriter(IOService *controller,IOService *fb) {
+    return beginDSINativeWriterKind(controller,fb,3,0);
+}
+// G23b: kind/caller recorded for the writer-source receipt
+// (0 cursor image, 1 cursor state, 2 transaction, 3 other).
+// Token encodes the kind so end() decrements the same bucket;
+// admission semantics are unchanged.
+int XE::beginDSINativeWriterKind(IOService *controller,
+        IOService *fb,uint32_t kind,uintptr_t caller) {
     if(!callbackXE->adlnOutputWiring.dsi)return 0;
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return -1;
     DSIModeScope scope(fb);if(!scope.lock)return -1;
@@ -41,15 +49,21 @@ int XE::beginDSINativeWriter(IOService *controller,IOService *fb) {
     if(!callbackXE->dsiNativeWriterHooksReady || !dsiNativeUpdateAllowed(fb))return -1;
     auto &c=display13FBPower;IOLockLock(c.lock);
     const bool admitted=controller==c.controller && c.dsiNativeWriters!=UINT32_MAX;
-    if(admitted)++c.dsiNativeWriters;
-    IOLockUnlock(c.lock);return admitted ? 1 : -1;
+    if(admitted) {
+        ++c.dsiNativeWriters;
+        dsiWriterEnterLocked(kind,caller);
+    }
+    IOLockUnlock(c.lock);
+    return admitted ? int(10+(kind>3?3:kind)) : -1;
 }
 
 void XE::endDSINativeWriter(int token) {
-    if(token!=1)return;
+    if(token<10 || token>13)return;
     auto &c=display13FBPower;IOLockLock(c.lock);
-    if(c.dsiNativeWriters)--c.dsiNativeWriters;
-    else adlnFault(c.memoryFaulted,__LINE__);
+    if(c.dsiNativeWriters) {
+        --c.dsiNativeWriters;
+        dsiWriterExitLocked(uint32_t(token-10));
+    } else adlnFault(c.memoryFaulted,__LINE__);
     IOLockUnlock(c.lock);
 }
 
@@ -110,7 +124,7 @@ bool XE::dsiGateFlipOrg(IOService *fb) {
 uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) {
     if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorImage);return kIOReturnSuccess;}
     if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
+    const int token=beginDSINativeWriterKind(controller,fb,0,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorImage,callbackXE->orgDSICursor[0])(controller,fb,info);
     endDSINativeWriter(token);return result;
 }
@@ -118,7 +132,7 @@ uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) 
 uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,int32_t y,bool visible,bool commit) {
     if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorState);return kIOReturnSuccess;}
     if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
-    const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
+    const int token=beginDSINativeWriterKind(controller,fb,1,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorState,callbackXE->orgDSICursor[1])(controller,fb,x,y,visible,commit);
     endDSINativeWriter(token);return result;
 }
@@ -128,7 +142,7 @@ uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,in
 int XE::beginDSIFramebufferWriter(IOService *fb) {
     if(!callbackXE->adlnOutputWiring.dsi)return 0;
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return -1;
-    return beginDSINativeWriter(Display13FBMemory::field<IOService *>(fb,0x1D0),fb);
+    return beginDSINativeWriterKind(Display13FBMemory::field<IOService *>(fb,0x1D0),fb,2,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 }
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {

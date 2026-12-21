@@ -931,54 +931,82 @@ constexpr unsigned G22WindowBase=303;
 static_assert(G22WindowBase+128<=G22Words,
     "G22 receipt layout overflow");
 // G23/stage63a backing allocate/validate/pattern/discard
-// (WEXDSIG23BackingReceipt, 432x uint64). Pre-veto, L2 cap
-// unchanged: one native scanout allocation through
-// allocscanmem under a single-use backing permit (window
-// active + same thread + strict FB identity + no-fault
-// subset; the L5 Backing gate record is not forged and
-// LevelCap is not raised), PTE proof inside the allocator
-// GPU lock, pattern fill + readback checksum instead of the
-// zero clear, then discard through freescanmem. No surface
-// switch, no publication, no geometry probe: the GOP scanout
-// is never touched and the window allowed list is empty, so
-// any donor display-segment write is intercepted/recorded.
-// G22 does not run this round. Layout mirrors G22 (header
-// [0..95], snapshots, two 32-record windows); decoder
-// decode_diag_g23.py. Header fields: [16]=request
-// columns|rows<<32 [17]=kind|flags<<32 [18]=reserve
-// [19]=fbIndex|tileMode<<32 [20]=expectedBytes
-// [21]=record refs|kind<<32 [22]=record flags|pitch<<32
-// [23]=record gpu [24]=record bytes|columns<<32
-// [25]=proof status|verifiedPages<<32 [26]=proof bytes
-// [27]=proof gpu [28]=proof pitch|proof refs<<32
-// [29]=pattern checksum [30]=pattern mismatches
-// [31]=pattern base word [32]=alloc duration us
-// [33]=discard duration us [34]=alloc nativeResult|free<<32
-// [35]=stage|allocated<<8|initialized<<16|freed<<24|
-// discardOk<<32|pendingAfter<<40|patternVerified<<48
-// [36]=owner subdiag [37]=pipe field match bits
-// [38]=descriptor length [39]=map length
-// [40]=frameT0|frameAfterAlloc<<32
-// [41]=frameAfterDiscard|frameDelta<<32 [42]=underrunDelta
-// [43..48]=alloc window [49..54]=discard window
-// [55]/[56]=ledger deltas [57]/[58]=permit words
-// [59]=queue before|afterAlloc<<32
-// [60]=queue afterDiscard|pendingAfter<<32
-// [61]/[62]=primary diff masks [63..66]=secondary diffs
-// [67]=reserve after discard [68]=pool word
-// [79]=backing permit issued|consumed<<8|rejectMask<<32
-// [80]=inherited DDB [81]=after alloc [82]=after discard
-// [83]=expected pages|expected pitch<<32
-// [84]=fbBackingNull|allocatedSlot<<8|poolState<<16
-// [85]=total duration us [86]=alloc|discard durations
-// [87..89]=DBUF state T0/alloc/discard [90]=owner reserve|
-// tile<<32 [91]=machine bits [92]=sysmem bits [93]=hooks
-// [94]=resources/stop/writers/mode bits
-// [95]=inherited allocation|plane ctl<<32
-// [96..122]=T0 snapshot [123..149]=after-alloc
-// [150..176]=after-discard [177..218]=T0 secondary
-// [219..260]=after-alloc sec [261..302]=after-discard sec
-// [303..366]=alloc window records [367..430]=discard records
+// (WEXDSIG23BackingReceipt). Receipt v1 (stage63a, 432
+// words) allocated through donor allocscanmem and T0-failed
+// on hardware: the donor owner does not exist pre-veto
+// (registration is blocked by the veto mask itself, and
+// providerSame=0 independently), so owner-dependent T0 bits
+// could never pass. Receipt v2 (stage63a2/G23b, 512 words)
+// keeps words [0..431] at the same offsets (snapshot/window
+// layout unchanged, decoder decode_diag_g23b.py reads both
+// versions) and appends the collection block [432..511].
+// The allocation is now fork-owned and owner-independent:
+// IOBufferMemoryDescriptor pages installed as GGTT PTEs into
+// a segment of the fixed SysMem slot-1 window (auxiliary/
+// SysMem mechanism), registered in the fork GGTT allocation
+// table before the first PTE write, pattern-filled + read
+// back, then discarded to the scratch page and unregistered
+// with recyclability verified. No surface switch (63b), no
+// display MMIO: alloc/discard windows stay empty-list
+// (allowed/blocked=0, ledger 0/0, snapshot diff 0), PCODE
+// intercept-classify unchanged. G22 does not run this round.
+// Header [0..95] field meanings as v1 except: [18]=segment
+// GGTT base [19]=fbIndex|chosenTileMode(3)<<32 [21]=refs(1)|
+// kind(1)<<32 [22]=flags(0)|pitch<<32 [23]=segment base
+// [24]=bytes|columns<<32 [25]=proof status|verifiedPages<<32
+// [26]=proof bytes [27]=segment base [28]=pitch|refs<<32
+// [34]=alloc status|discard status<<32 (0=ok)
+// [36]=own-backing subdiag [37]=segment/table match bits
+// [38]=descriptor length [39]=buffer length
+// [57]/[58]/[79]=own-backing permit words (single-use,
+// consumed by the experiment itself, not by donor code)
+// [67]=segment base after discard (recycled proof in [460])
+// [68]=slot-1 pool word [90]=donor owner tile/reserve
+// evidence (0 pre-veto, collected not required)
+// Collection block [432..511] (read-only; words marked *
+// are overlaid at flush time from the global collection
+// state so post-veto register attempts are recorded):
+//   [432]* vetoSeq | registerSeq<<32 (sequence numbers)
+//   [433]* registerAttempts | ready<<32 | providerSame<<40
+//          | memoryFaulted<<48 | gttInitialized<<56
+//   [434]* controllerProviderClassSize |
+//          acceleratorProviderClassSize<<32
+//   [435..436]* controller provider class name (16 bytes)
+//   [437..438]* accelerator provider class name
+//   [439..440]* controller class name
+//   [441..442]* accelerator class name
+//   [443]* field0xC0Present | ownerPresent<<8 |
+//          sharedRegistered<<16 | nativePrefix(DF8)<<32
+//   [444] writer active: total|ownDepth<<8|other<<16|
+//          cursorImage<<24|cursorState<<32|txn<<40|other<<48
+//   [445] writer enter total [446] writer exit total
+//   [447] flipTxn entry [448] flipTxn exit (gate counters)
+//   [449] writer case (0 idle,1 self-nested,2 foreign/leak)
+//          | lastWriterKind<<8 | writerThreadIsCurrent<<16
+//   [450] last writer caller return address
+//   [451] segment GGTT base [452] bytes | pages<<32
+//   [453] window base [454] windowBytes | fixedPoolEnd<<32
+//   [455] nativePrefix | plannedReservedPrefix<<32
+//   [456] table generation | activeCountAfterAlloc<<32
+//   [457] pteWritten | pteVerified<<32
+//   [458] pteFirstBadPage | scratchVerified<<32
+//   [459] discardPteWritten | discardPteVerified<<32
+//   [460] recyclable bits: unregistered|canRegister<<1|
+//          tableEmpty<<2|scratchAllVerified<<3
+//   [461] scratch PTE [462] first physical [463] last phys
+//   [464] expected pattern checksum
+//   [465] donor owner present | donor tileMode<<8 |
+//          donor reserve<<32 (evidence only)
+//   [466] slot1 state | slot1 base<<32
+//   [467] sysMemOwner | fixedSysMemEnabled<<8 |
+//          slot1ClaimPresent<<16 | consumersStopped<<24
+//   [468]* collect flags: providerCaptured|registerCaptured
+//          <<1|vetoCaptured<<2
+//   [469] sequence number at G23 start
+//   [470]* register 11-condition mask (see
+//          wrapTGLAcceleratorRegister before[] order)
+//   [471]* controllerClassSize | acceleratorClassSize<<32
+//   [472..511] reserved
 enum G23Verdict : uint32_t {
     G23NotRun=0,G23IdentityFailed=1,G23T0Failed=2,
     G23AllocFailedDiscarded=3,G23AllocFailedDiscardFailed=4,
@@ -993,9 +1021,23 @@ enum G23Reason : uint32_t {
     G23T0=9,G23Alloc=10,G23Validate=11,G23Pattern=12,
     G23Discard=13,G23Window=14,G23Observe=15
 };
-// T0 bits: every admission condition of the alloc-only
-// prepare/validate/initialize/discard chain, all evaluated;
-// any missing bit is zero allocation.
+// T0 bits: every admission condition of the fork-owned
+// alloc/pattern/discard chain, all evaluated; any missing
+// bit is zero allocation. Bit positions are unchanged from
+// v1; owner-dependent bits are rewritten, not deleted:
+//   BackingHooks   -> GTT map/hooks + scratch descriptor
+//   ProfileRequest -> fork geometry request (tile mode 3)
+//   TileMode3      -> chosen format geometry exact
+//   OwnerBinding   -> segment registered-table admissible
+//                     (inside fixed window, no overlap)
+//   Reserve        -> segment end <= fixedPoolEnd (donor
+//                     allocator starts after the segment)
+//   PoolState      -> slot-1 window empty (state 0, no
+//                     descriptor, no claim)
+//   DiscardAdmission -> scratch page valid + segment
+//                     recyclable in principle
+//   NativeWritersZero -> no foreign writer (writers ==
+//                     own nesting depth; see OwnBacking)
 enum G23T0Check : uint32_t {
     G23T0Identity=1U<<0,G23T0Powered=1U<<1,
     G23T0MapValid=1U<<2,G23T0QueueEmpty=1U<<3,
@@ -1015,11 +1057,16 @@ enum G23T0Check : uint32_t {
     G23T0UnderrunsZero=1U<<30,G23T0WindowReady=1U<<31
 };
 constexpr uint32_t G23T0RequiredMask=0xFFFFFFFFU;
-constexpr unsigned G23Words=432;
+constexpr unsigned G23Version=2;
+constexpr unsigned G23WordsV1=432;
+constexpr unsigned G23Words=512;
 constexpr unsigned G23SnapshotBase=96;
 constexpr unsigned G23SecondaryBase=177;
 constexpr unsigned G23WindowBase=303;
-static_assert(G23WindowBase+128<=G23Words,
+constexpr unsigned G23CollectBase=432;
+static_assert(G23WindowBase+128<=G23WordsV1,
     "G23 receipt layout overflow");
+static_assert(G23CollectBase+80<=G23Words,
+    "G23 collection layout overflow");
 } } }
 #endif

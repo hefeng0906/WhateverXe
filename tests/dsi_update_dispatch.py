@@ -5,7 +5,7 @@ from production_source import read_source
 import hashlib,re,subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[1];s=read_source(root/'WhateverXe/kern_xe.cpp')
 functions='\n'.join(re.search(r'(?:static bool|bool|uint32_t|void|int) (?:XE::)?'+name+r'\([^;{]*\{.*?\n\}',s,re.S)[0]
- for name in ['dsiCachePath','dsiLifecycleTarget','wrapDSISetDisplayMode','dsiNativeUpdateAllowed','dsiSharedWriterStopped','wrapDisplay13WMArmUpdate','beginDSINativeWriter','endDSINativeWriter','dsiGateNoopTarget','dsiGateFlipOrg','wrapDSICursorImage','wrapDSICursorState','beginDSIFramebufferWriter','wrapDSIFlipTransaction','wrapDSIGammaTransaction','wrapDSICscTransaction','wrapDSIPlaneGammaTransaction','wrapDSISetGammaTable','wrapDSISetAttribute','wrapDSISetConnectionAttribute','wrapDisplay13SetPowerState','finishDisplay13SystemWake','wrapDSISetStream'])
+ for name in ['dsiCachePath','dsiLifecycleTarget','wrapDSISetDisplayMode','dsiNativeUpdateAllowed','dsiSharedWriterStopped','wrapDisplay13WMArmUpdate','beginDSINativeWriter','beginDSINativeWriterKind','endDSINativeWriter','dsiGateNoopTarget','dsiGateFlipOrg','wrapDSICursorImage','wrapDSICursorState','beginDSIFramebufferWriter','wrapDSIFlipTransaction','wrapDSIGammaTransaction','wrapDSICscTransaction','wrapDSIPlaneGammaTransaction','wrapDSISetGammaTable','wrapDSISetAttribute','wrapDSISetConnectionAttribute','wrapDisplay13SetPowerState','finishDisplay13SystemWake','wrapDSISetStream'])
 functions=functions.replace('void XE::endDSINativeWriter(int token) {', 'void XE::endDSINativeWriter(int token) {\n struct EndScope {EndScope(){endingWriter=true;}~EndScope(){endingWriter=false;}} endScope;')
 scope=re.search(r'struct DSIModeScope \{.*?\n\};',s,re.S)[0]
 if len(sys.argv)==2:
@@ -53,6 +53,7 @@ struct {IOLock *lock=nullptr;uint32_t restoreEpoch=0;IOService *controller=nullp
  Display13Transcoder::Bindings transcoders;}display13FBPower;
 struct {uint32_t clientMode=0x10000;uintptr_t changingThread=0;bool presentationFault=false;}dsiFixedMode;
 void *current_thread(){return reinterpret_cast<void *>(1);}
+uint32_t writerKindActive[4]{};void dsiWriterEnterLocked(uint32_t k,uintptr_t){++writerKindActive[k>3?3:k];}void dsiWriterExitLocked(uint32_t k){--writerKindActive[k>3?3:k];}
 struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
  uint32_t allowedReg=0,allowedValue=0;volatile uint32_t armPermit=0;
  uint32_t armPermitConsumed=0,permitRejectMask=0,nativeBypassed=0;
@@ -166,6 +167,7 @@ struct XE {
  static uint32_t wrapDSIPlaneGammaTransaction(IOService*,void*,bool);
  static uint32_t wrapDSISetGammaTable(IOService*,uint32_t,uint32_t,uint32_t,void*,bool);
  static int beginDSINativeWriter(IOService*,IOService*);
+ static int beginDSINativeWriterKind(IOService*,IOService*,uint32_t,uintptr_t);
  static void endDSINativeWriter(int);
  static uint32_t wrapDSICursorImage(IOService*,IOService*,void*);
  static uint32_t wrapDSICursorState(IOService*,IOService*,int32_t,int32_t,bool,bool);

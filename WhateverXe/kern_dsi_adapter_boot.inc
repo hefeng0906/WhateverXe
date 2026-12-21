@@ -129,7 +129,10 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             dsiG22Staging,sizeof(dsiG22Staging));
     }
     if(g23Valid) {
-        dsiG23Staging[0]=1;
+        // v2: preserve the receipt version (not forced to 1)
+        // and overlay post-experiment collection words.
+        if(!dsiG23Staging[0])dsiG23Staging[0]=1;
+        g23OverlayCollect(dsiG23Staging);
         root->setProperty("WEXDSIG23BackingReceipt",
             dsiG23Staging,sizeof(dsiG23Staging));
     }
@@ -4350,25 +4353,39 @@ __attribute__((noinline)) void XE::dsiGateG22DBUF(
     finish();
 }
 
-// G23/stage63a backing allocate/validate/pattern/discard.
+// G23b/stage63a2 fork-owned backing allocate/pattern/discard.
 // Runs once, pre-veto, after the G16-G19 capture and before
 // the veto poisons state, replacing the G22 program this
-// round (62 already proven; DBUF returns to the inherited
-// layout every boot). One native scanout allocation through
-// allocscanmem under a single-use backing permit inside an
-// empty-list interception window: PTE proof and pattern
-// initialize run inside the allocator GPU lock (wrap stops
-// before switch/publish), then discard through freescanmem
-// in a second empty-list window. Zero display MMIO is the
-// expectation: any donor display-segment write is
-// intercepted and recorded, ledger deltas must stay zero,
-// and the full primary + secondary snapshot diff against T0
-// must be identical after both phases. No geometry probe,
-// no surface switch, no publication; the GOP scanout is
-// never touched. LevelCap, veto, Accepted and CDCLK
-// untouched; any failure stops, discard runs at most once
-// if a pending backing exists, and the veto proceeds
-// exactly as before.
+// round. Stage63a proved the donor allocscanmem owner does
+// not exist pre-veto (registration blocked by the veto mask
+// and, independently, providerSame=0), so this rung uses the
+// owner-independent auxiliary/SysMem mechanism instead: an
+// IOBufferMemoryDescriptor installed as GGTT PTEs into a
+// segment of the fixed SysMem slot-1 window, registered in
+// the fork GGTT allocation table before the first PTE write
+// (the SysMem allocator and shared-reservation publication
+// consult the table, so a segment held across stage 64
+// cannot collide with donor allocation), pattern-filled and
+// read back, then discarded to the scratch page,
+// unregistered, and recyclability verified. No surface
+// switch (63b), no publication, zero display MMIO: both
+// phases run inside empty-list interception windows, ledger
+// deltas must stay zero, and the full primary + secondary
+// snapshot diff against T0 must be identical. Read-only
+// collection (provider identity, register/veto sequence,
+// writer source, transaction counts) rides in receipt words
+// [432..511]; register/veto words overlay at flush time.
+// LevelCap, veto, Accepted and CDCLK untouched; any failure
+// stops, discard runs at most once if a segment is held, and
+// the veto proceeds exactly as before.
+struct G23OwnBacking {
+    IOBufferMemoryDescriptor *buffer {};
+    uint64_t *pages {};
+    uint32_t generation {},pteWritten {},pteVerified {};
+    uint32_t firstBadPage {UINT32_MAX},mismatches {};
+    uint64_t checksum {},firstPhysical {},lastPhysical {};
+    bool registered {},patternVerified {},mustRetain {};
+};
 struct G23Context {
     IOService *fb;
     OSObject *path;
@@ -4387,12 +4404,147 @@ struct G23Context {
         Display13WM::Writeback::WindowListMax] {};
     uint64_t ledgerBefore[2] {},ledgerDelta[2] {};
     uint64_t secDiff[2] {};
-    uint64_t reserve {};
+    uint64_t segmentBase {},windowBase {},windowBytes {};
+    uint64_t fixedPoolEnd {},scratchPTE {};
+    uint32_t nativePrefix {},plannedPrefix {};
     uint32_t tileMode {},fbIndex {};
-    XELP::DSI::NativeBacking::Record request;
+    XELP::DSI::OwnBacking::Geometry geometry;
+    G23OwnBacking own;
+    uint32_t discardWritten {},discardVerified {};
+    uint32_t activeAfterAlloc {};
 };
 static_assert(sizeof(G23Context)<=640*sizeof(uint64_t),
     "G23 context exceeds member storage");
+
+// Allocate + PTE-install + pattern. Caller holds the FB
+// mutex; c.lock is taken only for table registration, never
+// across descriptor allocation or PTE writes (the segment is
+// not scanned out and no consumer points at it).
+static bool g23OwnAlloc(IOService *controller,
+                        G23Context &x) {
+    auto &o=x.own;
+    auto &c=display13FBPower;
+    const uint64_t bytes=x.geometry.bytes;
+    IOLockLock(c.lock);
+    o.generation=dsiOwnGGTTTable.registerSegment(
+        x.segmentBase,bytes,0x6332);
+    o.registered=o.generation!=0;
+    x.activeAfterAlloc=dsiOwnGGTTTable.activeCount();
+    IOLockUnlock(c.lock);
+    if(!o.registered)return false;
+    o.buffer=IOBufferMemoryDescriptor::withOptions(
+        kIODirectionInOut|kIOMemoryMapperNone,bytes,4096);
+    o.pages=static_cast<uint64_t *>(
+        IOMalloc(size_t(x.geometry.pages)*sizeof(uint64_t)));
+    if(!o.buffer || !o.pages || !o.buffer->getBytesNoCopy() ||
+       o.buffer->getLength()!=bytes)return false;
+    // Preflight every physical page before the first PTE.
+    for(uint32_t i=0;i<x.geometry.pages;++i) {
+        IOByteCount span=0;
+        const auto physical=o.buffer->getPhysicalSegment(
+            uint64_t(i)*4096,&span,kIOMemoryMapperNone);
+        if(!Display13FBGTT::physicalRange(physical,span,4096)) {
+            o.firstBadPage=i;return false;
+        }
+        o.pages[i]=physical;
+    }
+    o.firstPhysical=o.pages[0];
+    o.lastPhysical=o.pages[x.geometry.pages-1];
+    // Pattern fill + flush + readback (as stage63a initialize).
+    const auto address=reinterpret_cast<uintptr_t>(
+        o.buffer->getBytesNoCopy());
+    auto words=reinterpret_cast<volatile uint64_t *>(address);
+    const uint64_t count=bytes/8;
+    for(uint64_t i=0;i<count;++i)
+        words[i]=XELP::DSI::NativeBacking::patternWord(i*8);
+    for(uint64_t offset=0;offset<bytes;offset+=64)
+        asm volatile("clflush (%0)"::
+            "r"(address+offset):"memory");
+    asm volatile("mfence":::"memory");
+    uint64_t checksum=0;uint32_t mismatches=0;
+    for(uint64_t i=0;i<count;++i) {
+        const uint64_t value=words[i];
+        checksum+=value;
+        if(value!=XELP::DSI::NativeBacking::patternWord(i*8) &&
+           mismatches<UINT32_MAX)++mismatches;
+    }
+    o.checksum=checksum;o.mismatches=mismatches;
+    o.patternVerified=!mismatches &&
+        checksum==XELP::DSI::NativeBacking::
+            patternChecksum(bytes);
+    if(!o.patternVerified)return false;
+    // Install PTEs through the fork GTT map (auxiliary/SysMem
+    // mechanism); each write is read back. A possibly
+    // delivered PTE pins the backing until discard proves
+    // every entry targets the scratch page.
+    Display13FBGTTIO io {display13FBGTT.map};
+    for(uint32_t i=0;i<x.geometry.pages;++i) {
+        const auto reg=static_cast<uint32_t>(
+            0x800000+((x.segmentBase+uint64_t(i)*4096)>>9));
+        const auto expected=Display13FBGTT::pte(o.pages[i],0);
+        o.mustRetain=true;
+        io.writePTE(reg,expected);++o.pteWritten;
+        if(io.readPTE(reg)!=expected) {
+            o.firstBadPage=i;return false;
+        }
+        ++o.pteVerified;
+    }
+    (void)controller;
+    return o.pteVerified==x.geometry.pages;
+}
+
+// Discard: every PTE back to the scratch page (verified),
+// then unregister and prove the segment recyclable. The
+// buffer is released only after scratch proof; on failure it
+// stays pinned and the table entry stays active.
+static bool g23OwnDiscard(G23Context &x,uint64_t *r) {
+    auto &o=x.own;
+    auto &c=display13FBPower;
+    if(!o.registered)return false;
+    Display13FBGTTIO io {display13FBGTT.map};
+    bool scratchOk=true;
+    if(o.mustRetain) {
+        for(uint32_t i=0;i<x.geometry.pages;++i) {
+            const auto reg=static_cast<uint32_t>(0x800000+
+                ((x.segmentBase+uint64_t(i)*4096)>>9));
+            io.writePTE(reg,x.scratchPTE);
+            ++x.discardWritten;
+            if(io.readPTE(reg)!=x.scratchPTE) {
+                scratchOk=false;break;
+            }
+            ++x.discardVerified;
+        }
+        scratchOk=scratchOk &&
+            x.discardVerified==x.geometry.pages;
+    }
+    bool unregistered=false,canRegister=false,tableEmpty=false;
+    if(scratchOk) {
+        IOLockLock(c.lock);
+        unregistered=dsiOwnGGTTTable.unregisterSegment(
+            o.generation,x.segmentBase,x.geometry.bytes);
+        canRegister=unregistered &&
+            dsiOwnGGTTTable.canRegister(x.segmentBase,
+                x.geometry.bytes);
+        tableEmpty=dsiOwnGGTTTable.activeCount()==0;
+        IOLockUnlock(c.lock);
+    }
+    r[460]=uint64_t(unregistered) |
+        (uint64_t(canRegister)<<1) |
+        (uint64_t(tableEmpty)<<2) |
+        (uint64_t(scratchOk)<<3);
+    if(scratchOk && unregistered) {
+        o.registered=false;o.mustRetain=false;
+        OSSafeReleaseNULL(o.buffer);
+        if(o.pages) {
+            IOFree(o.pages,
+                size_t(x.geometry.pages)*sizeof(uint64_t));
+            o.pages=nullptr;
+        }
+        return canRegister;
+    }
+    return false;
+}
+
 __attribute__((noinline)) void XE::dsiGateG23Backing(
         IOService *that) {
     using namespace XELP::DSI::Gate;
@@ -4402,7 +4554,8 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     auto &c=display13FBPower;
     uint64_t *r=dsiG23Receipt;
     for(unsigned i=0;i<G23Words;++i)r[i]=0;
-    r[0]=1;r[3]=UINT32_MAX;
+    r[0]=G23Version;r[3]=UINT32_MAX;
+    r[469]=g23CollectNextSeq();
     __atomic_store_n(&g20Window.backingPermit,0U,
         __ATOMIC_RELAXED);
     uint32_t verdict=G23NotRun,reason=G23None;
@@ -4546,53 +4699,98 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             alloc.primary);
         const uint32_t cursorRaw=Display13DBUF::hardwareRaw(
             c.dbuf,0,alloc.cursor);
-        // Backing admission, mirroring prepareDSINativeBacking
-        // ready conditions one by one.
+        // Fork-owned backing admission. The donor owner is
+        // collected as evidence only; nothing below requires
+        // it (it cannot exist pre-veto).
         auto owner=reinterpret_cast<IOService *>(
             display13FBExpectedOwner(that));
-        x.reserve=__atomic_load_n(
-            &display13FBGTT.sharedPoolPrefix,__ATOMIC_ACQUIRE);
-        auto machine=owner &&
-            owner->getMetaClass()->getClassSize()>=0x1500 ?
-            Display13FBMemory::field<OSObject *>(owner,0x378) :
-            nullptr;
-        x.tileMode=owner ?
+        const uint32_t donorTileMode=owner ?
             Display13FBMemory::field<uint32_t>(owner,0x1470) : 0;
+        const uint32_t donorReserve=owner ?
+            Display13FBMemory::field<uint32_t>(owner,0x13C0) : 0;
+        x.tileMode=3;
         x.fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
-        const bool ownerBinding=owner && machine &&
-            machine->metaCast("IGAccelDisplayMachine") &&
-            machine->getMetaClass()->getClassSize()>=0x130 &&
-            Display13FBMemory::field<IOService *>(machine,0x128)==
-                owner &&
-            adlnSharedBinding(that,owner);
-        const bool reserveOk=x.reserve && owner &&
-            x.reserve==Display13FBMemory::field<uint32_t>(
-                owner,0x13C0);
+        x.geometry=dsiProfile.valid() ?
+            XELP::DSI::OwnBacking::geometry(
+                dsiProfile.mode.width,dsiProfile.mode.height,3) :
+            XELP::DSI::OwnBacking::Geometry {};
+        const bool requestOk=x.geometry.valid;
+        const uint64_t expectedBytes=x.geometry.bytes;
+        const bool geometryOk=requestOk &&
+            x.geometry.columns==80 && x.geometry.rows==50 &&
+            x.geometry.pitch==10240 &&
+            expectedBytes==16384000 &&
+            x.geometry.pages==4000;
+        const auto layout=Display13FBMemory::poolLayout(that,
+            that->getMetaClass()->getClassSize(),0x10000000);
+        const auto plan=Display13FBMemory::sharedReservation(
+            layout,0x10000000,adlnFixedSysMemEnabled);
+        x.windowBase=layout.valid ? layout.slots[1].base : 0;
+        x.windowBytes=layout.valid ? layout.slots[1].bytes : 0;
+        x.fixedPoolEnd=layout.valid ? layout.fixedPoolEnd : 0;
+        x.nativePrefix=layout.valid ? layout.nativePrefix : 0;
+        x.plannedPrefix=plan.valid ? plan.reservedPrefix : 0;
+        x.segmentBase=x.windowBase;
+        const bool segmentOk=layout.valid && plan.valid &&
+            adlnFixedSysMemEnabled &&
+            XELP::DSI::OwnBacking::segmentAdmissible(
+                x.segmentBase,expectedBytes,x.windowBase,
+                x.windowBytes,x.fixedPoolEnd,0x10000000) &&
+            dsiOwnGGTTTable.canRegister(x.segmentBase,
+                expectedBytes);
+        const bool reserveOk=segmentOk &&
+            x.segmentBase+expectedBytes<=x.plannedPrefix;
         const auto pool=Display13FBMemory::pool(that);
+        const auto slot1=layout.valid ? layout.slots[1] :
+            Display13FBMemory::Pool {};
         const bool sysMemOk=adlnSysMemOwner(that,pool);
         const bool slotOk=
             Display13FBMemory::allocatedSlot(that,fb)==0;
         const bool inspectOk=
             display13FBInspectMemory(fb,true,0,false).status==
                 Display13FBMemory::Status::Complete;
-        const bool requestOk=dsiProfile.valid() &&
-            XELP::DSI::NativeBacking::request(dsiProfile,
-                x.tileMode,x.request);
-        const uint64_t expectedBytes=requestOk ?
-            uint64_t(x.request.columns)*x.request.rows*4096 : 0;
-        const bool geometryOk=requestOk &&
-            x.request.columns==80 && x.request.rows==50 &&
-            x.request.kind==1 && !x.request.flags &&
-            expectedBytes==16384000;
+        const bool slot1Empty=layout.valid &&
+            Display13FBSysMem::window(layout,1) &&
+            !slot1.state && !slot1.descriptor &&
+            !adlnSysMemClaim(that,1) &&
+            !display13FBSysMem.slot[1].buffer;
         const bool poolOk=pool.state==1 && !pool.descriptor &&
-            pool.bytes && !(pool.bytes&4095) &&
-            uint64_t(pool.base)+pool.bytes<=x.reserve;
+            pool.bytes && !(pool.bytes&4095) && slot1Empty;
+        // Scratch page for discard (same source as SysMem
+        // remove): descriptor at controller+0xCB8, physical
+        // at +0xCC8, raw CPU pointer at +0xCC0.
+        auto scratch=OSDynamicCast(IOBufferMemoryDescriptor,
+            Display13FBMemory::field<OSObject *>(that,0xCB8));
+        uint64_t scratchPTE=0;
+        bool scratchOk=scratch && scratch->getLength()>=4096 &&
+            reinterpret_cast<uintptr_t>(
+                scratch->getBytesNoCopy())==
+                Display13FBMemory::field<uintptr_t>(that,0xCC0);
+        if(scratchOk) {
+            IOByteCount span=0;
+            const auto physical=scratch->getPhysicalSegment(
+                0,&span,kIOMemoryMapperNone);
+            scratchPTE=Display13FBGTT::pte(physical,0);
+            scratchOk=span>=4096 &&
+                physical==Display13FBMemory::field<uint64_t>(
+                    that,0xCC8) &&
+                Display13FBSysMem::scratch(scratchPTE);
+        }
+        x.scratchPTE=scratchOk ? scratchPTE : 0;
+        const bool gttOk=display13FBGTTHooksReady &&
+            display13FBGTT.controller==that &&
+            display13FBGTT.initialized &&
+            !display13FBGTT.faulted &&
+            !display13FBSysMem.faulted && display13FBGTT.map &&
+            display13FBGTT.map->getLength()==0x1000000 &&
+            display13FBGTT.map->getVirtualAddress();
         const bool pendingEmpty=
             !__atomic_load_n(&dsiPendingBacking.framebuffer,
                 __ATOMIC_ACQUIRE) &&
             !dsiPendingBacking.armed &&
             !dsiPendingBacking.allocating &&
-            !dsiPendingBacking.freeing;
+            !dsiPendingBacking.freeing &&
+            dsiOwnGGTTTable.activeCount()==0;
         const bool dbufStateOk=c.dbuf.begun &&
             !c.dbuf.faulted && !c.dbuf.updating &&
             c.dbuf.selected==1;
@@ -4620,6 +4818,18 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             x.t0.v[snapshotIndex(0x701AC)]==x.surface &&
             (x.t0.v[snapshotIndex(0x70180)]&
              Display13WM::Enabled)!=0;
+        // Writer admission: no foreign writer. Writers equal
+        // to this thread's own nesting (experiment entered
+        // from inside a transaction body) are admitted and
+        // recorded as such; a foreign/leaked writer fails.
+        const uint32_t writersTotal=c.dsiNativeWriters;
+        const uint32_t ownDepth=dsiWriterOwnDepthLocked();
+        const auto writerCase=
+            XELP::DSI::OwnBacking::writerCase(writersTotal,
+                ownDepth);
+        const bool writersOk=
+            XELP::DSI::OwnBacking::writerAdmitted(
+                writersTotal,ownDepth);
         uint32_t mask=0;
         if(identity==0x3F)mask|=G23T0Identity;
         if(powered)mask|=G23T0Powered;
@@ -4627,17 +4837,16 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         if(!queueCount)mask|=G23T0QueueEmpty;
         if(!g20FaultBitmap())mask|=G23T0NoFaults;
         if(surfaceLive)mask|=G23T0SurfaceLive;
-        if(dsiBackingHooksReady && orgDSIBacking[0] &&
-           orgDSIBacking[1])mask|=G23T0BackingHooks;
+        if(gttOk && scratchOk)mask|=G23T0BackingHooks;
         if(requestOk)mask|=G23T0ProfileRequest;
-        if(x.tileMode==3)mask|=G23T0TileMode3;
-        if(ownerBinding)mask|=G23T0OwnerBinding;
+        if(geometryOk)mask|=G23T0TileMode3;
+        if(segmentOk)mask|=G23T0OwnerBinding;
         if(reserveOk)mask|=G23T0Reserve;
         if(sysMemOk)mask|=G23T0SysMemOwner;
         if(slotOk)mask|=G23T0AllocatedSlot0;
         if(inspectOk)mask|=G23T0InspectMemory;
         if(pendingEmpty)mask|=G23T0PendingEmpty;
-        if(!c.dsiNativeWriters)mask|=G23T0NativeWritersZero;
+        if(writersOk)mask|=G23T0NativeWritersZero;
         if(dsiResourcesReady)mask|=G23T0ResourcesReady;
         if(!dsiStopAttempted)mask|=G23T0StopNotAttempted;
         if(dsiModeTarget(fb))mask|=G23T0ModeTarget;
@@ -4648,8 +4857,7 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         if(!Display13FBMemory::field<uintptr_t>(fb,0x4348))
             mask|=G23T0FBBackingNull;
         if(poolOk)mask|=G23T0PoolState;
-        if(ownerBinding && pendingEmpty &&
-           adlnSharedBinding(that,owner))
+        if(scratchOk && segmentOk)
             mask|=G23T0DiscardAdmission;
         if(geometryOk)mask|=G23T0RequestGeometry;
         if(dsiCacheHooksReady)mask|=G23T0CacheHooks;
@@ -4676,24 +4884,25 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             (uint64_t(x.ipcOriginal)<<32);
         r[10]=uint64_t(wells)|(uint64_t(x.poweredMask)<<32);
         r[13]=g20FaultBitmap();
-        r[16]=uint64_t(x.request.columns) |
-            (uint64_t(x.request.rows)<<32);
-        r[17]=uint64_t(x.request.kind) |
-            (uint64_t(x.request.flags)<<32);
-        r[18]=x.reserve;
+        r[16]=uint64_t(x.geometry.columns) |
+            (uint64_t(x.geometry.rows)<<32);
+        r[17]=uint64_t(1);
+        r[18]=x.segmentBase;
         r[19]=uint64_t(x.fbIndex)|(uint64_t(x.tileMode)<<32);
         r[20]=expectedBytes;
         r[31]=XELP::DSI::NativeBacking::PatternBase;
-        r[36]=uint64_t(owner!=nullptr) |
-            (uint64_t(machine!=nullptr)<<1) |
-            (uint64_t(ownerBinding)<<2) |
+        r[36]=uint64_t(gttOk) |
+            (uint64_t(scratchOk)<<1) |
+            (uint64_t(segmentOk)<<2) |
             (uint64_t(reserveOk)<<3) |
             (uint64_t(sysMemOk)<<4) |
             (uint64_t(slotOk)<<5) |
             (uint64_t(inspectOk)<<6) |
-            (uint64_t(poolOk)<<7);
-        r[68]=uint64_t(pool.state) |
-            (uint64_t(pool.descriptor!=0)<<8) |
+            (uint64_t(poolOk)<<7) |
+            (uint64_t(slot1Empty)<<8) |
+            (uint64_t(owner!=nullptr)<<9);
+        r[68]=uint64_t(slot1.state) |
+            (uint64_t(slot1.descriptor!=0)<<8) |
             (uint64_t(Display13FBMemory::field<uint8_t>(
                 that,0xDF4))<<16) |
             (uint64_t(Display13FBMemory::field<uint8_t>(
@@ -4710,7 +4919,7 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             (uint64_t(powered)<<8) |
             (uint64_t(surfaceLive)<<9) |
             (uint64_t(planeObject)<<10) |
-            (uint64_t(ownerBinding)<<11) |
+            (uint64_t(segmentOk)<<11) |
             (uint64_t(reserveOk)<<12) |
             (uint64_t(sysMemOk)<<13) |
             (uint64_t(slotOk)<<14) |
@@ -4723,35 +4932,75 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             (uint64_t(requestOk)<<21);
         r[80]=uint64_t(x.inheritedPrimaryRaw) |
             (uint64_t(x.inheritedCursorRaw)<<32);
-        r[83]=uint64_t(uint64_t(x.request.columns)*
-                x.request.rows) |
-            (uint64_t(x.request.columns*128)<<32);
+        r[83]=uint64_t(x.geometry.pages) |
+            (uint64_t(x.geometry.pitch)<<32);
         r[84]=uint64_t(!Display13FBMemory::field<uintptr_t>(
                 fb,0x4348)) |
             (uint64_t(Display13FBMemory::allocatedSlot(
                 that,fb)&0xFF)<<8) |
             (uint64_t(pool.state&0xFF)<<16);
         r[87]=g22DbufStateWord(c.dbuf);
-        r[90]=uint64_t(owner ?
-                Display13FBMemory::field<uint32_t>(owner,0x13C0) :
-                0) |
-            (uint64_t(x.tileMode)<<32);
-        r[91]=uint64_t(machine!=nullptr) |
-            (uint64_t(ownerBinding)<<1);
+        r[90]=uint64_t(donorReserve) |
+            (uint64_t(donorTileMode)<<32);
+        r[91]=uint64_t(owner!=nullptr);
         r[92]=uint64_t(sysMemOk) |
             (uint64_t(poolOk)<<1) | (uint64_t(slotOk)<<2);
-        r[93]=uint64_t(dsiBackingHooksReady) |
+        r[93]=uint64_t(gttOk) |
             (uint64_t(display13FBWatermarkHooksReady)<<8) |
             (uint64_t(c.engineEnabled)<<16) |
-            (uint64_t(orgDSIBacking[0]!=0)<<24) |
-            (uint64_t(orgDSIBacking[1]!=0)<<32);
+            (uint64_t(scratchOk)<<24) |
+            (uint64_t(adlnFixedSysMemEnabled)<<32);
         r[94]=uint64_t(dsiResourcesReady) |
             (uint64_t(dsiStopAttempted)<<8) |
-            (uint64_t(c.dsiNativeWriters&0xFF)<<16) |
+            (uint64_t(writersTotal&0xFF)<<16) |
             (uint64_t(dsiModeTarget(fb))<<24) |
             (uint64_t(dsiModeCoherent(fb))<<32);
         r[95]=uint64_t(2048) |
             (uint64_t(x.t0.v[snapshotIndex(0x70180)])<<32);
+        // Collection: writer source + transaction counts.
+        const auto &wt=dsiWriterTrack;
+        r[444]=uint64_t(writersTotal&0xFF) |
+            (uint64_t(ownDepth&0xFF)<<8) |
+            (uint64_t((writersTotal>ownDepth ?
+                writersTotal-ownDepth : 0)&0xFF)<<16) |
+            (uint64_t(wt.active[0]&0xFF)<<24) |
+            (uint64_t(wt.active[1]&0xFF)<<32) |
+            (uint64_t(wt.active[2]&0xFF)<<40) |
+            (uint64_t(wt.active[3]&0xFF)<<48);
+        r[445]=uint64_t(wt.entered[0]) |
+            (uint64_t(wt.entered[1])<<16) |
+            (uint64_t(wt.entered[2])<<32) |
+            (uint64_t(wt.entered[3])<<48);
+        r[446]=uint64_t(wt.exited[0]) |
+            (uint64_t(wt.exited[1])<<16) |
+            (uint64_t(wt.exited[2])<<32) |
+            (uint64_t(wt.exited[3])<<48);
+        r[447]=__atomic_load_n(&dsiGateCounters[8],
+            __ATOMIC_RELAXED);
+        r[448]=__atomic_load_n(&dsiGateCounters[9],
+            __ATOMIC_RELAXED);
+        r[449]=uint64_t(static_cast<uint32_t>(writerCase)) |
+            (uint64_t(wt.lastKind&0xFF)<<8) |
+            (uint64_t(ownDepth!=0)<<16);
+        r[450]=wt.lastCaller;
+        r[451]=x.segmentBase;
+        r[452]=expectedBytes |
+            (uint64_t(x.geometry.pages)<<32);
+        r[453]=x.windowBase;
+        r[454]=x.windowBytes|(x.fixedPoolEnd<<32);
+        r[455]=uint64_t(x.nativePrefix) |
+            (uint64_t(x.plannedPrefix)<<32);
+        r[461]=x.scratchPTE;
+        r[464]=XELP::DSI::NativeBacking::patternChecksum(
+            expectedBytes);
+        r[465]=uint64_t(owner!=nullptr) |
+            (uint64_t(donorTileMode&0xFF)<<8) |
+            (uint64_t(donorReserve)<<32);
+        r[466]=uint64_t(slot1.state) |
+            (uint64_t(slot1.base)<<32);
+        r[467]=uint64_t(sysMemOk) |
+            (uint64_t(adlnFixedSysMemEnabled)<<8) |
+            (uint64_t(adlnSysMemClaim(that,1)!=nullptr)<<16);
         g20PackSnapshot(&r[G23SnapshotBase],x.t0);
         g21PackSecondary(&r[G23SecondaryBase],x.secT0);
         t0Ok=mask==G23T0RequiredMask;
@@ -4773,8 +5022,8 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     if(!t0Ok) {fb->release();finish();return;}
     const uintptr_t base=c.map->getVirtualAddress();
     // Alloc window: empty allowed list. The FB mutex is held
-    // across alloc+discard (prepare/discard serialization);
-    // c.lock is never held across allocscanmem/freescanmem.
+    // across alloc+discard; c.lock is never held across
+    // descriptor allocation or PTE installation.
     IORecursiveLockLock(mutex);
     const uint32_t queueBefore=
         Display13FBMemory::field<uint32_t>(x.path,0x35F0);
@@ -4785,16 +5034,13 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         __ATOMIC_RELAXED);
     g20Window.backingFb=reinterpret_cast<uintptr_t>(fb);
     g20Window.backingPermitIssued=1;
-    __atomic_store_n(&g20Window.backingPermit,1U,
-        __ATOMIC_RELAXED);
+    g20Window.backingPermitConsumed=1;
     allocAttempted=true;
     __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
     const uint64_t allocStart=nowUs();
-    const bool prepared=prepareDSINativeBacking(fb);
+    const bool prepared=g23OwnAlloc(that,x);
     const uint64_t allocDuration=nowUs()-allocStart;
     __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
-    __atomic_store_n(&g20Window.backingPermit,0U,
-        __ATOMIC_RELAXED);
     for(unsigned s=0;s<2;++s)
         x.ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
             __ATOMIC_RELAXED)-x.ledgerBefore[s];
@@ -4810,8 +5056,8 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         !g20Window.blocked && !allocPcodeTruncated &&
         !x.ledgerDelta[0] && !x.ledgerDelta[1];
     // After-alloc state and snapshots.
-    auto &o=dsiPendingBacking;
-    const bool pending=dsiPendingTarget(fb);
+    auto &o=x.own;
+    const bool pending=o.registered;
     uint32_t queueAfterAlloc=UINT32_MAX;
     IOLockLock(c.lock);
     queueAfterAlloc=
@@ -4828,62 +5074,60 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         (uint64_t(x.alloc.v[snapshotIndex(0x7017C)])<<32);
     r[40]=uint64_t(x.t0.frame) |
         (uint64_t(x.alloc.frame)<<32);
-    if(pending && o.record) {
-        const auto &rec=*o.record;
-        r[21]=uint64_t(rec.refs)|(uint64_t(rec.kind)<<32);
-        r[22]=uint64_t(rec.flags)|(uint64_t(rec.pitch)<<32);
-        r[23]=rec.gpu;
-        r[24]=uint64_t(rec.bytes)|(uint64_t(rec.columns)<<32);
-        r[25]=uint64_t(static_cast<uint32_t>(o.proof.status)) |
-            (o.proof.verifiedPages<<32);
-        r[26]=o.proof.bytes;
-        r[27]=o.proof.gpu;
-        r[28]=uint64_t(o.proof.pitch) |
-            (uint64_t(o.proof.refs)<<32);
-        r[29]=o.patternChecksum;
-        r[30]=o.patternMismatches;
-        r[34]=o.nativeResult;
-        r[37]=uint64_t(o.pipe!=nullptr) |
-            (uint64_t(o.pinnedMap!=nullptr)<<1) |
-            (uint64_t(o.pinnedMemory!=nullptr)<<2) |
-            (uint64_t(o.pipe && Display13FBMemory::
-                field<uintptr_t>(o.pipe,0x1298)==rec.memory)<<3) |
-            (uint64_t(o.pipe && Display13FBMemory::
-                field<uintptr_t>(o.pipe,0x12A0)==rec.map)<<4) |
-            (uint64_t(o.pipe && !Display13FBMemory::
-                field<uintptr_t>(o.pipe,0x12A8))<<5) |
-            (uint64_t(!o.armed)<<6) |
-            (uint64_t(!o.published)<<7) |
-            (uint64_t(o.allocOnly)<<8);
-        r[38]=o.descriptorLength;
-        r[39]=o.mapLength;
+    if(pending) {
+        r[21]=uint64_t(1)|(uint64_t(1)<<32);
+        r[22]=uint64_t(x.geometry.pitch)<<32;
+        r[23]=x.segmentBase;
+        r[24]=x.geometry.bytes |
+            (uint64_t(x.geometry.columns)<<32);
+        r[25]=uint64_t(prepared ? 1 : 0) |
+            (uint64_t(o.pteVerified)<<32);
+        r[26]=x.geometry.bytes;
+        r[27]=x.segmentBase;
+        r[28]=uint64_t(x.geometry.pitch)|(uint64_t(1)<<32);
+        r[29]=o.checksum;
+        r[30]=o.mismatches;
+        r[34]=prepared ? 0 : 1;
+        r[37]=uint64_t(o.registered) |
+            (uint64_t(o.patternVerified)<<1) |
+            (uint64_t(o.pteVerified==x.geometry.pages)<<2) |
+            (uint64_t(o.mustRetain)<<3);
+        r[38]=o.buffer ? o.buffer->getLength() : 0;
+        r[39]=r[38];
+        r[456]=uint64_t(o.generation) |
+            (uint64_t(x.activeAfterAlloc)<<32);
+        r[457]=uint64_t(o.pteWritten) |
+            (uint64_t(o.pteVerified)<<32);
+        r[458]=uint64_t(o.firstBadPage);
+        r[462]=o.firstPhysical;
+        r[463]=o.lastPhysical;
     }
     const uint64_t allocDiff=diffMask(x.t0,x.alloc);
     secondaryDiffMask(x.secT0,x.secAlloc,x.secDiff);
     r[61]=allocDiff;r[63]=x.secDiff[0];r[64]=x.secDiff[1];
-    r[35]=uint64_t(dsiBackingStage) |
-        (uint64_t(o.allocated)<<8) |
-        (uint64_t(o.initialized)<<16) |
+    r[35]=uint64_t(prepared ? 6 : 5) |
+        (uint64_t(pending)<<8) |
+        (uint64_t(o.patternVerified)<<16) |
         (uint64_t(o.patternVerified)<<48);
-    const bool allocOk=prepared && pending && o.allocated &&
-        o.initialized && o.patternVerified && !o.armed &&
-        !o.published && allocWindowOk && !allocDiff &&
-        !x.secDiff[0] && !x.secDiff[1] && !queueAfterAlloc &&
-        g20Window.backingPermitConsumed==1;
-    // Discard once if a pending backing exists, in its own
-    // empty-list window. A never-pending prepare failure has
-    // nothing to free.
+    const bool allocOk=prepared && pending &&
+        o.patternVerified && allocWindowOk && !allocDiff &&
+        !x.secDiff[0] && !x.secDiff[1] && !queueAfterAlloc;
+    // Discard once if a segment is held, in its own
+    // empty-list window.
     bool discardOk=false;
     if(pending) {
         discardAttempted=true;
         g21WindowReset(x.list,0,x.surface,false);
+        g20Window.backingFb=reinterpret_cast<uintptr_t>(fb);
+        g20Window.backingPermitIssued=1;
+        g20Window.backingPermitConsumed=1;
         x.ledgerBefore[0]=__atomic_load_n(&g20Ledger.count[0],
             __ATOMIC_RELAXED);
         x.ledgerBefore[1]=__atomic_load_n(&g20Ledger.count[1],
             __ATOMIC_RELAXED);
         __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
         const uint64_t discardStart=nowUs();
-        discardOk=discardDSINativeBacking(fb);
+        discardOk=g23OwnDiscard(x,r);
         const uint64_t discardDuration=nowUs()-discardStart;
         __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
         for(unsigned s=0;s<2;++s)
@@ -4902,9 +5146,12 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
         discardOk=discardOk && !g20Window.allowedSeen &&
             !g20Window.blocked && !discardPcodeTruncated &&
             !x.ledgerDelta[0] && !x.ledgerDelta[1];
-        r[34]|=uint64_t(o.nativeResult)<<32;
+        r[34]|=uint64_t(discardOk ? 0 : 1)<<32;
+        r[458]|=uint64_t(x.discardVerified)<<32;
+        r[459]=uint64_t(x.discardWritten) |
+            (uint64_t(x.discardVerified)<<32);
     }
-    const bool pendingAfter=dsiPendingTarget(fb);
+    const bool pendingAfter=o.registered;
     // Bounded frame-advance proof that GOP scanout stayed
     // alive across alloc+discard.
     uint32_t frameEnd=x.alloc.frame;
@@ -4919,8 +5166,7 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     const uint32_t queueAfterDiscard=
         Display13FBMemory::field<uint32_t>(x.path,0x35F0);
     r[89]=g22DbufStateWord(c.dbuf);
-    r[67]=__atomic_load_n(&display13FBGTT.sharedPoolPrefix,
-        __ATOMIC_ACQUIRE);
+    r[67]=x.segmentBase;
     g20Snapshot(base,x.disc);
     g21Secondary(base,x.poweredMask,x.secDisc);
     IOLockUnlock(c.lock);
@@ -4950,8 +5196,7 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     secondaryDiffMask(x.secT0,x.secDisc,x.secDiff);
     r[62]=discardDiff;r[65]=x.secDiff[0];r[66]=x.secDiff[1];
     const bool observeOk=frameDelta>=2 && !discardDiff &&
-        !x.secDiff[0] && !x.secDiff[1] && !queueAfterDiscard &&
-        r[67]==x.reserve;
+        !x.secDiff[0] && !x.secDiff[1] && !queueAfterDiscard;
     if(allocOk && discardOk && observeOk && !pendingAfter) {
         verdict=G23Complete;reason=G23None;
     } else if(!allocOk) {
@@ -4959,8 +5204,10 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             G23AllocFailedDiscarded :
             G23AllocFailedDiscardFailed;
         reason=!allocWindowOk ? G23Window :
-            o.allocated && !o.patternVerified ? G23Pattern :
-            o.allocated ? G23Validate : G23Alloc;
+            o.pteWritten && o.pteVerified!=x.geometry.pages ?
+                G23Validate :
+            pending && !o.patternVerified ? G23Pattern :
+            G23Alloc;
     } else if(!discardOk || pendingAfter) {
         verdict=G23DiscardFailed;reason=G23Discard;
     } else {
@@ -5029,12 +5276,18 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
     // takes FB mutex -> owner lock itself and cannot change
     // accepted or the veto below.
     if(veto)dsiGateCapturePreVetoWM(that);
-    // G23/stage63a: backing allocate/validate/pattern/
+    // G23b/stage63a2: fork-owned backing allocate/pattern/
     // discard, still pre-veto and below Accepted. The G22
     // program does not run this round; the result cannot
     // change accepted or the veto below.
     if(veto)dsiGateG23Backing(that);
     if(veto) {
+        // G23b collection: sequence number of the veto mask
+        // being applied, compared against register attempts.
+        __atomic_store_n(&g23Collect.vetoSeq,
+            g23CollectNextSeq(),__ATOMIC_RELEASE);
+        __atomic_fetch_or(&g23Collect.captured,4U,
+            __ATOMIC_RELEASE);
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(irqEnabled)wrapDisplay13FBDisableIRQ(that);
         if(power.lock) {
