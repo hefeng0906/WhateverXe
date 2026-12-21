@@ -2283,6 +2283,15 @@ struct G21Context {
     Display13WM::Writeback::Snapshot t0,prog,rest;
     Display13WM::Writeback::SecondarySnapshot secT0,secProg,
         secRest;
+    // Phase scratch in member storage, not on the boot stack
+    // (CI boot_stack_limits: frame budget 2048 bytes).
+    Display13WM::Writeback::AllowedWrite list[
+        Display13WM::Writeback::WindowListMax] {};
+    Display13WM::Program program;
+    Display13WM::Latch latch;
+    uint64_t ledgerBefore[2] {},ledgerDelta[2] {};
+    uint64_t secDiff[2] {};
+    Display13WM::Writeback::T0Inputs t0in;
 };
 static_assert(sizeof(G21Context)<=640*sizeof(uint64_t),
     "G21 context exceeds member storage");
@@ -2638,7 +2647,7 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
                 Display13FBMemory::field<void *>(c.access,0),0x130)==
                 adlnWMWrite32;
         const bool wBound=adlnWriterMappingBound();
-        T0Inputs in;
+        auto &in=x.t0in;in={};
         in.identity=true;
         in.powered=powered;
         in.engine=c.engineEnabled;
@@ -2764,18 +2773,18 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     IOLockUnlock(c.lock);
     IORecursiveLockUnlock(mutex);
     // Program window: exact allowed list, both permits.
-    AllowedWrite list[WindowListMax] {};
     unsigned count=0;
     if(x.ipcOriginal!=x.wantedIPC)
-        list[count++]={0x45004,x.wantedIPC};
+        x.list[count++]={0x45004,x.wantedIPC};
     for(unsigned i=0;i<9;++i)
-        list[count++]={g21WMRegisters[i],x.expected[i]};
-    list[count++]={0x7019C,x.surface};
+        x.list[count++]={g21WMRegisters[i],x.expected[i]};
+    x.list[count++]={0x7019C,x.surface};
     const unsigned programCount=count;
-    g21WindowReset(list,count,x.surface,false);
-    const uint64_t ledgerBefore[2]={
-        __atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED),
-        __atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED)};
+    g21WindowReset(x.list,count,x.surface,false);
+    x.ledgerBefore[0]=__atomic_load_n(&g20Ledger.count[0],
+        __ATOMIC_RELAXED);
+    x.ledgerBefore[1]=__atomic_load_n(&g20Ledger.count[1],
+        __ATOMIC_RELAXED);
     g20Window.programPermitIssued=1;
     __atomic_store_n(&g20Window.programPermit,1U,
         __ATOMIC_RELAXED);
@@ -2792,27 +2801,24 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
     __atomic_store_n(&g20Window.programPermit,0U,
         __ATOMIC_RELAXED);
-    uint64_t ledgerDelta[2];
     for(unsigned s=0;s<2;++s)
-        ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
-            __ATOMIC_RELAXED)-ledgerBefore[s];
+        x.ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
+            __ATOMIC_RELAXED)-x.ledgerBefore[s];
     const bool programPcodeTruncated=g20Window.pcodeStage!=0;
     g21WindowReceipt(r,43,G21WindowBase);
-    r[55]=uint64_t(ledgerDelta[0])|(ledgerDelta[1]<<32);
+    r[55]=uint64_t(x.ledgerDelta[0])|(x.ledgerDelta[1]<<32);
     r[57]=uint64_t(g20Window.programPermitIssued) |
         (uint64_t(g20Window.programPermitConsumed)<<8) |
         (uint64_t(g20Window.armPermitIssued)<<16) |
         (uint64_t(g20Window.armPermitConsumed)<<24) |
         (uint64_t(g20Window.permitRejectMask)<<32);
     // After-program state and snapshots.
-    Display13WM::Program program;
-    Display13WM::Latch latch;
     uint32_t queueAfterProgram=UINT32_MAX,wmPendingAfter=0;
     uint32_t faultAfterProgram=0;
     IORecursiveLockLock(mutex);
     IOLockLock(c.lock);
-    program=c.pipe[0].wmProgram[0];
-    latch=c.pipe[0].wmLatch;
+    x.program=c.pipe[0].wmProgram[0];
+    x.latch=c.pipe[0].wmLatch;
     wmPendingAfter=c.pipe[0].wmPending;
     faultAfterProgram=g20FaultBitmap();
     r[71]=c.pipe[0].watermarkClockHz;
@@ -2822,29 +2828,29 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     g21Secondary(base,x.poweredMask,x.secProg);
     IOLockUnlock(c.lock);
     IORecursiveLockUnlock(mutex);
-    r[30]=uint64_t(static_cast<uint32_t>(program.status)) |
-        (uint64_t(program.writes)<<8) |
-        (uint64_t(program.readbacks)<<16) |
+    r[30]=uint64_t(static_cast<uint32_t>(x.program.status)) |
+        (uint64_t(x.program.writes)<<8) |
+        (uint64_t(x.program.readbacks)<<16) |
         (uint64_t(queueAfterProgram==0)<<24) |
         (uint64_t(queueAfterProgram)<<32);
-    r[31]=uint64_t(program.lastReg) |
-        (uint64_t(program.expected)<<32);
-    r[32]=uint64_t(program.observed) |
+    r[31]=uint64_t(x.program.lastReg) |
+        (uint64_t(x.program.expected)<<32);
+    r[32]=uint64_t(x.program.observed) |
         (uint64_t(x.surface)<<32);
-    r[33]=uint64_t(static_cast<uint32_t>(latch.status)) |
-        (uint64_t(static_cast<uint32_t>(latch.check))<<8) |
-        (uint64_t(latch.clockDonorFits)<<16) |
-        (uint64_t(latch.clockInherited)<<24) |
-        (uint64_t(latch.clockFitsPass)<<32);
-    r[34]=uint64_t(latch.frameBefore) |
-        (uint64_t(latch.frameAfter)<<32);
-    r[35]=uint64_t(latch.waitUs)|(uint64_t(latch.budgetUs)<<32);
-    r[36]=uint64_t(latch.lastReg)|(uint64_t(latch.expected)<<32);
-    r[37]=uint64_t(latch.observed) |
-        (uint64_t(latch.pipeControl)<<32);
-    r[38]=uint64_t(latch.planeControl) |
-        (uint64_t(latch.cursorControl)<<32);
-    r[39]=latch.clockHz;
+    r[33]=uint64_t(static_cast<uint32_t>(x.latch.status)) |
+        (uint64_t(static_cast<uint32_t>(x.latch.check))<<8) |
+        (uint64_t(x.latch.clockDonorFits)<<16) |
+        (uint64_t(x.latch.clockInherited)<<24) |
+        (uint64_t(x.latch.clockFitsPass)<<32);
+    r[34]=uint64_t(x.latch.frameBefore) |
+        (uint64_t(x.latch.frameAfter)<<32);
+    r[35]=uint64_t(x.latch.waitUs)|(uint64_t(x.latch.budgetUs)<<32);
+    r[36]=uint64_t(x.latch.lastReg)|(uint64_t(x.latch.expected)<<32);
+    r[37]=uint64_t(x.latch.observed) |
+        (uint64_t(x.latch.pipeControl)<<32);
+    r[38]=uint64_t(x.latch.planeControl) |
+        (uint64_t(x.latch.cursorControl)<<32);
+    r[39]=x.latch.clockHz;
     r[59]=uint64_t(queueBeforeProgram) |
         (uint64_t(queueAfterProgram)<<32);
     r[13]|=uint64_t(faultAfterProgram)<<32;
@@ -2852,25 +2858,24 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     g20PackSnapshot(&r[G21SnapshotBase+27],x.prog);
     g21PackSecondary(&r[G21SecondaryBase+42],x.secProg);
     const uint64_t progDiff=diffMask(x.t0,x.prog);
-    uint64_t progSecDiff[2];
-    secondaryDiffMask(x.secT0,x.secProg,progSecDiff);
-    r[61]=progDiff;r[63]=progSecDiff[0];r[64]=progSecDiff[1];
+    secondaryDiffMask(x.secT0,x.secProg,x.secDiff);
+    r[61]=progDiff;r[63]=x.secDiff[0];r[64]=x.secDiff[1];
     uint64_t allowedDiff=1ULL<<IPCIndex;
     for(unsigned i=0;i<9;++i)
         allowedDiff|=1ULL<<snapshotIndex(g21WMRegisters[i]);
     const bool programOk=
-        program.status==Display13WM::Status::Complete &&
-        program.writes==9 && program.readbacks==9 &&
-        latch.status==Display13WM::Status::Complete &&
-        latch.clockFitsPass && latch.clockInherited &&
+        x.program.status==Display13WM::Status::Complete &&
+        x.program.writes==9 && x.program.readbacks==9 &&
+        x.latch.status==Display13WM::Status::Complete &&
+        x.latch.clockFitsPass && x.latch.clockInherited &&
         !queueAfterProgram &&
         g20Window.allowedSeen==programCount &&
         !g20Window.blocked && !programPcodeTruncated &&
-        ledgerDelta[0]+ledgerDelta[1]==programCount &&
+        x.ledgerDelta[0]+x.ledgerDelta[1]==programCount &&
         g20Window.programPermitConsumed==1 &&
         g20Window.armPermitConsumed==1 &&
         !(progDiff&~allowedDiff) &&
-        !progSecDiff[0] && !progSecDiff[1] &&
+        !x.secDiff[0] && !x.secDiff[1] &&
         !wmPendingAfter && !faultAfterProgram;
     // Observation window: canonical WM live at the inherited
     // clock. Underrun growth revokes the inheritance premise.
@@ -2929,7 +2934,7 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     // Restore once if any program write may have landed.
     bool restoreOk=false;
     const bool writesLanded=g20Window.allowedSeen ||
-        program.writes || x.prog.v[IPCIndex]!=x.ipcOriginal;
+        x.program.writes || x.prog.v[IPCIndex]!=x.ipcOriginal;
     if(writesLanded) {
         restoreAttempted=true;
         uint32_t queueBeforeRestore=UINT32_MAX;
@@ -2941,19 +2946,17 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
         IORecursiveLockUnlock(mutex);
         r[60]=queueBeforeRestore;
         if(!queueBeforeRestore) {
-            AllowedWrite rlist[WindowListMax] {};
             unsigned rcount=0;
             for(unsigned i=0;i<9;++i)
-                rlist[rcount++]={g21WMRegisters[i],
+                x.list[rcount++]={g21WMRegisters[i],
                     x.inherited[i]};
-            rlist[rcount++]={0x45004,x.ipcOriginal};
-            rlist[rcount++]={0x7019C,x.surface};
-            g21WindowReset(rlist,rcount,x.surface,true);
-            const uint64_t rLedgerBefore[2]={
-                __atomic_load_n(&g20Ledger.count[0],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&g20Ledger.count[1],
-                    __ATOMIC_RELAXED)};
+            x.list[rcount++]={0x45004,x.ipcOriginal};
+            x.list[rcount++]={0x7019C,x.surface};
+            g21WindowReset(x.list,rcount,x.surface,true);
+            x.ledgerBefore[0]=__atomic_load_n(
+                &g20Ledger.count[0],__ATOMIC_RELAXED);
+            x.ledgerBefore[1]=__atomic_load_n(
+                &g20Ledger.count[1],__ATOMIC_RELAXED);
             __atomic_store_n(&g20Window.active,1U,
                 __ATOMIC_RELEASE);
             uint32_t readbackMask=0;
@@ -2999,16 +3002,15 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
                 __ATOMIC_RELEASE);
             __atomic_store_n(&g20Window.armPermit,0U,
                 __ATOMIC_RELAXED);
-            uint64_t rLedgerDelta[2];
             for(unsigned s=0;s<2;++s)
-                rLedgerDelta[s]=__atomic_load_n(
+                x.ledgerDelta[s]=__atomic_load_n(
                     &g20Ledger.count[s],__ATOMIC_RELAXED)-
-                    rLedgerBefore[s];
+                    x.ledgerBefore[s];
             const bool restorePcodeTruncated=
                 g20Window.pcodeStage!=0;
             g21WindowReceipt(r,49,G21WindowBase+32);
-            r[56]=uint64_t(rLedgerDelta[0]) |
-                (rLedgerDelta[1]<<32);
+            r[56]=uint64_t(x.ledgerDelta[0]) |
+                (x.ledgerDelta[1]<<32);
             r[58]=uint64_t(g20Window.armPermitIssued)<<16 |
                 (uint64_t(g20Window.armPermitConsumed)<<24) |
                 (uint64_t(g20Window.permitRejectMask)<<32);
@@ -3056,10 +3058,9 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
             g20PackSnapshot(&r[G21SnapshotBase+54],x.rest);
             g21PackSecondary(&r[G21SecondaryBase+84],x.secRest);
             const uint64_t restDiff=diffMask(x.t0,x.rest);
-            uint64_t restSecDiff[2];
-            secondaryDiffMask(x.secT0,x.secRest,restSecDiff);
+            secondaryDiffMask(x.secT0,x.secRest,x.secDiff);
             r[62]=restDiff;
-            r[65]=restSecDiff[0];r[66]=restSecDiff[1];
+            r[65]=x.secDiff[0];r[66]=x.secDiff[1];
             uint32_t sliceAfter=0;
             for(unsigned i=0;i<4;++i)
                 if(x.rest.v[snapshotIndex(
@@ -3074,9 +3075,9 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
                 g20Window.allowedSeen==rcount &&
                 !g20Window.blocked &&
                 !restorePcodeTruncated &&
-                rLedgerDelta[0]+rLedgerDelta[1]==rcount &&
+                x.ledgerDelta[0]+x.ledgerDelta[1]==rcount &&
                 g20Window.armPermitConsumed==1 &&
-                !restDiff && !restSecDiff[0] && !restSecDiff[1] &&
+                !restDiff && !x.secDiff[0] && !x.secDiff[1] &&
                 dsbIdle(x.rest) &&
                 !(underrunBits(x.rest)&~underrunBits(x.t0));
         }
@@ -3093,11 +3094,10 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
         g20PackSnapshot(&r[G21SnapshotBase+54],x.rest);
         g21PackSecondary(&r[G21SecondaryBase+84],x.secRest);
         const uint64_t restDiff=diffMask(x.t0,x.rest);
-        uint64_t restSecDiff[2];
-        secondaryDiffMask(x.secT0,x.secRest,restSecDiff);
-        r[62]=restDiff;r[65]=restSecDiff[0];r[66]=restSecDiff[1];
-        restoreOk=!restDiff && !restSecDiff[0] &&
-            !restSecDiff[1];
+        secondaryDiffMask(x.secT0,x.secRest,x.secDiff);
+        r[62]=restDiff;r[65]=x.secDiff[0];r[66]=x.secDiff[1];
+        restoreOk=!restDiff && !x.secDiff[0] &&
+            !x.secDiff[1];
     }
     // Restore CPU state the owner path touched. A latched
     // watermarkFaulted from this experiment stays (veto
@@ -3131,9 +3131,9 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     } else if(!programOk) {
         verdict=restoreOk ? G21ProgramFailedRestored :
             G21ProgramFailedRestoreFailed;
-        reason=program.status!=
+        reason=x.program.status!=
                 Display13WM::Status::Complete ? G21Program :
-            latch.status!=Display13WM::Status::Complete ?
+            x.latch.status!=Display13WM::Status::Complete ?
                 G21Latch : G21Window;
     } else if(observeRan && !observeOk) {
         verdict=restoreOk ? G21ObserveFailedRestored :
