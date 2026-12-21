@@ -4396,6 +4396,7 @@ struct G23Context {
     uint32_t inheritedPrimaryRaw {},inheritedCursorRaw {};
     uint32_t planePending {},trackedRaw {};
     Display13WM::Writeback::Snapshot t0,alloc,disc;
+    Display13WM::Writeback::Snapshot sw,swRest;
     Display13WM::Writeback::SecondarySnapshot secT0,secAlloc,
         secDisc;
     // Phase scratch in member storage, not on the boot stack
@@ -5112,6 +5113,100 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     const bool allocOk=prepared && pending &&
         o.patternVerified && allocWindowOk && !allocDiff &&
         !x.secDiff[0] && !x.secDiff[1] && !queueAfterAlloc;
+    // Stage63b switch: SURF to the own segment, observe two
+    // frames, switch back to the GOP surface. Direct fork
+    // MMIO (counted below); empty-list window + ledger prove
+    // no donor write rides along. WM/DDB/geometry unchanged
+    // (allocation still [0,2048)), so SURF is the only
+    // variable. Restore runs once even if observe fails.
+    bool switchAttempted=false,switchOk=false,switchRestored=false;
+    if(allocOk) {
+        switchAttempted=true;
+        const uint32_t segSurf=uint32_t(x.segmentBase);
+        auto surfReg=reinterpret_cast<volatile uint32_t *>(
+            base+0x7019C);
+        auto liveReg=reinterpret_cast<volatile uint32_t *>(
+            base+0x701AC);
+        auto frameReg=reinterpret_cast<volatile uint32_t *>(
+            base+0x70040);
+        g21WindowReset(x.list,0,x.surface,false);
+        x.ledgerBefore[0]=__atomic_load_n(&g20Ledger.count[0],
+            __ATOMIC_RELAXED);
+        x.ledgerBefore[1]=__atomic_load_n(&g20Ledger.count[1],
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
+        const uint32_t frameBefore=*frameReg;
+        const uint64_t swStart=nowUs();
+        *surfReg=segSurf;
+        const uint32_t surfRead=*surfReg;
+        uint32_t frameSw=frameBefore;
+        for(unsigned i=0;i<100;++i) {
+            frameSw=*frameReg;
+            if(frameAdvance(frameBefore,frameSw)>=2)break;
+            IOSleep(1);
+        }
+        const uint32_t liveSw=*liveReg;
+        const uint64_t swDur=nowUs()-swStart;
+        const uint64_t underSw=g20Underruns();
+        IOLockLock(c.lock);
+        g20Snapshot(base,x.sw);
+        IOLockUnlock(c.lock);
+        const uint64_t restStart=nowUs();
+        *surfReg=x.surface;
+        const uint32_t surfRest=*surfReg;
+        uint32_t frameRest=frameSw;
+        for(unsigned i=0;i<100;++i) {
+            frameRest=*frameReg;
+            if(frameAdvance(frameSw,frameRest)>=2)break;
+            IOSleep(1);
+        }
+        const uint32_t liveRest=*liveReg;
+        const uint64_t restDur=nowUs()-restStart;
+        const uint64_t underRest=g20Underruns();
+        __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
+        IOLockLock(c.lock);
+        g20Snapshot(base,x.swRest);
+        IOLockUnlock(c.lock);
+        for(unsigned s=0;s<2;++s)
+            x.ledgerDelta[s]=__atomic_load_n(
+                &g20Ledger.count[s],__ATOMIC_RELAXED)-
+                x.ledgerBefore[s];
+        const uint64_t swDiff=diffMask(x.t0,x.sw);
+        const uint64_t restDiff=diffMask(x.t0,x.swRest);
+        const uint64_t expectDiff=
+            (1ULL<<snapshotIndex(0x7019C)) |
+            (1ULL<<snapshotIndex(0x701AC));
+        const uint32_t swDelta=frameAdvance(frameBefore,frameSw);
+        const uint32_t restDelta=frameAdvance(frameSw,frameRest);
+        switchOk=surfRead==segSurf && liveSw==segSurf &&
+            swDelta>=2 && !(swDiff&~expectDiff) &&
+            !g20Window.allowedSeen && !g20Window.blocked &&
+            g20Window.pcodeStage==0 &&
+            !x.ledgerDelta[0] && !x.ledgerDelta[1] &&
+            underSw==underrunsBefore;
+        switchRestored=surfRest==x.surface &&
+            liveRest==x.surface && restDelta>=2 && !restDiff &&
+            underRest==underrunsBefore;
+        r[472]=uint64_t(1)|(uint64_t(switchOk)<<8) |
+            (uint64_t(switchRestored)<<16)|(uint64_t(2)<<24);
+        r[473]=uint64_t(segSurf)|(uint64_t(x.surface)<<32);
+        r[474]=uint64_t(surfRead)|(uint64_t(liveSw)<<32);
+        r[475]=uint64_t(surfRest)|(uint64_t(liveRest)<<32);
+        r[476]=uint64_t(frameBefore)|(uint64_t(frameSw)<<32);
+        r[477]=uint64_t(frameRest)|(uint64_t(swDelta)<<32);
+        r[478]=uint64_t(restDelta) |
+            (uint64_t(x.t0.v[snapshotIndex(0x70188)])<<32);
+        r[479]=swDiff;r[480]=restDiff;
+        r[481]=swDur|(restDur<<32);
+        r[482]=uint64_t(g20Window.allowedSeen) |
+            (uint64_t(g20Window.blocked)<<32);
+        r[483]=uint64_t(x.ledgerDelta[0]) |
+            (x.ledgerDelta[1]<<32);
+        r[484]=uint64_t(x.t0.v[snapshotIndex(0x70180)]) |
+            (uint64_t(x.t0.v[snapshotIndex(0x70190)])<<32);
+        r[485]=uint64_t(uint32_t(underSw)) |
+            (uint64_t(uint32_t(underRest))<<32);
+    }
     // Discard once if a segment is held, in its own
     // empty-list window.
     bool discardOk=false;
@@ -5197,8 +5292,14 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
     r[62]=discardDiff;r[65]=x.secDiff[0];r[66]=x.secDiff[1];
     const bool observeOk=frameDelta>=2 && !discardDiff &&
         !x.secDiff[0] && !x.secDiff[1] && !queueAfterDiscard;
-    if(allocOk && discardOk && observeOk && !pendingAfter) {
+    if(allocOk && switchOk && switchRestored && discardOk &&
+       observeOk && !pendingAfter) {
         verdict=G23Complete;reason=G23None;
+    } else if(allocOk && (!switchOk || !switchRestored)) {
+        verdict=switchRestored && discardOk ?
+            G23SwitchFailedRestored :
+            G23SwitchFailedRestoreFailed;
+        reason=switchOk ? G23SwitchRestore : G23Switch;
     } else if(!allocOk) {
         verdict=!pending || discardOk ?
             G23AllocFailedDiscarded :

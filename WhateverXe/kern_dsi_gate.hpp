@@ -1006,20 +1006,41 @@ static_assert(G22WindowBase+128<=G22Words,
 //   [470]* register 11-condition mask (see
 //          wrapTGLAcceleratorRegister before[] order)
 //   [471]* controllerClassSize | acceleratorClassSize<<32
-//   [472..511] reserved
+//   [472..511] stage63b switch block (v3): SURF switch to
+//     the own segment + switch back to GOP surface, direct
+//     fork MMIO writes counted in the receipt (donor ledger
+//     must stay 0; empty-list window catches donor writes):
+//   [472]=switchAttempted|switchOk<<8|restoreOk<<16|
+//     ownWrites<<24
+//   [473]=segment surface | GOP surface<<32
+//   [474]=SURF readback after switch | SURFLIVE<<32
+//   [475]=SURF readback after restore | SURFLIVE<<32
+//   [476]=frameBefore | frameAfterSwitch<<32
+//   [477]=frameAfterRestore | switchFrameDelta<<32
+//   [478]=restoreFrameDelta | strideReg<<32
+//   [479]=switch snapshot diff vs T0 (SURF/SURFLIVE only)
+//   [480]=restore snapshot diff vs T0 (must be 0)
+//   [481]=switch duration us | restore duration<<32
+//   [482]=window allowed | blocked<<32 (both phases)
+//   [483]=ledger delta A | B<<32 (both phases, must be 0)
+//   [484]=plane ctl | size<<32 (T0)
+//   [485]=underruns after switch | after restore<<32
+//   [486..511] reserved
 enum G23Verdict : uint32_t {
     G23NotRun=0,G23IdentityFailed=1,G23T0Failed=2,
     G23AllocFailedDiscarded=3,G23AllocFailedDiscardFailed=4,
     G23ObserveFailedDiscarded=5,
     G23ObserveFailedDiscardFailed=6,
-    G23DiscardFailed=7,G23Complete=8
+    G23DiscardFailed=7,G23Complete=8,
+    G23SwitchFailedRestored=9,G23SwitchFailedRestoreFailed=10
 };
 enum G23Reason : uint32_t {
     G23None=0,G23NotDualL2=1,G23Controller=2,
     G23Framebuffer=3,G23BoundPipe=4,G23SinglePath=5,
     G23Binding=6,G23StrictTarget=7,G23LockObject=8,
     G23T0=9,G23Alloc=10,G23Validate=11,G23Pattern=12,
-    G23Discard=13,G23Window=14,G23Observe=15
+    G23Discard=13,G23Window=14,G23Observe=15,G23Switch=16,
+    G23SwitchRestore=17
 };
 // T0 bits: every admission condition of the fork-owned
 // alloc/pattern/discard chain, all evaluated; any missing
@@ -1057,7 +1078,7 @@ enum G23T0Check : uint32_t {
     G23T0UnderrunsZero=1U<<30,G23T0WindowReady=1U<<31
 };
 constexpr uint32_t G23T0RequiredMask=0xFFFFFFFFU;
-constexpr unsigned G23Version=2;
+constexpr unsigned G23Version=3;
 constexpr unsigned G23WordsV1=432;
 constexpr unsigned G23Words=512;
 constexpr unsigned G23SnapshotBase=96;
