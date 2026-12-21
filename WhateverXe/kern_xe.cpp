@@ -12396,7 +12396,7 @@ void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
 // every admission condition inside the wraps still applies
 // verbatim. A refused candidate leaves the permit unconsumed
 // and falls through to the existing blocked path.
-static bool g22DbufPermitConsume(bool cursor,OSObject *plane,
+bool XE::g22DbufPermitConsume(bool cursor,OSObject *plane,
         IOService *fb,uint32_t start,uint32_t end,bool wait,
         bool gateTarget) {
     auto &c=display13FBPower;

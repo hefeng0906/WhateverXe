@@ -350,6 +350,11 @@ private:
     // because it reads callbackXE/adlnOutputWiring. Defined in
     // kern_dsi_adapter_lifecycle.inc (state.inc is anonymous-namespace).
     static bool dsiGateStrictTarget(IOService *fb,OSObject *path);
+    // 62/G22 DBUFWrite permit consumption; static member (not a
+    // free helper) because it reads callbackXE private fields.
+    static bool g22DbufPermitConsume(bool cursor,OSObject *plane,
+        IOService *fb,uint32_t start,uint32_t end,bool wait,
+        bool gateTarget);
     static bool dsiGateNoopTarget(IOService *fb);
     static bool dsiGateFlipOrg(IOService *fb);
     void applyDSIGateAccepted(IOService *that,bool started,
