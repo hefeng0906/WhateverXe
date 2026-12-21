@@ -489,6 +489,10 @@ struct G18DryRunContext {
 
 static_assert(sizeof(G18DryRunContext)<=48*sizeof(uint64_t),
     "G19 dry-run context exceeds member storage");
+static_assert(offsetof(G18DryRunContext,firmwareNativeHz)==
+    12*sizeof(uint64_t) &&
+    offsetof(G18DryRunContext,underruns)==13*sizeof(uint64_t),
+    "G19 inherited-clock member slots moved");
 __attribute__((noinline)) void XE::dsiGateG18DryRun(
         const void *contextPtr) {
     using namespace XELP::DSI::Gate;
@@ -921,15 +925,18 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
     // after allocate; no clock write is admitted at L2, so it
     // is the inherited firmware value). Unavailable stays
     // UINT64_MAX/0 and inheritance simply does not apply.
-    uint64_t g19Underruns=UINT64_MAX;
+    // Member slots 12/13 of the dry-run context (see the
+    // offsetof asserts above): keeping these two uint64 values
+    // off this frame is what keeps it inside the 2048 budget.
+    dsiG18Context[13]=UINT64_MAX;
     if(display13FBIRQ.lock) {
         const auto saved=IOSimpleLockLockDisableInterrupt(
             display13FBIRQ.lock);
-        g19Underruns=display13FBIRQ.state.underruns[0];
+        dsiG18Context[13]=display13FBIRQ.state.underruns[0];
         IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,
             saved);
     }
-    const uint64_t g19FirmwareNativeHz=
+    dsiG18Context[12]=
         (dsiG15Trace[79]&2ULL) ? dsiG15Trace[53] : 0;
     uint32_t outcome=G16Unavailable,reason=G16None,source=G16AllocNone;
     auto finish=[&]() {
@@ -1599,7 +1606,8 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             // capture frame (2048-byte budget).
             auto &x=*reinterpret_cast<G18DryRunContext *>(
                 dsiG18Context);
-            for(unsigned i=0;i<48;++i)dsiG18Context[i]=0;
+            for(unsigned i=0;i<48;++i)
+                if(i!=12 && i!=13)dsiG18Context[i]=0;
             x.fb=fb;x.path=path;
             x.canonicalPlan=&evaluation.canonical;
             x.shadowPlan=&evaluation.shadow;
@@ -1615,8 +1623,8 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             x.allocation=allocationRange.end-
                 allocationRange.start;
             x.latency=c.latency;
-            x.firmwareNativeHz=g19FirmwareNativeHz;
-            x.underruns=g19Underruns;
+            // firmwareNativeHz/underruns already in member
+            // slots 12/13 from the capture prologue.
             x.ipcRaw=ipcRaw;x.controllerIPC=controllerIPC;
             x.latency0=c.latency.us[0];
             x.hwPrimaryRaw=hwPrimaryRaw;
