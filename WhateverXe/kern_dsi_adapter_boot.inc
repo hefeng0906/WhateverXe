@@ -1693,6 +1693,7 @@ struct G20Context {
     uint32_t markerOriginal {},marker {};
     bool markerWritten {},markerVisible {};
     uint32_t roundPassMask {};
+    mach_vm_address_t wmWrite32 {},wmPrepareTrigger {},wmArmUpdate {};
     Display13WM::Writeback::Snapshot t0,cur;
 };
 static_assert(sizeof(G20Context)<=72*sizeof(uint64_t),
@@ -1767,7 +1768,7 @@ __attribute__((noinline)) static uint32_t g20Round(
     if(preOk) {
         auto write=[&](uint32_t reg,uint32_t value) {
             reinterpret_cast<void (*)(void *,uint64_t,uint32_t)>(
-                callbackXE->adlnWMWrite32)(c.access,reg,value);
+                x.wmWrite32)(c.access,reg,value);
         };
         if(round==0) {
             write(0x70240,x.wm0);write(0x70258,x.sagv);
@@ -1808,7 +1809,7 @@ __attribute__((noinline)) static uint32_t g20Round(
     // (owner released), exactly as adlnWMEnable does, and
     // verify the appended packet before arming.
     reinterpret_cast<void (*)(void *,uint32_t,uint32_t,uint32_t)>(
-        callbackXE->adlnWMPrepareTrigger)(
+        x.wmPrepareTrigger)(
             x.path,0x7019C,x.surface,0x13);
     queued=Display13FBMemory::field<uint32_t>(x.path,0x35F0)==1 &&
         Display13FBMemory::field<uint32_t>(x.path,0x32F0)==0x7019C &&
@@ -1832,7 +1833,7 @@ __attribute__((noinline)) static uint32_t g20Round(
             __ATOMIC_RELAXED);
         __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
         reinterpret_cast<void (*)(void *)>(
-            callbackXE->adlnWMArmUpdate)(x.fb);
+            x.wmArmUpdate)(x.fb);
         __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
         for(unsigned s=0;s<2;++s)
             ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
@@ -2002,6 +2003,9 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
         fb->release();finish();return;
     }
     x.fb=fb;x.mutex=mutex;
+    x.wmWrite32=adlnWMWrite32;
+    x.wmPrepareTrigger=adlnWMPrepareTrigger;
+    x.wmArmUpdate=adlnWMArmUpdate;
     IORecursiveLockLock(mutex);
     IOLockLock(c.lock);
     bool t0Ok=false;
