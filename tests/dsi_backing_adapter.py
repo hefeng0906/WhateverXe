@@ -66,6 +66,10 @@ struct DSIModeScope {IORecursiveLock *lock;explicit DSIModeScope(IOService *fb):
  ~DSIModeScope(){assert(!ownerDepth && !gpuDepth);if(lock){assert(fbDepth);--fbDepth;}}};
 STATE
 DSIPendingBackingOwner dsiPendingBacking;
+// 63a backing-permit seam stub: window never active here.
+struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
+ volatile uint32_t backingPermit=0;uint32_t backingPermitConsumed=0;
+ uintptr_t backingFb=0;}g20Window;
 bool dsiPendingTarget(IOService *fb){return fb && dsiPendingBacking.framebuffer==fb;}
 struct Map {uintptr_t getVirtualAddress(){return 1;}uint64_t getLength(){return 0x1000000;}};
 struct {IOLock *lock;IOService *controller;Map *map;unsigned dsiNativeWriters=0;bool memoryFaulted=false,clockFaulted=false;}display13FBPower;
