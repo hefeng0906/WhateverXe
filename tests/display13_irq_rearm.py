@@ -41,6 +41,7 @@ uintptr_t display13FBExpectedOwner(IOService*){return 1;}
 uint32_t adlnSharedGT(IOService*){return NativeGT;}
 void adlnIRQCache(IOService*,Display13FBIRQIO&){}void adlnIRQRecord(uint64_t*,unsigned){}
 struct XE {
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
  // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.
  uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;

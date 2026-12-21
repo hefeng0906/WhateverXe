@@ -91,6 +91,7 @@ struct {IOLock *lock;void *controller;Display13Transcoder::Bindings transcoders;
  struct {IOService *memoryFramebuffer=nullptr;} pipe[3];OSObject *dsiPort=nullptr;} display13FBPower;
 bool dsiPendingTarget(IOService*){return false;}
 struct XE {
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
  static XE *callbackXE;
  // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.

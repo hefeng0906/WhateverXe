@@ -147,6 +147,7 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
 }
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
+    G64EntryGuard g64Entry(callbackXE,14);
     // G14 entry evidence before dispatch (incl. FB0): an org call
     // that never returns leaves entry without exit.
     callbackXE->dsiGateTxnEntry(0,fb);
@@ -223,6 +224,7 @@ uint32_t XE::wrapDSISetGammaTable(IOService *fb,uint32_t channels,uint32_t count
 // unsupported native transport controls; let ordinary OS attributes reach
 // their native implementations under the existing writer lifetime.
 uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t value) {
+    G64EntryGuard g64Entry(callbackXE,4);
     recordDSIClient(fb,7,attribute,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         int token=0;
@@ -332,6 +334,7 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
 }
 
 uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint32_t attribute,uintptr_t value) {
+    G64EntryGuard g64Entry(callbackXE,5);
     recordDSIClient(fb,8,attribute,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         int token=0;

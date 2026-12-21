@@ -42,6 +42,7 @@ struct KernelPatcher {
  bool routeMultipleShort(unsigned,RouteRequest*,unsigned count,uintptr_t,size_t){assert(count==2);++routes;return !fail;}
 };
 struct XE {
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
  static XE *callbackXE;bool display13FramebufferRequested=true,display13FBABIReady=true;
  IOService *adlnTopologyController=nullptr,*tglObservationController=nullptr;
  uint32_t framebufferProtocolCalls=0;void *framebufferStartedController=nullptr;

@@ -332,8 +332,8 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 32 words; v2 stage64c):
-    // [0]=2 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // G64 receipt (WEXDSIG64Receipt, 96 words; v3 stage64d):
+    // [0]=3 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
     // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
@@ -343,17 +343,38 @@ private:
     // [15]=blocked gate total [16]=noop total
     // [17]=mode noop [18]=flip noop [19]=cursor noop (img+state)
     // [20]=gamma-family noop [21..24]=first ms: accepted release,
-    // mode noop, flip noop, pcode cmd8 blocked [25..31]=reserved.
+    // mode noop, flip noop, pcode cmd8 blocked
+    // [25]=publisher ticks [26]=accel field 0xC0 nonzero now
+    // [27]=accel field ever nonzero [28]=accel first ms
+    // [29]=shared owner nonzero [30]=last entry kind|id<<8|ms<<16
+    // [31]=entry enter total [32..47]=entry enter[16]
+    // [48..63]=entry exit[16] [64..79]=entry first ms[16]
+    // [80..91]=IRQ delta since accepted: interrupts vblanks0
+    // flips0 underruns0 dsbErrors0 collectFailures foreign rawOr0
+    // processIRQ processDE configureVBLReq configureVBLSuppressed
+    // [92]=irq enabled|faulted<<8|active<<16|configured<<24
+    // [93]=heartbeat-publisher lag [94..95]=reserved.
+    // Entry ids: 0 newUserClient 1 getApertureRange
+    // 2 getPixelInformation 3 getAttributeForConnection
+    // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
+    // 7 configureVBL 8 getDisplayModes 9 getDisplayModeCount
+    // 10 getInformationForDisplayMode 11 getCurrentDisplayMode
+    // 12 getOnlineInfo 13 setDisplayMode 14 flipTransaction
+    // 15 enableController. Enter without exit = stuck inside.
     // Member storage; flushDSIGateReceipt publishes, SYSLOG
     // lines at parse/release carry the same facts to the
     // OpenCore file log (receipt persistence before 64).
-    uint64_t dsiG64Receipt[32] {},dsiG64Staging[32] {};
+    uint64_t dsiG64Receipt[96] {},dsiG64Staging[96] {};
     volatile uint32_t dsiG64Valid {};
     volatile uint32_t dsiG64PcodeStage {};
     volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
         dsiG64PcodeDeviant {},dsiG64PcodeWindowPassed {},
         dsiG64PcodeCmd8Blocked {},dsiG64Heartbeat {},
-        dsiG64LastAction {},dsiG64FirstMs[4] {};
+        dsiG64LastAction {},dsiG64FirstMs[4] {},
+        dsiG64EntryEnter[16] {},dsiG64EntryExit[16] {},
+        dsiG64EntryFirstMs[16] {},dsiG64IrqBase[12] {},
+        dsiG64Publisher {},dsiG64AccelEver {},dsiG64AccelFirstMs {},
+        dsiG64LastEntry {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -403,8 +424,21 @@ private:
     // 5=accepted release. Gate4 only; updates last action +
     // first-times, throttled SYSLOG. Never writes hardware.
     void dsiG64Trace(uint32_t kind,uint32_t code);
+    // Stage64d record-only entry evidence: enter/exit counts +
+    // first ms + last entry. Atomic stores only; never prints,
+    // never publishes, never writes hardware (gate4 only).
+    void dsiG64Entry(uint32_t id,bool enter);
+    struct G64EntryGuard {
+        XE *xe;uint32_t id;
+        G64EntryGuard(XE *x,uint32_t i):xe(x),id(i) {
+            if(xe)xe->dsiG64Entry(id,true);
+        }
+        ~G64EntryGuard() {if(xe)xe->dsiG64Entry(id,false);}
+    };
+    void dsiG64CaptureIrqBase();
     void dsiG64StartHeartbeat();
     static void dsiG64HeartbeatTick(void *,void *);
+    static void dsiG64PublisherTick(void *,void *);
     static void g64PcodeObserve(uint64_t reg,uint32_t value,
         uintptr_t caller);
     static bool dsiGateNoopTarget(IOService *fb);

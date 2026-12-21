@@ -6773,6 +6773,7 @@ IOReturn XE::wrapDisplay13FBDisableIRQ(IOService *controller) {
 	return disabled ? kIOReturnSuccess : kIOReturnNotReady;
 }
 void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObject *path,bool enabled,bool getLock) {
+    G64EntryGuard g64Entry(callbackXE,7);
 	if(!adlnIRQOwner(controller) || !fb || !path)return;
 	auto &c=display13FBIRQ;Display13FBIRQIO io {c.base};
 	const auto saved=getLock ? IOSimpleLockLockDisableInterrupt(c.lock) : 0;
@@ -9636,6 +9637,7 @@ uint32_t XE::wrapDisplay13TrialCommit(void *controller,void *request,void *outpu
 }
 
 uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,uint32_t type,void **client) {
+    G64EntryGuard g64Entry(callbackXE,0);
  FramebufferDonor::Call admission(callbackXE->framebufferProtocolCalls);
  if(!admission){if(client)*client=nullptr;return kIOReturnNotReady;}
     // Only type0 enters IOFramebuffer::open. Refuse before entering IOG: an
@@ -9769,11 +9771,13 @@ uint32_t XE::display13HasSinglePath() {
 }
 
 uint32_t XE::wrapDisplay13FBEnable(IOService *fb) {
+    G64EntryGuard g64Entry(callbackXE,15);
     uint64_t r[16] {1,1};adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Entry",r);
     const auto result=FunctionCast(wrapDisplay13FBEnable,callbackXE->orgDisplay13FBEnable)(fb);
     r[5]=result;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Last",r);return result;
 }
 uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t attribute,unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,3);
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
     const auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
@@ -20756,6 +20760,7 @@ uint32_t XE::wrapTGLAGDCRegister(void *controller, void *request) {
 }
 
 uint32_t XE::wrapTGLConnectionAttr(void *fb, int connection, uint32_t attribute, unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,3);
 	auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglTrace(6, id, false, attribute, connection, 0, 0);
 	const auto r = FunctionCast(wrapTGLConnectionAttr, callbackXE->orgTGLConnectionAttr)(fb, connection, attribute, value);
@@ -20811,6 +20816,7 @@ uint32_t XE::wrapTGLStreamRequest(void *controller, void *request, void *output)
 }
 
 uint32_t XE::wrapTGLFBEnable(void *fb) {
+    G64EntryGuard g64Entry(callbackXE,15);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(12, id, false, 0, 0, 0, 0);
@@ -20821,6 +20827,7 @@ uint32_t XE::wrapTGLFBEnable(void *fb) {
 }
 
 uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,6);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(13, id, false, attribute, 0, 0, 0);
@@ -20831,6 +20838,7 @@ uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value
 }
 
 uint32_t XE::wrapTGLFBSetAttr(void *fb, uint32_t attribute, unsigned long value) {
+    G64EntryGuard g64Entry(callbackXE,4);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(14, id, false, attribute, 0, 0, value);
@@ -22816,6 +22824,7 @@ void XE::wrapTGLColorMode(void *controller, void *fb, void *path, uint32_t mode,
 	tglObserveScanout(fb, plane, 5, true, args);
 }
 uint32_t XE::wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void *info) {
+    G64EntryGuard g64Entry(callbackXE,2);
 	const auto result = FunctionCast(wrapTGLPixelInfo, callbackXE->orgTGLPixelInfo)(fb, mode, depth, aperture, info);
 	uint64_t r[32] {}, uptime;
 	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r);
@@ -22835,6 +22844,7 @@ uint32_t XE::wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void 
 	return result;
 }
 IOMemoryDescriptor *XE::wrapTGLAperture(void *fb, int aperture) {
+    G64EntryGuard g64Entry(callbackXE,1);
 	auto r = FunctionCast(wrapTGLAperture, callbackXE->orgTGLAperture)(fb, aperture);
 	uint64_t record[6] {}, uptime;
 	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, record);

@@ -238,6 +238,7 @@ uint32_t XE::wrapDSIDDC(IOService *fb,uint32_t block,uint8_t *data,uint64_t *len
 // sink. Answer only for the real adopted path and its immutable fixed mode;
 // its synthetic profile descriptor is supplied without touching AUX power.
 uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,uint8_t *edid) {
+    G64EntryGuard g64Entry(callbackXE,12);
     if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
@@ -270,6 +271,7 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
 // normal-transcoder timing conversion. DSI already has a qualified GOP and
 // fixed timing. Publish that same current mode under the native FB mutex.
 uint32_t XE::wrapDSIGetCurrentMode(IOService *fb,int32_t *mode,int32_t *depth) {
+    G64EntryGuard g64Entry(callbackXE,11);
     if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
@@ -389,6 +391,7 @@ uint32_t XE::wrapDSIValidateMode(IOService *fb,int32_t mode,const void **descrip
 }
 
 uint32_t XE::wrapDSIGetModes(IOService *fb,int32_t *modes) {
+    G64EntryGuard g64Entry(callbackXE,8);
     recordDSIClient(fb,3,modes!=nullptr,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModes,callbackXE->orgDSIMode[2])(fb,modes);
@@ -402,6 +405,7 @@ uint32_t XE::wrapDSIGetModes(IOService *fb,int32_t *modes) {
 }
 
 uint32_t XE::wrapDSIGetModeCount(IOService *fb) {
+    G64EntryGuard g64Entry(callbackXE,9);
     recordDSIClient(fb,4,0,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModeCount,callbackXE->orgDSIMode[3])(fb);
@@ -412,6 +416,7 @@ uint32_t XE::wrapDSIGetModeCount(IOService *fb) {
 }
 
 uint32_t XE::wrapDSIPixelInfo(IOService *fb,int32_t mode,int32_t depth,int32_t aperture,void *info) {
+    G64EntryGuard g64Entry(callbackXE,2);
     if(dsiModeTarget(fb) && !aperture && !XELP::DSI::AppleAdapter::framebufferDepth(depth))return kIOReturnBadArgument;
     const auto result=FunctionCast(wrapDSIPixelInfo,callbackXE->orgDSIPixelInfo)(fb,mode,depth,aperture,info);
     if(dsiModeTarget(fb)) {
@@ -467,6 +472,7 @@ bool XE::wrapDSIScalerSupport(void *scaler,uint32_t outputW,uint32_t outputH,
 }
 
 uint32_t XE::wrapDSIGetModeInformation(IOService *fb,int32_t mode,void *raw) {
+    G64EntryGuard g64Entry(callbackXE,10);
     recordDSIClient(fb,5,static_cast<uint32_t>(mode),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModeInformation,callbackXE->orgDSIMode[4])(fb,mode,raw);
@@ -590,6 +596,7 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
 // Native timing/resource setup can disable or reallocate before hwSetMode.
 // DSI uses its own fixed-mode transaction to retain the adopted host link.
 uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
+    G64EntryGuard g64Entry(callbackXE,13);
     // G14 entry evidence before dispatch (incl. FB0).
     callbackXE->dsiGateTxnEntry(1,fb);
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),UINT32_MAX);

@@ -115,6 +115,64 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         for(unsigned i=0;i<4;++i)
             dsiG64Staging[21+i]=__atomic_load_n(&dsiG64FirstMs[i],
                 __ATOMIC_RELAXED);
+        // Stage64d overlay (record-only): publisher/accel/entry/IRQ.
+        dsiG64Staging[25]=__atomic_load_n(&dsiG64Publisher,
+            __ATOMIC_RELAXED);
+        auto *ctl=adlnTopologyController;
+        dsiG64Staging[26]=ctl && ctl->getMetaClass()->
+            getClassSize()>=0x1C20 &&
+            Display13FBMemory::field<uintptr_t>(ctl,0xC0)!=0;
+        dsiG64Staging[27]=__atomic_load_n(&dsiG64AccelEver,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[28]=__atomic_load_n(&dsiG64AccelFirstMs,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[29]=__atomic_load_n(&adlnSharedOwner,
+            __ATOMIC_ACQUIRE)!=nullptr;
+        dsiG64Staging[30]=__atomic_load_n(&dsiG64LastEntry,
+            __ATOMIC_RELAXED);
+        uint64_t entryTotal=0;
+        for(unsigned i=0;i<16;++i) {
+            dsiG64Staging[32+i]=__atomic_load_n(
+                &dsiG64EntryEnter[i],__ATOMIC_RELAXED);
+            entryTotal+=dsiG64Staging[32+i];
+            dsiG64Staging[48+i]=__atomic_load_n(
+                &dsiG64EntryExit[i],__ATOMIC_RELAXED);
+            dsiG64Staging[64+i]=__atomic_load_n(
+                &dsiG64EntryFirstMs[i],__ATOMIC_RELAXED);
+        }
+        dsiG64Staging[31]=entryTotal;
+        // IRQ counters are mutated under the IRQ lock in collect;
+        // atomic loads here are a diagnostic snapshot only (no
+        // lock taken inside the gate lock, no MMIO read).
+        auto &irq=display13FBIRQ;auto &st=irq.state;
+        const uint64_t irqNow[12]={
+            __atomic_load_n(&st.interrupts,__ATOMIC_RELAXED),
+            __atomic_load_n(&st.vblanks[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&st.flips[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&st.underruns[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&st.dsbErrors[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&st.collectFailures,__ATOMIC_RELAXED),
+            st.foreign,st.rawOr[0],
+            __atomic_load_n(&irq.processIRQEntries,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&irq.processDEEntries,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&irq.configureVBLRequests,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&irq.configureVBLSuppressed,
+                __ATOMIC_RELAXED)};
+        for(unsigned i=0;i<12;++i) {
+            const uint64_t base=__atomic_load_n(&dsiG64IrqBase[i],
+                __ATOMIC_RELAXED);
+            dsiG64Staging[80+i]=i>=6 && i<=7 ? irqNow[i] :
+                irqNow[i]>=base ? irqNow[i]-base : 0;
+        }
+        dsiG64Staging[92]=uint64_t(st.enabled)|
+            (uint64_t(st.faulted)<<8)|(uint64_t(st.active)<<16)|
+            (uint64_t(st.configured)<<24);
+        const uint64_t hb=dsiG64Staging[13];
+        dsiG64Staging[93]=hb>=dsiG64Staging[25] ?
+            hb-dsiG64Staging[25] : 0;
     }
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
@@ -178,7 +236,7 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             dsiG23Staging,sizeof(dsiG23Staging));
     }
     if(g64Valid) {
-        dsiG64Staging[0]=2;
+        dsiG64Staging[0]=3;
         root->setProperty("WEXDSIG64Receipt",
             dsiG64Staging,sizeof(dsiG64Staging));
     }
@@ -290,7 +348,7 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
         kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
             __ATOMIC_RELAXED) : 0;
     if(firstSeen || (total && total%60==0))
-        SYSLOG("igfx","WEX64c trace kind=%u code=%u ms=%llu "
+        SYSLOG("igfx","WEX64d trace kind=%u code=%u ms=%llu "
             "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
             "pcode8Blocked=%llu",kind,code,
             (unsigned long long)ms,
@@ -306,17 +364,100 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
                 &dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED));
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
-static thread_call_t dsiG64HeartbeatCall;
+void XE::dsiG64Entry(uint32_t id,bool enter) {
+    if(id>=16 || !dsiGateAcceptedReleased())return;
+    const uint64_t ms=dsiG64NowMs();
+    if(enter) {
+        __atomic_add_fetch(&dsiG64EntryEnter[id],1,
+            __ATOMIC_RELAXED);
+        uint64_t expected=0;
+        __atomic_compare_exchange_n(&dsiG64EntryFirstMs[id],
+            &expected,ms,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    } else __atomic_add_fetch(&dsiG64EntryExit[id],1,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG64LastEntry,
+        uint64_t(enter?6:7)|(uint64_t(id)<<8)|(ms<<16),
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG64LastAction,
+        uint64_t(enter?6:7)|(uint64_t(id)<<8)|(ms<<16),
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+void XE::dsiG64CaptureIrqBase() {
+    auto &irq=display13FBIRQ;auto &st=irq.state;
+    const uint64_t now[12]={
+        __atomic_load_n(&st.interrupts,__ATOMIC_RELAXED),
+        __atomic_load_n(&st.vblanks[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&st.flips[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&st.underruns[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&st.dsbErrors[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&st.collectFailures,__ATOMIC_RELAXED),
+        st.foreign,st.rawOr[0],
+        __atomic_load_n(&irq.processIRQEntries,__ATOMIC_RELAXED),
+        __atomic_load_n(&irq.processDEEntries,__ATOMIC_RELAXED),
+        __atomic_load_n(&irq.configureVBLRequests,
+            __ATOMIC_RELAXED),
+        __atomic_load_n(&irq.configureVBLSuppressed,
+            __ATOMIC_RELAXED)};
+    for(unsigned i=0;i<12;++i)
+        __atomic_store_n(&dsiG64IrqBase[i],now[i],
+            __ATOMIC_RELAXED);
+}
+// Stage64d heartbeat correction (Zhipu): the heartbeat thread
+// only increments and reschedules -- no SYSLOG, no registry
+// write -- so a stalled print cannot freeze the heartbeat
+// count. Printing/flushing live in the publisher thread; if
+// the publisher stalls, heartbeat-publisher lag [93] grows
+// while the heartbeat itself stays truthful.
+static thread_call_t dsiG64HeartbeatCall,dsiG64PublisherCall;
 void XE::dsiG64HeartbeatTick(void *,void *) {
     auto *xe=callbackXE;
     const uint64_t sec=__atomic_add_fetch(&xe->dsiG64Heartbeat,1,
         __ATOMIC_RELAXED);
-    const uint64_t last=__atomic_load_n(&xe->dsiG64LastAction,
+    if(sec<3600 && dsiG64HeartbeatCall) {
+        uint64_t deadline;
+        clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
+        thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
+    }
+}
+void XE::dsiG64PublisherTick(void *,void *) {
+    auto *xe=callbackXE;
+    const uint64_t pub=__atomic_add_fetch(&xe->dsiG64Publisher,1,
         __ATOMIC_RELAXED);
-    SYSLOG("igfx","WEX64c alive sec=%llu noop=%llu blocked=%llu "
-        "modeNoop=%llu flipNoop=%llu pcode8Blocked=%llu "
-        "lastKind=%llu lastCode=%llu lastMs=%llu",
-        (unsigned long long)sec,
+    // Sample accelerator field 0xC0 here (not in heartbeat):
+    // expected to stay null under -wex-noaccel; ever/first-ms
+    // prove whether registration ever landed.
+    auto *ctl=xe->adlnTopologyController;
+    if(ctl && ctl->getMetaClass()->getClassSize()>=0x1C20 &&
+       Display13FBMemory::field<uintptr_t>(ctl,0xC0)) {
+        uint64_t expected=0;
+        if(__atomic_compare_exchange_n(&xe->dsiG64AccelEver,
+               &expected,1,false,__ATOMIC_ACQ_REL,
+               __ATOMIC_RELAXED))
+            __atomic_store_n(&xe->dsiG64AccelFirstMs,
+                dsiG64NowMs(),__ATOMIC_RELAXED);
+    }
+    // Flush first, print second: a stalled SYSLOG then leaves a
+    // fresh registry receipt behind instead of a stale one.
+    __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
+    xe->flushDSIGateReceipt();
+    const uint64_t sec=__atomic_load_n(&xe->dsiG64Heartbeat,
+        __ATOMIC_RELAXED);
+    const uint64_t last=__atomic_load_n(&xe->dsiG64LastEntry,
+        __ATOMIC_RELAXED);
+    uint64_t enterTotal=0,exitTotal=0;
+    for(unsigned i=0;i<16;++i) {
+        enterTotal+=__atomic_load_n(&xe->dsiG64EntryEnter[i],
+            __ATOMIC_RELAXED);
+        exitTotal+=__atomic_load_n(&xe->dsiG64EntryExit[i],
+            __ATOMIC_RELAXED);
+    }
+    SYSLOG("igfx","WEX64d alive sec=%llu pub=%llu noop=%llu "
+        "blocked=%llu modeNoop=%llu flipNoop=%llu "
+        "pcode8Blocked=%llu entryIn=%llu entryOut=%llu "
+        "lastEntryKind=%llu lastEntryId=%llu lastEntryMs=%llu "
+        "accelEver=%llu",
+        (unsigned long long)sec,(unsigned long long)pub,
         (unsigned long long)__atomic_load_n(&xe->dsiGateNoopTotal,
             __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&xe->dsiGateBlockTotal,
@@ -327,15 +468,17 @@ void XE::dsiG64HeartbeatTick(void *,void *) {
             __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED),
+        (unsigned long long)enterTotal,
+        (unsigned long long)exitTotal,
         (unsigned long long)(last&0xFF),
         (unsigned long long)((last>>8)&0xFF),
-        (unsigned long long)(last>>16));
-    __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
-    xe->flushDSIGateReceipt();
-    if(sec<600 && dsiG64HeartbeatCall) {
+        (unsigned long long)(last>>16),
+        (unsigned long long)__atomic_load_n(&xe->dsiG64AccelEver,
+            __ATOMIC_RELAXED));
+    if(pub<3600 && dsiG64PublisherCall) {
         uint64_t deadline;
         clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
-        thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
+        thread_call_enter_delayed(dsiG64PublisherCall,deadline);
     }
 }
 void XE::dsiG64StartHeartbeat() {
@@ -343,13 +486,17 @@ void XE::dsiG64StartHeartbeat() {
     dsiG64HeartbeatCall=thread_call_allocate_with_options(
         XE::dsiG64HeartbeatTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
         THREAD_CALL_OPTIONS_ONCE);
-    if(!dsiG64HeartbeatCall) {
-        SYSLOG("igfx","WEX64c heartbeat alloc failed");return;
+    dsiG64PublisherCall=thread_call_allocate_with_options(
+        XE::dsiG64PublisherTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
+        THREAD_CALL_OPTIONS_ONCE);
+    if(!dsiG64HeartbeatCall || !dsiG64PublisherCall) {
+        SYSLOG("igfx","WEX64d heartbeat alloc failed");return;
     }
     uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
-    SYSLOG("igfx","WEX64c heartbeat started");
+    thread_call_enter_delayed(dsiG64PublisherCall,deadline);
+    SYSLOG("igfx","WEX64d heartbeat started");
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -519,13 +666,13 @@ void XE::parseDSIGate() {
         __sync_lock_release(&dsiGateLock);
     }
     if(dsiGateAcceptedReleased()) {
-        dsiG64Receipt[0]=2;
+        dsiG64Receipt[0]=3;
         dsiG64Receipt[1]=dsiGateLevel|
             (uint64_t(dsiGateEffectiveLevel())<<8)|(1ULL<<16)|
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX64c gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX64d gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
@@ -5569,11 +5716,12 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX64c accepted release "
+            SYSLOG("igfx","WEX64d accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,
                 (unsigned long long)acceptedReceipt[18]);
+            dsiG64CaptureIrqBase();
             dsiG64Trace(5,0);
         }
     }

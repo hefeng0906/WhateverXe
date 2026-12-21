@@ -56,6 +56,7 @@ struct XE {
  void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
  void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
  void dsiGateNoop(uint32_t=0){}
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
  void flushDSIGateReceipt(){}
  void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
  void dsiG15Own(uint32_t){}
