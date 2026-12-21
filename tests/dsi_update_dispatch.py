@@ -52,6 +52,10 @@ struct {IOLock *lock=nullptr;uint32_t restoreEpoch=0;IOService *controller=nullp
  struct {IOService *memoryFramebuffer=nullptr;bool destroyingPath=false;}pipe[3];
  Display13Transcoder::Bindings transcoders;}display13FBPower;
 struct {uint32_t clientMode=0x10000;uintptr_t changingThread=0;bool presentationFault=false;}dsiFixedMode;
+void *current_thread(){return reinterpret_cast<void *>(1);}
+struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
+ uint32_t allowedReg=0,allowedValue=0;volatile uint32_t armPermit=0;
+ uint32_t armPermitConsumed=0,permitRejectMask=0,nativeBypassed=0;}g20Window;
 const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode){
  static XELP::DSI::AppleAdapter::Timing t;
  return XELP::DSI::AppleAdapter::acceptsMode(mode,dsiFixedMode.clientMode)?&t:nullptr;
