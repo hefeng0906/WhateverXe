@@ -276,56 +276,56 @@ int main() {
         io.regs[0x6B400]^=1U<<12;io.regs[0x70008+bank]=0xC0000000;
         assert(latch(io,expected).status==Status::Conflict);
     }
-    // G15r dual-link WM: adopted canonical stays (2880,397.55MHz)
-    // linetime 58 this round; 4060/82 is the shadow plan only
-    // (firmware 0x45270=82, G14) until a later single-variable
-    // switch. Latch expects per-link register total 1440/active
-    // 1280, frame budget from adopted htotal. Legacy
-    // registerHtotal=0 keeps exact plan-total equality.
+    // G19 dual-link WM: adopted canonical is (4060,397.55MHz)
+    // linetime 82 (G18a enabled-only hardware proof, firmware
+    // 0x45270=82); 2880/58 is the shadow plan only. Latch
+    // expects per-link register total 1440/active 1280, frame
+    // budget from adopted htotal. Legacy registerHtotal=0
+    // keeps exact plan-total equality.
     assert(dualLinkWM(1,1,0,0,true,true));
     assert(!dualLinkWM(0,1,0,0,true,true) && !dualLinkWM(1,3,0,0,true,true) &&
            !dualLinkWM(1,1,1,0,true,true) && !dualLinkWM(1,1,0,1,true,true) &&
            !dualLinkWM(1,1,0,0,false,true) && !dualLinkWM(1,1,0,0,true,false));
-    assert(pipeLineTime(4060,397550000)==82);
-    assert(pipeLineTime(2880,397550000)==58); // adopted domain
-    auto dual=plan(2560,2880,397550000,2008,latency,true,true,1600);
-    assert(dual.status==Status::Complete && dual.htotal==2880 && dual.pixelHz==397550000);
-    auto dualShadow=plan(2560,4060,397550000,2008,latency,true,true,1600);
-    assert(dualShadow.status==Status::Complete && dualShadow.htotal==4060);
+    assert(pipeLineTime(4060,397550000)==82); // adopted domain
+    assert(pipeLineTime(2880,397550000)==58); // shadow domain
+    auto dual=plan(2560,4060,397550000,2008,latency,true,true,1600);
+    assert(dual.status==Status::Complete && dual.htotal==4060 && dual.pixelHz==397550000);
+    auto dualShadow=plan(2560,2880,397550000,2008,latency,true,true,1600);
+    assert(dualShadow.status==Status::Complete && dualShadow.htotal==2880);
     // G16 pre-veto dual evaluation: both plans from identical
     // inputs at the real allocation (2048) and actual CDCLK
     // 307.2MHz (nativeHz 614.4M). Plans may Complete while both
     // primary clockFits are false: that is insufficient CDCLK,
     // not WM plan failure, and 2880 vs 4060 cannot change it.
     auto g16=evaluateDual(2560,1600,397550000,2048,latency,true,
-        true,2880,4060,614400000,true);
+        true,4060,2880,614400000,true);
     assert(g16.canonical.status==Status::Complete &&
            g16.shadow.status==Status::Complete);
-    assert(g16.canonical.htotal==2880 && g16.shadow.htotal==4060);
+    assert(g16.canonical.htotal==4060 && g16.shadow.htotal==2880);
     assert(g16.fitsValid && !g16.bareFits &&
            !g16.canonicalFits && !g16.shadowFits);
     // Sufficient CDCLK (556.8MHz tier, nativeHz 1113.6M) fits
     // both; canonical stays adopted, shadow computability alone
     // is not a switch justification.
     auto g16Fast=evaluateDual(2560,1600,397550000,2048,latency,
-        true,true,2880,4060,1113600000,true);
+        true,true,4060,2880,1113600000,true);
     assert(g16Fast.bareFits && g16Fast.canonicalFits &&
            g16Fast.shadowFits);
-    // Canonical failure still computes/records the shadow
-    // (width beyond the 2880 canonical total fails WM0 while
-    // the 4060 shadow completes; production width is 2560,
-    // this proves shadow is not gated on canonical success).
+    // One plan failing still computes/records the other
+    // (width beyond the 2880 shadow total fails its WM0 while
+    // the 4060 canonical completes; production width is 2560,
+    // this proves neither plan is gated on the other).
     auto g16CanonicalFails=evaluateDual(3000,1600,397550000,2048,
-        latency,true,true,2880,4060,614400000,true);
-    assert(g16CanonicalFails.canonical.status!=Status::Complete &&
-           g16CanonicalFails.shadow.status==Status::Complete);
-    assert(g16CanonicalFails.shadow.htotal==4060 &&
+        latency,true,true,4060,2880,614400000,true);
+    assert(g16CanonicalFails.canonical.status==Status::Complete &&
+           g16CanonicalFails.shadow.status!=Status::Complete);
+    assert(g16CanonicalFails.shadow.htotal==2880 &&
            !g16CanonicalFails.canonicalFits &&
            !g16CanonicalFails.shadowFits);
     // Clock readout not Complete: plans still evaluate, fits
     // are unavailable (fitsValid false), never reported false.
     auto g16NoClock=evaluateDual(2560,1600,397550000,2048,latency,
-        true,true,2880,4060,0,false);
+        true,true,4060,2880,0,false);
     assert(g16NoClock.canonical.status==Status::Complete &&
            g16NoClock.shadow.status==Status::Complete);
     assert(!g16NoClock.fitsValid && !g16NoClock.bareFits &&
@@ -336,34 +336,34 @@ int main() {
     // first mismatch register/expected/observed exactly.
     uint32_t hwShadow[HardwareWMEntries],hwCanonical[HardwareWMEntries];
     for(unsigned i=0;i<HardwareWMEntries;++i) {
-        hwShadow[i]=expectedHardwareWM(g16.shadow,i,82);
-        hwCanonical[i]=expectedHardwareWM(g16.canonical,i,58);
+        hwShadow[i]=expectedHardwareWM(g16.shadow,i,58);
+        hwCanonical[i]=expectedHardwareWM(g16.canonical,i,82);
     }
-    const auto matchShadow=compareHardwareWM(g16.shadow,hwShadow,82);
+    const auto matchShadow=compareHardwareWM(g16.shadow,hwShadow,58);
     assert(matchShadow.complete && matchShadow.matchMask==0x3FF &&
            !matchShadow.mismatchMask &&
            matchShadow.firstIndex==UINT32_MAX);
     const auto shadowVsCanonical=
-        compareHardwareWM(g16.canonical,hwShadow,58);
+        compareHardwareWM(g16.canonical,hwShadow,82);
     assert(!shadowVsCanonical.complete &&
            shadowVsCanonical.mismatchMask);
     const auto matchCanonical=
-        compareHardwareWM(g16.canonical,hwCanonical,58);
+        compareHardwareWM(g16.canonical,hwCanonical,82);
     assert(matchCanonical.complete && matchCanonical.matchMask==0x3FF);
-    // Firmware linetime 82 alone never proves a shadow match:
-    // canonical registers with linetime 82 mismatch only there.
+    // Shadow linetime 58 alone never proves a canonical match:
+    // canonical registers with linetime 58 mismatch only there.
     uint32_t hwMixed[HardwareWMEntries];
     for(unsigned i=0;i<HardwareWMEntries;++i)hwMixed[i]=hwCanonical[i];
-    hwMixed[9]=82;
-    const auto mixed=compareHardwareWM(g16.canonical,hwMixed,58);
+    hwMixed[9]=58;
+    const auto mixed=compareHardwareWM(g16.canonical,hwMixed,82);
     assert(!mixed.complete && mixed.mismatchMask==(1U<<9) &&
            mixed.firstIndex==9 && mixed.firstRegister==0x45270 &&
-           mixed.firstExpected==58 && mixed.firstObserved==82);
-    const auto mixedShadow=compareHardwareWM(g16.shadow,hwMixed,82);
+           mixed.firstExpected==82 && mixed.firstObserved==58);
+    const auto mixedShadow=compareHardwareWM(g16.shadow,hwMixed,58);
     assert(!mixedShadow.complete && mixedShadow.mismatchMask);
     // First mismatch is the earliest differing entry.
     hwMixed[2]^=1;
-    const auto firstMixed=compareHardwareWM(g16.canonical,hwMixed,58);
+    const auto firstMixed=compareHardwareWM(g16.canonical,hwMixed,82);
     assert(firstMixed.firstIndex==2 &&
            firstMixed.firstRegister==0x70248 &&
            firstMixed.firstExpected==hwCanonical[2] &&
@@ -373,49 +373,81 @@ int main() {
     uint32_t hwFailed[HardwareWMEntries];
     for(unsigned i=0;i<HardwareWMEntries;++i)
         hwFailed[i]=expectedHardwareWM(
-            g16CanonicalFails.canonical,i,58);
-    assert(!compareHardwareWM(g16CanonicalFails.canonical,
+            g16CanonicalFails.shadow,i,58);
+    assert(!compareHardwareWM(g16CanonicalFails.shadow,
         hwFailed,58).complete);
-    // Enabled-only match (Kimi G17): firmware shape normal0
-    // (shadow +1 block) and SAGV enabled, every other level at
-    // the 0x4007 reset default, linetime 82. Shadow completes,
-    // canonical does not (SAGV + linetime), and WM0 beyond the
-    // +-1 block tolerance fails.
+    // Enabled-only match (Kimi G17, G19 canonical): firmware
+    // shape normal0 (canonical +1 block) and SAGV enabled,
+    // every other level at the 0x4007 reset default, linetime
+    // 82. Canonical completes, shadow does not (SAGV +
+    // linetime), and WM0 beyond the +-1 block tolerance fails.
     uint32_t hwFirmware[HardwareWMEntries];
     for(unsigned i=0;i<HardwareWMEntries;++i)hwFirmware[i]=0x4007;
-    hwFirmware[0]=hwShadow[0]+1;
-    hwFirmware[7]=hwShadow[7];
+    hwFirmware[0]=hwCanonical[0]+1;
+    hwFirmware[7]=hwCanonical[7];
     hwFirmware[9]=82;
-    const auto enabledShadow=
-        compareEnabledHardwareWM(g16.shadow,hwFirmware,82);
-    assert(enabledShadow.complete &&
-           enabledShadow.enabledMask==((1U<<0)|(1U<<7)|(1U<<9)) &&
-           !enabledShadow.mismatchMask);
     const auto enabledCanonical=
-        compareEnabledHardwareWM(g16.canonical,hwFirmware,58);
-    assert(!enabledCanonical.complete &&
-           enabledCanonical.mismatchMask==((1U<<7)|(1U<<9)));
-    hwFirmware[0]=hwShadow[0]+2;
-    assert(!compareEnabledHardwareWM(g16.shadow,hwFirmware,82).
+        compareEnabledHardwareWM(g16.canonical,hwFirmware,82);
+    assert(enabledCanonical.complete &&
+           enabledCanonical.enabledMask==((1U<<0)|(1U<<7)|(1U<<9)) &&
+           !enabledCanonical.mismatchMask);
+    const auto enabledShadow=
+        compareEnabledHardwareWM(g16.shadow,hwFirmware,58);
+    assert(!enabledShadow.complete &&
+           enabledShadow.mismatchMask==((1U<<7)|(1U<<9)));
+    hwFirmware[0]=hwCanonical[0]+2;
+    assert(!compareEnabledHardwareWM(g16.canonical,hwFirmware,82).
         complete);
+    // G19 inherited-clock ClockFits: donor formula fails at
+    // CDCLK 307.2MHz (nativeHz 614.4M) but inheritance passes
+    // when readback equals the firmware snapshot with zero
+    // underruns; any underrun, clock change, missing snapshot
+    // or unavailable readout revokes it. Donor fits alone
+    // still passes without inheritance.
+    const auto inherited=inheritedClockFits(false,true,
+        614400000,614400000,0);
+    assert(!inherited.donorFits && inherited.inherited &&
+           inherited.pass);
+    assert(!inheritedClockFits(false,true,614400000,
+        614400000,1).pass);
+    assert(!inheritedClockFits(false,true,1113600000,
+        614400000,0).pass);
+    assert(!inheritedClockFits(false,true,614400000,0,0).pass);
+    assert(!inheritedClockFits(false,false,614400000,
+        614400000,0).pass);
+    const auto donorOnly=inheritedClockFits(true,true,
+        1113600000,614400000,3);
+    assert(donorOnly.donorFits && !donorOnly.inherited &&
+           donorOnly.pass);
+    // G19 ipcUsed=ipcRaw plan: ipc only gates transition
+    // levels in the donor equations, so WM0 is identical with
+    // ipc on or off; the receipt records it to settle the
+    // 21-vs-22-block question on hardware evidence.
+    const auto ipcOff=plan(2560,4060,397550000,2048,latency,
+        false,true,1600);
+    assert(ipcOff.status==Status::Complete &&
+           ipcOff.normal[0].encoded()==
+               g16.canonical.normal[0].encoded() &&
+           !ipcOff.transition.enable &&
+           g16.canonical.transition.enable);
     assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
     LatchIO dualIO(dual);dualIO.clock=960000000;
     dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;
     dualIO.regs.erase(0x60000);dualIO.regs.erase(0x6000C);
     dualIO.regs[0x70008]=0;dualIO.regs[0x7B008]=0xC0000000;dualIO.regs[0x6B400]=0x80000006;
     dualIO.regs[0x70180]=0x94001008;dualIO.regs[0x70190]=(1599U<<16)|2559;
-    assert(dualIO.regs[0x45270]==58);
+    assert(dualIO.regs[0x45270]==82);
     auto dualSnap=dualIO.snapshot(dual);
     dualSnap.transcoders.dsi0Pipe=0;dualSnap.registerHtotal=1440;
     assert(clockFits(dualSnap,795100000) && clockFits(dualSnap,960000000));
     assert(!clockFits(dualSnap,614400000)); // CDCLK 307.2MHz档不够
     const auto dualProof=latch(dualIO,dualSnap);
-    assert(dualProof.status==Status::Complete && dualProof.budgetUs==37210);
+    assert(dualProof.status==Status::Complete && dualProof.budgetUs==52045);
     auto legacySnap=dualSnap;legacySnap.registerHtotal=0;
     assert(latch(dualIO,legacySnap).status==Status::Input);
     dualIO.regs[0x6B000]=(2879U<<16)|2559;
     assert(latch(dualIO,dualSnap).status==Status::Input);
-    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x45270]=82; // firmware value: latch vs adopted 58 mismatch is next round's switch evidence
+    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x45270]=58; // shadow linetime vs adopted 82 must mismatch
     assert(latch(dualIO,dualSnap).status==Status::Readback);
     LatchIO committed(p);const auto proof=latch(committed,committed.snapshot(p));
     assert(proof.status==Status::Complete && proof.frameBefore==100 && proof.frameAfter==101 && proof.waitUs==2000);

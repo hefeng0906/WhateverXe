@@ -75,12 +75,12 @@
 //   [25]=evidence valid bits (bit0 heartbeat, bit1 regs, bit2 WM
 //        shadow, bit3 veto IRQ snapshot; the enable IRQ snapshot
 //        lives in WEXDSIIRQLive v2 words [51..58])
-//   [26..37]=WM adopted canonical 2880: htotal, linetime,
+//   [26..37]=WM adopted canonical (G19: 4060): htotal, linetime,
 //        status|allocation<<32, normal0 encoded, normal0 minimum,
 //        transition encoded, transition minimum, sagv encoded,
 //        sagv minimum, maxMinimum, allocation-maxMinimum (signed),
 //        enabled-level mask
-//   [38..49]=same for the 4060 shadow plan (record only, never used)
+//   [38..49]=same for the shadow plan (G19: 2880, record only)
 //   [50..57]=typed noop counts: cursorImage, cursorState, flip,
 //        gamma, csc, planeGamma, gammaTable, mode
 //   [58]=flipTxn entry [59]=flipTxn exit [60]=mode entry
@@ -262,13 +262,16 @@ struct Publisher {
     void published() {dirty=false;}
     void abandoned() { /* dirty intentionally retained */ }
 };
-// Vblank heartbeat verdict for the enable->adopt window. The window
-// is ~120ms (~7 frames at 60Hz): >=3 delivered vblanks proves pipe
+// Vblank heartbeat verdict for the enable->adopt window. G19
+// extends the window to 1100ms (>1s, ~65 frames at 58.8Hz) so the
+// frame rate is measured, not just presence: >=3 delivered
+// vblanks proves pipe
 // vblank reached the counting path (it does not by itself prove
 // the panel TE source), 0 stops the level, 1-2 is ambiguous. Zero
 // vblanks must be read with rawOr/collectFailures/ProcessIRQ/DE/
 // ConfigureVBL deltas and t0/t1 masks in WEXDSIG15Trace; the frame
 // counter is auxiliary evidence only.
+constexpr uint32_t HeartbeatWindowMs=1100;
 enum class Heartbeat : uint32_t {
     NotRun=0,Pass=1,Ambiguous=2,StopNoVblankFrameAdvances=3,
     StopNoVblankNoFrame=4,Skipped=5
@@ -354,7 +357,8 @@ inline void traceOwn(uint64_t trace[80],uint32_t ownershipAdd) {
 // both WM plans unsampled (G15r all-zero groups were missing data,
 // not plan failure). Before the veto poisons state, one read-only
 // evaluation records the real plane/DDB/latency inputs, both plans
-// (canonical 2880/58, shadow 4060/82) and primary-only clockFits at
+// (G19 canonical 4060/82, shadow 2880/58) and primary-only
+// clockFits at
 // the freshly read CDCLK. It never writes a register, a plane WM
 // field or pipe WM state, never calls donor org, and its result
 // cannot change the veto. Layout (decoder: decode_diag_g16.py):
@@ -522,30 +526,27 @@ constexpr uint32_t g17Verdict(bool sampled,bool hardwareMatch,
 }
 constexpr unsigned G17Words=80;
 
-// G18a read-only latch dry run (WEXDSIG18LatchDryRunReceipt,
-// 96x uint64). G17 proved the inherited WM state matches neither
-// plan; the donor latch path (adlnVerifyWMLatch -> latch) has
-// several gates before its clockFits/linetime dead points, and
-// their order on this machine was static inference only. This
-// receipt replays that order read-only in the same pre-veto
-// capture, against the hypothetical canonical plan WMSetup would
-// have stored, recording every check (not short-circuiting) so
-// one boot shows the full pass/fail map and the first failing
-// gate. It also samples the controller wm0Only byte directly
-// (the pipe copy is only filled by a real program), the other
-// planes of pipe0, pipes B/C when their banks are powered
-// (unpowered banks are never read), and the DBUF/MBUS
-// neighbourhood. Zero register writes, no arm/flush/wait, no
-// program/latch state filled, veto unchanged. FrameAdvance is
-// two samples with no wait: a zero delta is recorded as not
-// proven, not as a latch failure.
+// G19 read-only latch dry run (WEXDSIG18LatchDryRunReceipt v2,
+// 96x uint64; property name kept so diag collection is unchanged).
+// G18a/stage58 proved on hardware: 4060/82 enabled-only match
+// complete, latch fail order ProgramComplete -> ClockFits ->
+// Linetime -> WMRegisters -> FrameAdvance, wm0Only=0. G19 is the
+// zero-write merge: canonical switches to 4060/82 (2880/58
+// shadow), FrameAdvance waits for the frame counter to change
+// (bounded, reads only), ClockFits uses the inherited-clock rule
+// (CDCLK readback == firmware snapshot and underruns==0, donor
+// formula result recorded separately), the receipt adds the
+// ipcUsed=ipcRaw WM0 plan value, and the heartbeat window is
+// 1100ms. Expected latch fail: ProgramComplete only. Zero
+// register writes, no arm/flush, no CDCLK raise, no select()
+// change, no program/latch state filled, L2 veto unchanged.
 // Check order mirrors adlnVerifyWMLatch then latch():
 //   0 IdentityPath      binding Complete, pipe0/ddi0
 //   1 ScalerObject      scaler size, fb+0x4A48, path+0x35F0
 //   2 PipeControl       transcoder conf enable pair
 //   3 ProgramComplete   wmProgram[0] Complete (cursor inactive)
 //   4 DDBRawValid       tracked primary/cursor raw encodable
-//   5 ClockFits         canonical plan at current CDCLK
+//   5 ClockFits         donor fits OR inherited clock (G19)
 //   6 PlanComplete      canonical Complete, normal0+sagv enabled
 //   7 PoweredWells      pipe0 bank powered
 //   8 TimingGeometry    ht/vt vs per-link register total 1440
@@ -560,11 +561,12 @@ constexpr unsigned G17Words=80;
 //  17 CursorDDB         hardware raw vs tracked expectation
 //  18 IPCRegister       0x45004 vs snapshot raw
 //  19 PrimarySurface    SURF vs wmSurface[0]
-//  20 WMRegisters       verifyWM set, controller wm0Only applied
-//  21 FrameAdvance      framecount delta over the capture
+//  20 WMRegisters       enabled-only match complete (G19;
+//                        full verifyWM mismatch in [26..29])
+//  21 FrameAdvance      framecount change within bounded wait
 //  22 LiveSurface       live surface vs wmSurface[0]
 // Layout (decoder: decode_diag_g18.py):
-//   [0]=1 version
+//   [0]=2 version (G19; v1 was G18a canonical 2880/58)
 //   [1]=verdict | g16Reason<<8 | effective<<16 |
 //       configured<<24 | sampled<<32 | powered<<40
 //   [2]=prerequisite bitmap  [3]=identity bitmap
@@ -614,7 +616,18 @@ constexpr unsigned G17Words=80;
 //        shadow blocks<<32
 //   [79]=shadow subset fits|linetime<<1|enabledMatch<<2|
 //        fullWMMatch<<3
-//   [80..95]=reserved
+//   [80]=G19 flags: donorCanonicalFits|inheritedClock<<1|
+//        clockFitsPass<<2|firmwareSnapshotValid<<3|
+//        underrunZero<<4|frameWaited<<5|frameWaitTimeout<<6|
+//        ipcRawPlanComplete<<7|ipcRawWM0MatchesHw<<8
+//   [81]=firmware snapshot nativeHz (trace slot0, after allocate)
+//   [82]=pipe0 underruns at capture (UINT64_MAX if unavailable)
+//   [83]=frame wait us|wait budget us<<32
+//   [84]=ipcRaw-plan normal0 encoded|lines<<32
+//   [85]=ipcRaw-plan status|normal0 minimum<<32
+//   [86]=ipcRaw-plan sagv encoded|transition encoded<<32
+//   [87]=canonical htotal|shadow htotal<<32
+//   [88..95]=reserved
 enum G18Verdict : uint32_t {
     G18NotReady=0,G18Power=1,G18Identity=2,G18DryRunSampled=3
 };
@@ -625,5 +638,7 @@ constexpr uint32_t g18FirstFail(uint32_t passMask) {
     return UINT32_MAX;
 }
 constexpr unsigned G18Words=96;
+// G19 FrameAdvance bounded wait: ~3 frames at 58.8Hz.
+constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 } } }
 #endif

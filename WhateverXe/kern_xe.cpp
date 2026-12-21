@@ -10964,8 +10964,8 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		const bool yTiled=!cursor && ((ctl>>10)&7)==4;
 		const uint32_t width=cursor ? Display13FBMemory::field<uint32_t>(fb,0x4278) : (Display13FBMemory::field<uint32_t>(plane,0x11C)&0x1FFF)+1;
 		const auto rawHtotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
-		// G15r: dual-link WM canonical stays (2880, mode clock)
-		// this round; donor path htotal and
+		// G19: dual-link WM canonical is (4060, mode clock);
+		// donor path htotal and
 		// adjustPixelClock semantics are unknown for this panel and
 		// would silently fork plan/linetime/latch. Raw stays in
 		// inputs[20] so diag shows the donor value beside canonical.
@@ -10993,14 +10993,13 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(dualWM && !cursor &&
 			   p.status==Display13WM::Status::Complete) {
-				// G15r evidence only: 4060 shadow plan with
+				// G19 evidence only: 2880 shadow plan with
 				// identical inputs, plus the read-only
 				// 0x45270/0x4438C/DDB snapshot. The adopted
-				// 2880 canonical plan above is what WM setup,
-				// PipeWMSetup linetime and latch all consume;
-				// canonical switch is a later single-variable
-				// round (Kimi review), not this package.
-				const auto shadow=Display13WM::plan(width,4060,pixel,
+				// 4060 canonical plan above is what WM setup,
+				// PipeWMSetup linetime and latch all consume.
+				const auto shadow=Display13WM::plan(width,
+					callbackXE->dsiProfile.wmShadowHtotal(),pixel,
 					range.end-range.start,c.latency,
 					(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),
 					yTiled,((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
@@ -11083,7 +11082,7 @@ void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject 
 		// true excludes the primary plane's extra downscale multiplier, as in
 		// the original pipe calculation (distinct from plane WM computation).
 		auto crtc=params ? params : reinterpret_cast<uint8_t *>(path)+0x128;
-		// G15r dual-link canonical pair (see adlnWMSetup). This entry can
+		// G19 dual-link canonical pair (see adlnWMSetup). This entry can
 		// run before binding completes, so identity is the config record
 		// (config[0]==0) plus pipe field 0, not a Complete binding.
 		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,

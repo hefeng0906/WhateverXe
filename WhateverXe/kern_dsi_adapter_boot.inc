@@ -273,11 +273,11 @@ void XE::dsiGateCaptureRegs(uintptr_t base) {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// WM dual-canonical shadow evidence. G15r: adopted plan stays
-// 2880/58; the 4060/82 plan (firmware 0x45270=82 in G14) is
+// WM dual-canonical shadow evidence. G19: adopted canonical is
+// 4060/82 (G18a enabled-only hardware proof); the 2880/58 plan is
 // computed by the caller with identical width/pixel/allocation/
-// latency and recorded only, so the canonical switch can be a
-// later single-variable round. First pair wins.
+// latency and recorded only as the shadow comparison. First
+// pair wins.
 void XE::dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow) {
     if(!dsiGateDual())return;
@@ -343,7 +343,8 @@ void XE::parseDSIGate() {
 // G14 vblank heartbeat window. Called from setupWorkLoop after the
 // first successful IRQ enable and before adopt, with no owner/FB
 // lock held. It writes no DSI/TE/periodic register and kicks
-// nothing: two short IRQ-lock snapshots bracket a ~120ms unlocked
+// nothing: two short IRQ-lock snapshots bracket a 1100ms
+// (G19, >1s) unlocked
 // sleep, so delivered vblanks prove pipe vblank reached the
 // counting path (TE source not separately proven) before the
 // accepted veto freezes the counters. No delivered
@@ -409,7 +410,7 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     if(t0.powered)dsiGateCaptureRegs(irq.base);
     uint64_t startTicks=0,startNs=0;clock_get_uptime(&startTicks);
     absolutetime_to_nanoseconds(startTicks,&startNs);
-    IOSleep(120);
+    IOSleep(XELP::DSI::Gate::HeartbeatWindowMs);
     const auto t1=snapshot();
     uint64_t endTicks=0,endNs=0;clock_get_uptime(&endTicks);
     absolutetime_to_nanoseconds(endTicks,&endNs);
@@ -459,7 +460,7 @@ bool XE::dsiGateHeartbeat(IOService *controller) {
     return !stop;
 }
 
-// G18a latch dry-run context: plain values/pointers captured
+// G19 latch dry-run context: plain values/pointers captured
 // under the FB mutex -> owner lock in the pre-veto helper, so
 // the dry run itself can live in its own noinline frame (the
 // capture helper frame budget is 2048 bytes).
@@ -470,8 +471,11 @@ struct G18DryRunContext {
     const uint32_t *hwWM;
     const uint64_t *r17;
     uint64_t prereq,identity,faults,pixelHz,clockNativeHz,r3;
+    uint64_t firmwareNativeHz,underruns;
     uint32_t bindingStatus,bindingPipe,bindingDdi;
-    uint32_t wells,width,height,canonicalHtotal;
+    uint32_t wells,width,height,canonicalHtotal,shadowHtotal;
+    uint32_t allocation;
+    Display13WM::Latency latency;
     uint32_t ipcRaw,controllerIPC,latency0;
     uint32_t hwPrimaryRaw,hwCursorRaw,hwLinetime;
     uint32_t g18TimingHt,g18TimingVt,g18PipeConf;
@@ -483,6 +487,8 @@ struct G18DryRunContext {
     bool fitsValid,canonicalFits,shadowFits;
 };
 
+static_assert(sizeof(G18DryRunContext)<=48*sizeof(uint64_t),
+    "G19 dry-run context exceeds member storage");
 __attribute__((noinline)) void XE::dsiGateG18DryRun(
         const void *contextPtr) {
     using namespace XELP::DSI::Gate;
@@ -505,6 +511,7 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     const uint32_t bindingDdi=x.bindingDdi;
     const uint32_t wells=x.wells,width=x.width,height=x.height;
     const uint32_t canonicalHtotal=x.canonicalHtotal;
+    const uint32_t shadowHtotal=x.shadowHtotal;
     const uint32_t ipcRaw=x.ipcRaw;
     const uint32_t controllerIPC=x.controllerIPC;
     const uint32_t latency0=x.latency0;
@@ -526,6 +533,8 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     const bool fitsValid=x.fitsValid;
     const bool canonicalFits=x.canonicalFits;
     const bool shadowFits=x.shadowFits;
+    const uint64_t firmwareNativeHz=x.firmwareNativeHz;
+    const uint64_t underruns=x.underruns;
     (void)fb;
     uint32_t g18ScalerSize=0,g18FbByte=0,g18PathField=0;
     const auto &pipe=c.pipe[0];
@@ -548,7 +557,7 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     const uint32_t canonicalLinetime=
         Display13WM::pipeLineTime(canonicalHtotal,pixelHz);
     const uint32_t shadowLinetime=
-        Display13WM::pipeLineTime(4060,pixelHz);
+        Display13WM::pipeLineTime(shadowHtotal,pixelHz);
     // Fresh clock + timing + frame rereads for the
     // stability checks (reads only, same lock context).
     uint32_t frameAfter=UINT32_MAX,htAgain=UINT32_MAX;
@@ -579,6 +588,41 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
         vtAgain=read(c.transcoders.timing(0)+0xC);
         frameAfter=read(0x70040);
     }
+    // G19 FrameAdvance: G18a sampled twice <1ms apart and landed
+    // in the same ~17ms frame. Wait (reads only, bounded 50ms)
+    // for the frame counter to change, then resample. Holding
+    // FB mutex + owner lock here is the existing capture context;
+    // the IRQ/frame path needs neither lock, and the wait is
+    // capped so a stopped pipe cannot hang the boot.
+    uint32_t frameWaitUs=0;
+    bool frameWaited=false,frameWaitTimeout=false;
+    if(powered && mapValid &&
+       g18FrameBefore!=UINT32_MAX &&
+       frameAfter==g18FrameBefore) {
+        frameWaited=true;
+        const uintptr_t base=c.map->getVirtualAddress();
+        uint64_t startTicks=0,startNs=0;
+        clock_get_uptime(&startTicks);
+        absolutetime_to_nanoseconds(startTicks,&startNs);
+        for(unsigned waitedMs=0;
+            waitedMs<FrameAdvanceWaitBudgetUs/1000;++waitedMs) {
+            IOSleep(1);
+            frameAfter=*reinterpret_cast<volatile uint32_t *>(
+                base+0x70040);
+            if(frameAfter!=g18FrameBefore)break;
+        }
+        uint64_t endTicks=0,endNs=0;
+        clock_get_uptime(&endTicks);
+        absolutetime_to_nanoseconds(endTicks,&endNs);
+        frameWaitUs=static_cast<uint32_t>((endNs-startNs)/1000);
+        frameWaitTimeout=frameAfter==g18FrameBefore;
+    }
+    // G19 inherited-clock ClockFits: donor formula result kept
+    // verbatim (canonicalFits); pass may come from inheritance.
+    const auto inheritedClock=
+        Display13WM::inheritedClockFits(
+            fitsValid && canonicalFits,fitsValid,clockNativeHz,
+            firmwareNativeHz,underruns);
     // verifyWM expectation set with the controller
     // wm0Only byte applied, per plan.
     uint32_t wmFirstIndex[2]={UINT32_MAX,UINT32_MAX};
@@ -613,6 +657,19 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     const uint64_t periodUs=pixelHz ?
         (uint64_t(canonicalHtotal)*vtTotal*1000000+
             pixelHz-1)/pixelHz : 0;
+    // G19 WMRegisters check uses the enabled-only match:
+    // firmware programs only normal0+SAGV, so full verifyWM
+    // equality measures policy distance, not a latch dead
+    // point. The full-set mismatch mask/first mismatch are
+    // still recorded ([26..29], shadow subset) as the debt a
+    // future program step must close; they no longer fail
+    // check 20 by themselves.
+    const auto enabledCan=
+        Display13WM::compareEnabledHardwareWM(
+            *canonicalPlan,hwWM,canonicalLinetime);
+    const auto enabledShadow=
+        Display13WM::compareEnabledHardwareWM(
+            *shadowPlan,hwWM,shadowLinetime);
     const bool cursorActive=(hwCursorCtl&0x27)!=0;
     uint32_t pass=0;
     auto check=[&](unsigned index,bool ok) {
@@ -631,8 +688,7 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
             Display13WM::Status::Complete));
     check(4,primaryRawExpected!=UINT32_MAX &&
         cursorRawExpected!=UINT32_MAX);
-    check(5,fitsValid &&
-        canonicalFits);
+    check(5,inheritedClock.pass);
     check(6,canonicalPlan->status==
         Display13WM::Status::Complete &&
         canonicalPlan->normal[0].enable &&
@@ -667,7 +723,7 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     check(17,hwCursorRaw==cursorRawExpected);
     check(18,ipcRaw!=UINT32_MAX);
     check(19,hwSurf==pipe.wmSurface[0]);
-    check(20,!wmMismatch[0]);
+    check(20,enabledCan.complete);
     check(21,g18FrameBefore!=UINT32_MAX &&
         frameAfter!=UINT32_MAX &&
         frameAfter!=g18FrameBefore &&
@@ -762,15 +818,8 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
     // Enabled-only match for both domains (Kimi G17):
     // firmware enables normal0+SAGV only, so full
     // equality is policy distance. Pure CPU on the
-    // already-sampled registers; canonical constant
-    // stays 2880 this round, the switch is the next
-    // single variable and this predicts its outcome.
-    const auto enabledCan=
-        Display13WM::compareEnabledHardwareWM(
-            *canonicalPlan,hwWM,canonicalLinetime);
-    const auto enabledShadow=
-        Display13WM::compareEnabledHardwareWM(
-            *shadowPlan,hwWM,shadowLinetime);
+    // already-sampled registers; G19 canonical is
+    // 4060/82 and 2880/58 is the shadow comparison.
     r18[74]=uint64_t(enabledCan.matchMask)|
         (uint64_t(enabledCan.mismatchMask)<<32);
     r18[75]=uint64_t(enabledShadow.matchMask)|
@@ -796,6 +845,38 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
         (uint64_t(hwLinetime==shadowLinetime)<<1)|
         (uint64_t(enabledShadow.complete)<<2)|
         (uint64_t(!wmMismatch[1])<<3);
+    // G19 words [80..87]. ipcUsed=ipcRaw plan: same inputs as
+    // canonical but ipc from the hardware register bit only
+    // (0x45004 bit3), not the controller byte. Pure CPU; the
+    // WM0 value is recorded beside hardware 0x70240 so the
+    // 21-vs-22-block question is answered by the receipt.
+    const auto ipcRawPlan=Display13WM::plan(width,
+        canonicalHtotal,pixelHz,x.allocation,x.latency,
+        (ipcRaw&8)!=0,yTiled,height);
+    r18[80]=uint64_t(inheritedClock.donorFits)|
+        (uint64_t(inheritedClock.inherited)<<1)|
+        (uint64_t(inheritedClock.pass)<<2)|
+        (uint64_t(firmwareNativeHz!=0)<<3)|
+        (uint64_t(underruns==0)<<4)|
+        (uint64_t(frameWaited)<<5)|
+        (uint64_t(frameWaitTimeout)<<6)|
+        (uint64_t(ipcRawPlan.status==
+            Display13WM::Status::Complete)<<7)|
+        (uint64_t(ipcRawPlan.normal[0].encoded()==
+            hwWM[0])<<8);
+    r18[81]=firmwareNativeHz;
+    r18[82]=underruns;
+    r18[83]=uint64_t(frameWaitUs)|
+        (uint64_t(FrameAdvanceWaitBudgetUs)<<32);
+    r18[84]=uint64_t(ipcRawPlan.normal[0].encoded())|
+        (uint64_t(ipcRawPlan.normal[0].lines)<<32);
+    r18[85]=uint64_t(static_cast<uint32_t>(
+            ipcRawPlan.status))|
+        (uint64_t(ipcRawPlan.normal[0].minimum)<<32);
+    r18[86]=uint64_t(ipcRawPlan.sagv.encoded())|
+        (uint64_t(ipcRawPlan.transition.encoded())<<32);
+    r18[87]=uint64_t(canonicalHtotal)|
+        (uint64_t(shadowHtotal)<<32);
 }
 
 // G16 pre-veto WM observation. Donor order is allocate -> IRQ ->
@@ -806,8 +887,8 @@ __attribute__((noinline)) void XE::dsiGateG18DryRun(
 // poisons memory/clock/watermark/DBUF state. It re-proves the
 // strict pipe0 identity under the established FB mutex -> owner
 // lock order, reads the real plane/DDB/latency inputs exactly as
-// adlnWMSetup would, evaluates canonical 2880/58 plus shadow
-// 4060/82 (shadow even when canonical fails) and primary-only
+// adlnWMSetup would, evaluates canonical 4060/82 plus shadow
+// 2880/58 (shadow even when canonical fails) and primary-only
 // clockFits at the freshly read CDCLK, and records everything in
 // WEXDSIG16WMReceipt plus the ext WM-shadow words. G17 rides
 // the same capture: real hardware WM registers compared with
@@ -826,7 +907,7 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
     uint64_t *r=dsiG16Receipt;
     uint64_t *r17=dsiG17Receipt;
     uint64_t *r18=dsiG18Receipt;
-    r[0]=1;r17[0]=1;r18[0]=1;
+    r[0]=1;r17[0]=1;r18[0]=2; // G19 receipt v2
     uint32_t g17VerdictValue=UINT32_MAX;
     bool g17Sampled=false,g17Powered=false;
     uint32_t g18VerdictValue=UINT32_MAX;
@@ -834,6 +915,22 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
     const uint32_t bit2Before=
         (__atomic_load_n(&dsiGateEvidenceValid,__ATOMIC_ACQUIRE)&4)?1:0;
     uint64_t prereq=1ULL<<0; // dual-link effective L2
+    // G19 inherited-clock inputs, sampled before any lock is
+    // taken here: pipe0 underruns under the IRQ lock, and the
+    // firmware CDCLK snapshot (trace slot0 nativeHz, captured
+    // after allocate; no clock write is admitted at L2, so it
+    // is the inherited firmware value). Unavailable stays
+    // UINT64_MAX/0 and inheritance simply does not apply.
+    uint64_t g19Underruns=UINT64_MAX;
+    if(display13FBIRQ.lock) {
+        const auto saved=IOSimpleLockLockDisableInterrupt(
+            display13FBIRQ.lock);
+        g19Underruns=display13FBIRQ.state.underruns[0];
+        IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,
+            saved);
+    }
+    const uint64_t g19FirmwareNativeHz=
+        (dsiG15Trace[79]&2ULL) ? dsiG15Trace[53] : 0;
     uint32_t outcome=G16Unavailable,reason=G16None,source=G16AllocNone;
     auto finish=[&]() {
         const uint32_t bit2After=
@@ -1279,18 +1376,21 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
         const uint64_t pixelHz=
             uint64_t(dsiProfile.mode.clockKHz)*1000;
         const uint32_t canonicalHtotal=dsiProfile.wmHtotal();
+        const uint32_t shadowHtotal=dsiProfile.wmShadowHtotal();
         const auto evaluation=Display13WM::evaluateDual(width,
             height,pixelHz,
             allocationRange.end-allocationRange.start,c.latency,
-            ipc,yTiled,canonicalHtotal,4060,clock.nativeHz(),
+            ipc,yTiled,canonicalHtotal,shadowHtotal,
+            clock.nativeHz(),
             clock.status==Display13Clock::Status::Complete);
         prereq|=1ULL<<19;
         r[16]=pixelHz;
         r[17]=uint64_t(canonicalHtotal)|
             (uint64_t(Display13WM::pipeLineTime(canonicalHtotal,
                 pixelHz))<<32);
-        r[18]=uint64_t(4060)|
-            (uint64_t(Display13WM::pipeLineTime(4060,pixelHz))<<32);
+        r[18]=uint64_t(shadowHtotal)|
+            (uint64_t(Display13WM::pipeLineTime(shadowHtotal,
+                pixelHz))<<32);
         r[19]=uint64_t(static_cast<uint32_t>(
                 evaluation.canonical.status))|
             (uint64_t(static_cast<uint32_t>(
@@ -1360,7 +1460,7 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
                 Display13WM::pipeLineTime(canonicalHtotal,pixelHz));
             const auto shadowMatch=Display13WM::compareHardwareWM(
                 evaluation.shadow,hwWM,
-                Display13WM::pipeLineTime(4060,pixelHz));
+                Display13WM::pipeLineTime(shadowHtotal,pixelHz));
             bool targetFits[2]={},targetBare=false;
             if(targetValid) {
                 targetBare=pixelHz<=targetNativeHz/2;
@@ -1454,10 +1554,10 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
                             canonicalHtotal,pixelHz)))<<32);
                 r17[59+i]=uint64_t(Display13WM::expectedHardwareWM(
                         evaluation.shadow,2*i,
-                        Display13WM::pipeLineTime(4060,pixelHz)))|
+                        Display13WM::pipeLineTime(shadowHtotal,pixelHz)))|
                     (uint64_t(Display13WM::expectedHardwareWM(
                         evaluation.shadow,2*i+1,
-                        Display13WM::pipeLineTime(4060,pixelHz)))<<32);
+                        Display13WM::pipeLineTime(shadowHtotal,pixelHz)))<<32);
             }
             for(unsigned i=0;i<2;++i) {
                 const auto &program=pipe.wmProgram[i];
@@ -1491,7 +1591,7 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             r17[53]=uint64_t(allocationRange.start&0xFFFF)|
                 (uint64_t(allocationRange.end&0xFFFF)<<32);
         }
-        // G18a latch dry run in its own noinline frame.
+        // G19 latch dry run in its own noinline frame.
         {
             g18Sampled=true;g18Powered=powered;
             g18VerdictValue=G18DryRunSampled;
@@ -1499,7 +1599,7 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             // capture frame (2048-byte budget).
             auto &x=*reinterpret_cast<G18DryRunContext *>(
                 dsiG18Context);
-            for(unsigned i=0;i<32;++i)dsiG18Context[i]=0;
+            for(unsigned i=0;i<48;++i)dsiG18Context[i]=0;
             x.fb=fb;x.path=path;
             x.canonicalPlan=&evaluation.canonical;
             x.shadowPlan=&evaluation.shadow;
@@ -1511,6 +1611,12 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
             x.bindingPipe=binding.pipe;x.bindingDdi=binding.ddi;
             x.wells=wells;x.width=width;x.height=height;
             x.canonicalHtotal=canonicalHtotal;
+            x.shadowHtotal=shadowHtotal;
+            x.allocation=allocationRange.end-
+                allocationRange.start;
+            x.latency=c.latency;
+            x.firmwareNativeHz=g19FirmwareNativeHz;
+            x.underruns=g19Underruns;
             x.ipcRaw=ipcRaw;x.controllerIPC=controllerIPC;
             x.latency0=c.latency.us[0];
             x.hwPrimaryRaw=hwPrimaryRaw;

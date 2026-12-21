@@ -251,12 +251,12 @@ private:
     // for a decision and never fills program/latch state.
     uint64_t dsiG17Receipt[80] {},dsiG17Staging[80] {};
     volatile uint32_t dsiG17Valid {};
-    // G18a read-only latch dry run
-    // (WEXDSIG18LatchDryRunReceipt, 96 words; layout in
+    // G19 read-only latch dry run
+    // (WEXDSIG18LatchDryRunReceipt v2, 96 words; layout in
     // kern_dsi_gate.hpp). Same one-shot pre-veto helper and
     // publication path as G16/G17; zero register writes.
     uint64_t dsiG18Receipt[96] {},dsiG18Staging[96] {};
-    uint64_t dsiG18Context[32] {};
+    uint64_t dsiG18Context[48] {};
     volatile uint32_t dsiG18Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
@@ -295,13 +295,14 @@ private:
     void dsiGateTxnExit(uint32_t kind,uint32_t result);
     void dsiGateTxnOrg(uint32_t kind);
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
-    // locks held, ~120ms. Returns false when the level must stop
+    // locks held, 1100ms (G19). Returns false when the level
+    // must stop
     // (no delivered vblank): IRQ is disabled and adopt is skipped.
     bool dsiGateHeartbeat(IOService *controller);
     // Read-only evidence capture (0x45270/0x4438C/DDB) from a caller
     // that already proved pipe0 powered; first capture wins.
     void dsiGateCaptureRegs(uintptr_t base);
-    // WM dual-canonical shadow plans (2880 adopted vs 4060 shadow):
+    // WM dual-canonical shadow plans (4060 adopted vs 2880 shadow):
     // levels/minimum/allocation margin recorded only, never used.
     void dsiGateWMShadow(const Display13WM::Plan &canonical,
                          const Display13WM::Plan &shadow);

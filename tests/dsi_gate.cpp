@@ -295,7 +295,10 @@ int main() {
            G17MissingLatch);
     assert(g17Verdict(true,true,true,true,true,true,true)==
            G17ReadyForLaterReview);
-    // G18a latch dry run: firstFail is the lowest failing check
+    // G19 windows: heartbeat >1s, FrameAdvance wait bounded.
+    assert(HeartbeatWindowMs>=1000);
+    assert(FrameAdvanceWaitBudgetUs==50000);
+    // G18a/G19 latch dry run: firstFail is the lowest failing check
     // in latch order (program gate precedes clockFits, which
     // precedes linetime/WM registers); all-pass has no fail.
     assert(G18Words==96);

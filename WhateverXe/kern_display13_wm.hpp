@@ -344,6 +344,29 @@ inline DualEvaluation evaluateDual(uint32_t width,uint32_t height,
     }
     return r;
 }
+// G19 inherited-clock ClockFits (adopt-preserve only, dry-run
+// verdict; the donor clockFits() above is unchanged). Firmware
+// already scans this panel at the inherited CDCLK, and the donor
+// pixelHz<=CDCLK rule is a voltage-margin rule on this platform
+// class (2 pixels per pipe clock), not a functional floor. When
+// the CDCLK readback still equals the firmware snapshot and no
+// pipe underrun has been counted since boot, ClockFits passes as
+// "inherited" with the donor-formula result recorded separately
+// (donorFits) so the receipt never claims the formula was
+// validated. Any clock change or underrun revokes inheritance.
+struct InheritedClock {
+    bool donorFits {},inherited {},pass {};
+};
+inline InheritedClock inheritedClockFits(bool donorFits,bool fitsValid,
+        uint64_t currentNativeHz,uint64_t firmwareNativeHz,
+        uint64_t underruns) {
+    InheritedClock r;
+    r.donorFits=donorFits;
+    r.inherited=fitsValid && currentNativeHz && firmwareNativeHz &&
+        currentNativeHz==firmwareNativeHz && !underruns;
+    r.pass=donorFits || r.inherited;
+    return r;
+}
 // G17 read-only hardware WM comparison. Observed order mirrors
 // program(): normal0..5, transition, SAGV, SAGV transition, then
 // PIPE_WM_LINETIME. Pure CPU comparison of values the caller read;

@@ -43,15 +43,18 @@ struct Profile {
     Sequences sequences;
     bool valid() const {return status==ProfileStatus::Valid;}
     bool auditOnly() const {return transport==1;}
-    // G15r watermark canonical htotal stays 2880/58 this round.
-    // G14 read firmware PIPE_WM_LINETIME (0x45270)=82, matching the
-    // logical pipe domain 4060/82, but Kimi review: do not switch
-    // canonical in the same package that unlocks scanout allocate,
-    // or a hang cannot be attributed. 4060 is recorded as the
-    // shadow plan only; the five WM consumers switch together in a
-    // later round once shadow plan + actual CDCLK are in hand.
+    // G19 watermark canonical htotal is 4060/82 (logical pipe
+    // domain). G18a/stage58 hardware proof: firmware
+    // PIPE_WM_LINETIME (0x45270)=82 and the 4060/82 enabled-only
+    // hardware match was complete while 2880/58 was not, so the
+    // canonical switch is now the single plan variable (zero
+    // register writes this round; L2 veto unchanged). 2880/58
+    // becomes the shadow plan for comparison only.
     // Plane/source geometry (effectiveHtotal=2880) never moves.
-    uint32_t wmHtotal() const {return transport==1 ? 2880U : mode.htotal();}
+    uint32_t wmHtotal() const {return transport==1 ? 4060U : mode.htotal();}
+    uint32_t wmShadowHtotal() const {
+        return transport==1 ? 2880U : mode.htotal();
+    }
 };
 // Strict initial transport subset: single DSI A, RGB888, video sync events,
 // continuous clock, LP VC0 commands and native reset/AVDD/backlight GPIOs.
