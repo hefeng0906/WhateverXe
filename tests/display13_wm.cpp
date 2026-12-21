@@ -646,5 +646,116 @@ int main() {
     assert(!linearLevel(1920,2200,0,3,2008).enable);
     // All supported arithmetic remains bounded even at maximum PCODE block time.
     assert(!linearLevel(16384,16384,2000000000ULL,65793,4096).enable);
+    // G20/stage60 identity writeback pure logic.
+    {
+        using namespace Writeback;
+        assert(SnapshotCount==54);
+        assert(SnapshotRegisters[WM0Index]==0x70240);
+        assert(SnapshotRegisters[MarkerIndex]==0x70254);
+        assert(SnapshotRegisters[SAGVIndex]==0x70258);
+        assert(SnapshotRegisters[SurfaceIndex]==0x7019C);
+        // Whole plane segment plus aux/color sampled.
+        for(uint32_t reg=0x70180;reg<=0x701AC;reg+=4)
+            assert(snapshotIndex(reg)<SnapshotCount);
+        for(uint32_t reg:{0x701C0U,0x701C4U,0x701C8U,0x701CCU,
+                0x70080U,0x70084U,0x70088U,0x700ACU,0x7027CU,
+                0x7017CU,0x45008U,0x44FE8U,0x44300U,0x44304U,
+                0x4438CU,0x45404U,0x45004U,0x45270U})
+            assert(snapshotIndex(reg)<SnapshotCount);
+        // Marker: disabled, distinguishable, lines preserved.
+        assert(markerValue(0x4007)==0x45A5);
+        assert(!(markerValue(0x4007)&Enabled));
+        assert(markerValue(0x45A5)==0x4A5A);
+        assert(markerValue(0x80004007)==0x45A5);
+        assert(markerValue(0)!=0 && !(markerValue(0)&Enabled));
+        // Ledger segments.
+        assert(ledgerSegment(0x45004)==0);
+        assert(ledgerSegment(0x7019C)==1);
+        assert(ledgerSegment(0xC5100)==-1);
+        assert(ledgerSegment(0x3FFFF)==-1);
+        assert(ledgerSegment(0x80000)==-1);
+        // Arm window: only the first allowed write passes.
+        assert(windowAction(false,true,0x7019C,0x1000,0x7019C,
+            0x1000,false)==WindowAction::Pass);
+        assert(windowAction(true,false,0x45004,8,0x7019C,
+            0x1000,false)==WindowAction::Pass);
+        assert(windowAction(true,true,0x7019C,0x1000,0x7019C,
+            0x1000,false)==WindowAction::Allow);
+        assert(windowAction(true,true,0x7019C,0x1000,0x7019C,
+            0x1000,true)==WindowAction::Block);
+        assert(windowAction(true,true,0x7019C,0x2000,0x7019C,
+            0x1000,false)==WindowAction::Block);
+        assert(windowAction(true,true,0x45004,8,0x7019C,
+            0x1000,false)==WindowAction::Block);
+        // T0 hard conditions: all required, each bit load-bearing.
+        T0Inputs t0;
+        t0.identity=t0.powered=t0.engine=t0.hooks=t0.mapValid=true;
+        t0.writerBound=t0.armFunctions=true;
+        t0.dsbIdle=t0.surfaceValid=t0.wm0Enabled=true;
+        t0.sagvEnabled=t0.markerDisabled=true;
+        assert(t0Mask(t0)==T0RequiredMask);
+        T0Inputs bad=t0;bad.queueCount=1;
+        assert(!(t0Mask(bad)&T0QueueEmpty));
+        bad=t0;bad.fbByte=true;
+        assert(!(t0Mask(bad)&T0QueueEmpty));
+        bad=t0;bad.dbufPendingRaw=0x10;
+        assert(!(t0Mask(bad)&T0DBUFIdle));
+        bad=t0;bad.dbufUpdating=true;
+        assert(!(t0Mask(bad)&T0DBUFIdle));
+        bad=t0;bad.markerDisabled=false;
+        assert(t0Mask(bad)!=T0RequiredMask);
+        bad=t0;bad.wmPending=true;
+        assert(!(t0Mask(bad)&T0NoPending));
+        // Snapshot diff: DSB/IIR raw exempt, marker exempt only
+        // when the caller asks.
+        Writeback::Snapshot a,b;
+        assert(!diffMask(a,b));
+        b.v[MarkerIndex]=0x45A5;
+        assert(diffMask(a,b)==(1ULL<<MarkerIndex));
+        assert(!diffMask(a,b,diffExemptMask()|(1ULL<<MarkerIndex)));
+        b=a;b.v[snapshotIndex(0x70B08)]=0x10;
+        b.v[IIRIndex]=0x40;
+        assert(!diffMask(a,b));
+        assert(dsbIdle(a));
+        b.v[snapshotIndex(0x70C08)]=1;
+        assert(!dsbIdle(b));
+        b=a;b.v[IIRIndex]=0x80600000;
+        assert(underrunBits(b)==0x80600000);
+        // Round criteria: every criterion load-bearing.
+        RoundInputs round;
+        round.queued=round.queueDrained=true;
+        round.frameAdvance=2;round.windowAllowed=1;
+        round.ledgerDelta=1;round.pendingClear=true;
+        round.faultsClear=round.underrunClear=true;
+        round.dsbIdle=round.readbackOk=true;
+        assert(!roundFailMask(round));
+        RoundInputs rbad=round;rbad.frameAdvance=1;
+        assert(roundFailMask(rbad)&RoundFrame);
+        rbad=round;rbad.windowBlocked=1;
+        assert(roundFailMask(rbad)&RoundWindow);
+        rbad=round;rbad.windowAllowed=0;
+        assert(roundFailMask(rbad)&RoundWindow);
+        rbad=round;rbad.ledgerDelta=2;
+        assert(roundFailMask(rbad)&RoundLedger);
+        rbad=round;rbad.diff=1ULL<<MarkerIndex;
+        assert(roundFailMask(rbad)&RoundDiff);
+        rbad=round;rbad.queueDrained=false;
+        assert(roundFailMask(rbad)&RoundQueue);
+        rbad=round;rbad.timeout=true;
+        assert(roundFailMask(rbad)&RoundTimeout);
+        // Frame advance wraps forward only.
+        assert(frameAdvance(100,102)==2);
+        assert(frameAdvance(0xFFFFFFFE,1)==3);
+        assert(!frameAdvance(102,100));
+        // State machine: order, stop on failure, one restore.
+        assert(nextAfter(0,true,false)==Next::Continue);
+        assert(nextAfter(0,false,false)==Next::Stop);
+        assert(nextAfter(1,true,true)==Next::Continue);
+        assert(nextAfter(1,false,true)==Next::Restore);
+        assert(nextAfter(1,false,false)==Next::Stop);
+        assert(nextAfter(2,true,true)==Next::Done);
+        assert(nextAfter(2,false,true)==Next::Stop);
+        assert(WaitBudgetUs==100000);
+    }
     puts("AlderLakeN WM fixtures passed: live PCODE protocol/errors, latency sanitization, Display13 RGB/cursor/SAGV equations, nine-register programming, frame/live-surface latch, bounded failures, and DDB/255-line bounds");
 }

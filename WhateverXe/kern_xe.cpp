@@ -8819,6 +8819,44 @@ static AlderLakeNPreGammaUpload adlnPreGammaUploads[4];
 struct AlderLakeNArbitrationRecord {uint64_t q[16] {};volatile uint32_t ready {};};
 static AlderLakeNArbitrationRecord adlnArbitrationRecords[3][32];
 static volatile uint32_t adlnArbitrationCounts[3] {};
+// G20/stage60 write ledger + arm window. The ledger counts
+// donor WriteRegister32 traffic (this wrapper is its route)
+// landing in the display segments 0x40000..0x4FFFF and
+// 0x70000..0x7FFFF since boot; fork direct writes through
+// adlnWMWrite32 bypass the wrapper and are not counted, which
+// is exactly the "not our own writes" accounting the receipt
+// needs. FastWriteRegister32 is not routed on the
+// framebuffer donor (its offset/entry bytes are unverified
+// and the TGL route lives in a different donor binary), so
+// the ledger does not cover that path; the G20 snapshot diff
+// is the fallback evidence and the receipt says so.
+// The arm window is scoped to the arming thread: while
+// active, that thread's writes other than the single allowed
+// {0x7019C,surface} trigger are dropped before hardware and
+// recorded. Records are touched only by the arming thread
+// (setup, arm and teardown are the same thread), so no lock
+// or allocation is needed on this possibly preemption-
+// disabled path; ledger counters are atomic.
+struct G20WriteLedger {
+    volatile uint64_t count[2] {};
+};
+static G20WriteLedger g20Ledger;
+struct G20ArmWindow {
+    volatile uintptr_t thread {};
+    volatile uint32_t active {};
+    uint32_t allowedReg {},allowedValue {};
+    uint32_t allowedSeen {},blocked {},recorded {};
+    struct Record {uint32_t reg {},value {},caller {},blocked {};};
+    Record records[8] {};
+};
+static G20ArmWindow g20Window;
+static void g20LedgerCount(uint64_t reg) {
+    const int segment=Display13WM::Writeback::ledgerSegment(
+        static_cast<uint32_t>(reg));
+    if(segment>=0 && reg<=UINT32_MAX)
+        __atomic_fetch_add(&g20Ledger.count[segment],1,
+            __ATOMIC_RELAXED);
+}
 static bool adlnArbitrationSerialize(void *,void *,OSSerialize *serializer) {
     const uint64_t header[] {1,__atomic_load_n(&adlnArbitrationCounts[0],__ATOMIC_ACQUIRE),
         __atomic_load_n(&adlnArbitrationCounts[1],__ATOMIC_ACQUIRE),__atomic_load_n(&adlnArbitrationCounts[2],__ATOMIC_ACQUIRE)};
@@ -9003,6 +9041,43 @@ void XE::wrapAlderLakeNGamma10(void *path,void *transaction,uint32_t control) {
 }
 
 void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
+    // G20 arm window first: a blocked write must not reach
+    // clock deferral, translation or hardware. The allowed
+    // trigger write falls through the normal path unchanged.
+    if(__atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE)) {
+        const auto thread=reinterpret_cast<uintptr_t>(current_thread());
+        const bool sameThread=thread==
+            __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED);
+        const auto action=reg>UINT32_MAX ?
+            (sameThread ? Display13WM::Writeback::WindowAction::Block
+                        : Display13WM::Writeback::WindowAction::Pass) :
+            Display13WM::Writeback::windowAction(
+            true,sameThread,static_cast<uint32_t>(reg),value,
+            g20Window.allowedReg,g20Window.allowedValue,
+            g20Window.allowedSeen!=0);
+        if(action!=Display13WM::Writeback::WindowAction::Pass) {
+            const bool blocked=action==
+                Display13WM::Writeback::WindowAction::Block;
+            if(blocked)++g20Window.blocked;
+            else ++g20Window.allowedSeen;
+            if(g20Window.recorded<arrsize(g20Window.records)) {
+                const auto caller=reinterpret_cast<uintptr_t>(
+                    __builtin_return_address(0));
+                const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
+                    callbackXE->adlnWMWrite32-0x5EB5C : 0;
+                auto &record=g20Window.records[g20Window.recorded++];
+                record.reg=static_cast<uint32_t>(reg);
+                record.value=value;
+                record.caller=donorBase && caller>=donorBase &&
+                    caller-donorBase<=0x200000 ?
+                    static_cast<uint32_t>(caller-donorBase) :
+                    static_cast<uint32_t>(caller);
+                record.blocked=blocked;
+            }
+            if(blocked)return; // dropped, never reaches hardware
+        }
+    }
+    g20LedgerCount(reg);
     if(display13DeferClock(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;
     // DISPLAY13_COMBO_FRACTION: qualified nominal writer, physical reference,
     // retained controller/manager. No MMIO or other port's PLL inference.

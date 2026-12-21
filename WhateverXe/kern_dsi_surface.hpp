@@ -17,6 +17,14 @@ struct Result {
     Status status {Status::Input};uint32_t writes {};Ticket ticket;
     Display13WM::Program wm;Display13WM::Latch latch;
 };
+// Plane register layout verified against i915
+// skl_universal_plane_regs.h (skl+ universal, unchanged on
+// ICL+): STRIDE 0x70188, POS 0x7018C, SIZE 0x70190, KEYVAL
+// 0x70194, KEYMSK 0x70198, SURF 0x7019C, KEYMAX 0x701A0,
+// OFFSET 0x701A4, SURFLIVE 0x701AC, AUX_DIST 0x701C0,
+// AUX_OFFSET 0x701C4, CUS_CTL 0x701C8, COLOR_CTL 0x701CC.
+// This table's stride/position/size/offset mapping already
+// matches that layout; no pre-ICL renaming is needed.
 constexpr uint32_t Registers[]={0x70188,0x7018C,0x70190,0x701A4,0x701CC,0x70180,0x7019C};
 inline void values(const Plane &p,uint32_t (&v)[7]) {
     v[0]=p.stride;v[1]=p.position;v[2]=p.size;v[3]=p.offset;v[4]=p.color;v[5]=p.control;v[6]=p.surface;

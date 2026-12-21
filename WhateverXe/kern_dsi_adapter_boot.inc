@@ -59,6 +59,10 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         __ATOMIC_ACQUIRE)!=0;
     if(g18Valid)
         memcpy(dsiG18Staging,dsiG18Receipt,sizeof(dsiG18Staging));
+    const bool g20Valid=__atomic_load_n(&dsiG20Valid,
+        __ATOMIC_ACQUIRE)!=0;
+    if(g20Valid)
+        memcpy(dsiG20Staging,dsiG20Receipt,sizeof(dsiG20Staging));
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -96,6 +100,11 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         dsiG18Staging[0]=1;
         root->setProperty("WEXDSIG18LatchDryRunReceipt",
             dsiG18Staging,sizeof(dsiG18Staging));
+    }
+    if(g20Valid) {
+        dsiG20Staging[0]=1;
+        root->setProperty("WEXDSIG20WritebackReceipt",
+            dsiG20Staging,sizeof(dsiG20Staging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
@@ -1662,6 +1671,487 @@ __attribute__((noinline)) void XE::dsiGateCapturePreVetoWM(
     finish();
 }
 
+// G20/stage60 first true write. Runs once, pre-veto, after the
+// G16-G19 read-only capture and before the veto poisons state:
+// identity writeback rounds against the firmware-programmed WM
+// state (enabled WM0/SAGV originals, disabled-level marker,
+// restore), each round queueing exactly one surface trigger
+// and arming once inside the WriteRegister32 interception
+// window. It never crosses Accepted, never raises CDCLK,
+// never runs gate3/gate6, fills no program/latch state and
+// cannot change the veto: any failed hard condition or round
+// stops the sequence (one restore attempt if the marker was
+// written) and the veto proceeds exactly as before. Lock
+// order mirrors adlnWMEnable: FB mutex -> owner lock for
+// snapshot/write, owner released for PrepareTrigger, both
+// released for armUpdate.
+struct G20Context {
+    IOService *fb;
+    OSObject *path;
+    IORecursiveLock *mutex;
+    uint32_t surface {},wm0 {},sagv {};
+    uint32_t markerOriginal {},marker {};
+    bool markerWritten {},markerVisible {};
+    uint32_t roundPassMask {};
+    Display13WM::Writeback::Snapshot t0,cur;
+};
+static_assert(sizeof(G20Context)<=72*sizeof(uint64_t),
+    "G20 context exceeds member storage");
+static void g20Snapshot(uintptr_t base,
+        Display13WM::Writeback::Snapshot &snapshot) {
+    using namespace Display13WM::Writeback;
+    for(unsigned i=0;i<SnapshotCount;++i)
+        snapshot.v[i]=*reinterpret_cast<volatile uint32_t *>(
+            base+SnapshotRegisters[i]);
+    snapshot.frame=*reinterpret_cast<volatile uint32_t *>(
+        base+0x70040);
+}
+static void g20PackSnapshot(uint64_t *words,
+        const Display13WM::Writeback::Snapshot &snapshot) {
+    using namespace Display13WM::Writeback;
+    for(unsigned i=0;i<SnapshotCount;i+=2)
+        words[i/2]=uint64_t(snapshot.v[i]) |
+            (uint64_t(i+1<SnapshotCount ? snapshot.v[i+1] : 0)<<32);
+}
+static uint64_t g20Underruns() {
+    if(!display13FBIRQ.lock)return UINT64_MAX;
+    const auto saved=IOSimpleLockLockDisableInterrupt(
+        display13FBIRQ.lock);
+    const uint64_t underruns=display13FBIRQ.state.underruns[0];
+    IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,saved);
+    return underruns;
+}
+static uint32_t g20FaultBitmap() {
+    auto &c=display13FBPower;
+    return uint32_t(c.bridge.state.faulted) |
+        (uint32_t(c.clockFaulted)<<1) |
+        (uint32_t(c.memoryFaulted)<<2) |
+        (uint32_t(c.watermarkFaulted)<<3) |
+        (uint32_t(c.dbuf.faulted)<<4);
+}
+__attribute__((noinline)) static uint32_t g20Round(
+        G20Context &x,uint64_t *receipt,unsigned round,
+        bool restoreAttempt) {
+    using namespace Display13WM::Writeback;
+    auto &c=display13FBPower;
+    uint64_t *rw=&receipt[XELP::DSI::Gate::G20RoundBase +
+        XELP::DSI::Gate::G20RoundWords*round];
+    for(unsigned i=0;i<XELP::DSI::Gate::G20RoundWords;++i)rw[i]=0;
+    rw[0]=round|(1ULL<<48)|(uint64_t(restoreAttempt)<<56);
+    g20Window.allowedSeen=0;g20Window.blocked=0;
+    g20Window.recorded=0;
+    const uintptr_t base=c.map->getVirtualAddress();
+    auto read=[&](uint32_t reg) {
+        return *reinterpret_cast<volatile uint32_t *>(base+reg);
+    };
+    uint32_t fail=0;
+    bool queued=false,queueDrained=false,timeout=false;
+    bool readbackOk=false,pendingClear=false,faultsClear=false;
+    uint32_t queueBefore=UINT32_MAX,queueAfterArm=UINT32_MAX;
+    uint32_t frameBefore=0,frameT1=0,frameT2=0,waitUs=0;
+    uint32_t readback0=0,readback1=0,iirT1=0;
+    uint64_t diffT1=0,diffT2=0,ledgerDelta[2]={0,0};
+    const uint64_t markerExempt=round==1 ? (1ULL<<MarkerIndex) : 0;
+    // Phase A: recheck hard conditions, write WM, under both
+    // locks. A failed recheck writes nothing this round.
+    IORecursiveLockLock(x.mutex);
+    IOLockLock(c.lock);
+    queueBefore=Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    const bool preOk=!queueBefore &&
+        !Display13FBMemory::field<uint8_t>(x.fb,0x4A48) &&
+        !c.dbuf.updating && !c.dbuf.faulted &&
+        !c.dbuf.pipe[0].pendingRaw && !g20FaultBitmap() &&
+        !c.pipe[0].wmPending && !c.pipe[0].wmProgramming &&
+        !c.pipe[0].wmCommitting && !c.pipe[0].destroyingPath &&
+        read(0x7019C)==x.surface;
+    if(preOk) {
+        auto write=[&](uint32_t reg,uint32_t value) {
+            reinterpret_cast<void (*)(void *,uint64_t,uint32_t)>(
+                callbackXE->adlnWMWrite32)(c.access,reg,value);
+        };
+        if(round==0) {
+            write(0x70240,x.wm0);write(0x70258,x.sagv);
+            readback0=read(0x70240);readback1=read(0x70258);
+            readbackOk=readback0==x.wm0 && readback1==x.sagv;
+        } else {
+            const uint32_t value=round==1 ? x.marker :
+                x.markerOriginal;
+            write(0x70254,value);
+            if(round==1)x.markerWritten=true;
+            readback0=read(0x70254);
+            // Pre-arm readback may return either copy; the T2
+            // value after the frame advance is the judge. Only
+            // a foreign value fails here.
+            readbackOk=readback0==x.marker ||
+                readback0==x.markerOriginal;
+        }
+        frameBefore=read(0x70040);
+    } else {
+        if(queueBefore ||
+           Display13FBMemory::field<uint8_t>(x.fb,0x4A48) ||
+           read(0x7019C)!=x.surface)fail|=RoundQueue;
+        if(c.dbuf.updating || c.dbuf.faulted ||
+           c.dbuf.pipe[0].pendingRaw || c.pipe[0].wmPending ||
+           c.pipe[0].wmProgramming || c.pipe[0].wmCommitting ||
+           c.pipe[0].destroyingPath)fail|=RoundPending;
+        if(g20FaultBitmap())fail|=RoundFault;
+        if(!fail)fail=RoundQueue;
+    }
+    IOLockUnlock(c.lock);
+    if(!preOk) {
+        IORecursiveLockUnlock(x.mutex);
+        rw[0]|=uint64_t(fail)<<16;
+        rw[1]=queueBefore;
+        return fail;
+    }
+    // Queue the single surface trigger under the FB mutex
+    // (owner released), exactly as adlnWMEnable does, and
+    // verify the appended packet before arming.
+    reinterpret_cast<void (*)(void *,uint32_t,uint32_t,uint32_t)>(
+        callbackXE->adlnWMPrepareTrigger)(
+            x.path,0x7019C,x.surface,0x13);
+    queued=Display13FBMemory::field<uint32_t>(x.path,0x35F0)==1 &&
+        Display13FBMemory::field<uint32_t>(x.path,0x32F0)==0x7019C &&
+        Display13FBMemory::field<uint32_t>(x.path,0x32F4)==x.surface &&
+        Display13FBMemory::field<uint32_t>(x.path,0x32F8)==0x13;
+    queueAfterArm=Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    IORecursiveLockUnlock(x.mutex);
+    if(queued) {
+        // Arm inside the interception window: only the queued
+        // {0x7019C,surface} write may reach hardware from this
+        // thread; anything else is dropped and recorded.
+        const uint64_t ledgerBefore[2]={
+            __atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED),
+            __atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED)};
+        g20Window.allowedReg=0x7019C;
+        g20Window.allowedValue=x.surface;
+        g20Window.allowedSeen=0;g20Window.blocked=0;
+        g20Window.recorded=0;
+        __atomic_store_n(&g20Window.thread,
+            reinterpret_cast<uintptr_t>(current_thread()),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
+        reinterpret_cast<void (*)(void *)>(
+            callbackXE->adlnWMArmUpdate)(x.fb);
+        __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
+        for(unsigned s=0;s<2;++s)
+            ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
+                __ATOMIC_RELAXED)-ledgerBefore[s];
+        queueAfterArm=
+            Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    }
+    // Wait for the queue to drain, then for the frame counter
+    // to advance at least 2 past the drain point; one bounded
+    // budget covers both phases. No locks held: MMIO and the
+    // queue count only.
+    {
+        uint64_t startTicks=0,startNs=0;
+        clock_get_uptime(&startTicks);
+        absolutetime_to_nanoseconds(startTicks,&startNs);
+        for(;;) {
+            const uint32_t queue=
+                Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+            const uint32_t frame=read(0x70040);
+            if(!queue && !queueDrained) {
+                queueDrained=true;frameT1=frame;
+                g20Snapshot(base,x.cur);
+                iirT1=x.cur.v[IIRIndex];
+                diffT1=diffMask(x.t0,x.cur,
+                    diffExemptMask()|markerExempt);
+            }
+            if(queueDrained &&
+               frameAdvance(frameT1,frame)>=2) {
+                frameT2=frame;break;
+            }
+            uint64_t nowTicks=0,nowNs=0;
+            clock_get_uptime(&nowTicks);
+            absolutetime_to_nanoseconds(nowTicks,&nowNs);
+            waitUs=static_cast<uint32_t>((nowNs-startNs)/1000);
+            if(waitUs>=WaitBudgetUs) {
+                timeout=true;frameT2=frame;break;
+            }
+            IOSleep(1);
+        }
+        uint64_t endTicks=0,endNs=0;
+        clock_get_uptime(&endTicks);
+        absolutetime_to_nanoseconds(endTicks,&endNs);
+        waitUs=static_cast<uint32_t>((endNs-startNs)/1000);
+        if(!queueDrained) {
+            g20Snapshot(base,x.cur);
+            iirT1=x.cur.v[IIRIndex];
+            diffT1=diffMask(x.t0,x.cur,
+                diffExemptMask()|markerExempt);
+            frameT1=frameT2;
+        }
+    }
+    // Phase B: T2 snapshot and state verdicts under both locks.
+    uint32_t queueFinal=UINT32_MAX;
+    IORecursiveLockLock(x.mutex);
+    IOLockLock(c.lock);
+    g20Snapshot(base,x.cur);
+    queueFinal=Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    pendingClear=!c.pipe[0].wmPending &&
+        !c.pipe[0].wmProgramming && !c.pipe[0].wmCommitting &&
+        !c.dbuf.updating && !c.dbuf.faulted &&
+        !c.dbuf.pipe[0].pendingRaw;
+    faultsClear=!g20FaultBitmap();
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(x.mutex);
+    diffT2=diffMask(x.t0,x.cur,diffExemptMask()|markerExempt);
+    if(round==1) {
+        x.markerVisible=x.cur.v[MarkerIndex]==x.marker;
+        readbackOk=readbackOk &&
+            (x.markerVisible ||
+             x.cur.v[MarkerIndex]==x.markerOriginal);
+    }
+    RoundInputs in;
+    in.queued=queued;
+    in.queueDrained=queueDrained && !queueFinal;
+    in.timeout=timeout;
+    in.frameAdvance=frameAdvance(frameT1,frameT2);
+    in.windowAllowed=g20Window.allowedSeen;
+    in.windowBlocked=g20Window.blocked;
+    in.ledgerDelta=ledgerDelta[0]+ledgerDelta[1];
+    in.diff=diffT1|diffT2;
+    in.pendingClear=pendingClear;
+    in.faultsClear=faultsClear;
+    in.underrunClear=!(underrunBits(x.cur)&~underrunBits(x.t0));
+    in.dsbIdle=dsbIdle(x.cur);
+    in.readbackOk=readbackOk;
+    fail=roundFailMask(in);
+    if(!fail)x.roundPassMask|=1U<<round;
+    rw[0]|=(uint64_t(!fail)<<8)|(uint64_t(fail)<<16);
+    rw[1]=uint64_t(queueBefore)|(uint64_t(queueAfterArm)<<32);
+    rw[2]=uint64_t(frameBefore)|(uint64_t(frameT1)<<32);
+    rw[3]=uint64_t(frameT2)|(uint64_t(in.frameAdvance)<<32);
+    rw[4]=uint64_t(waitUs)|(uint64_t(timeout)<<32);
+    rw[5]=uint64_t(ledgerDelta[0])|(ledgerDelta[1]<<32);
+    rw[6]=uint64_t(g20Window.allowedSeen) |
+        (uint64_t(g20Window.blocked)<<32);
+    rw[7]=diffT1;rw[8]=diffT2;
+    rw[9]=uint64_t(readback0)|(uint64_t(readback1)<<32);
+    rw[10]=uint64_t(x.cur.v[MarkerIndex]) |
+        (uint64_t(x.cur.v[SurfaceIndex])<<32);
+    rw[11]=uint64_t(iirT1)|(uint64_t(x.cur.v[IIRIndex])<<32);
+    for(unsigned i=0;i<g20Window.recorded &&
+            i<arrsize(g20Window.records);++i) {
+        const auto &record=g20Window.records[i];
+        rw[12+2*i]=uint64_t(record.reg)|(uint64_t(record.value)<<32);
+        rw[13+2*i]=uint64_t(record.caller) |
+            (uint64_t(record.blocked)<<32);
+    }
+    g20PackSnapshot(&rw[28],x.cur);
+    rw[55]=uint64_t(x.cur.frame)|(uint64_t(queueFinal)<<32);
+    return fail;
+}
+__attribute__((noinline)) void XE::dsiGateG20Writeback(
+        IOService *that) {
+    using namespace XELP::DSI::Gate;
+    using namespace Display13WM::Writeback;
+    if(!dsiGateDual() || dsiGateEffectiveLevel()!=2)return;
+    if(__atomic_exchange_n(&dsiG20Done,1U,__ATOMIC_ACQ_REL))return;
+    auto &c=display13FBPower;
+    uint64_t *r=dsiG20Receipt;
+    for(unsigned i=0;i<G20Words;++i)r[i]=0;
+    r[0]=1;r[3]=UINT32_MAX;
+    uint32_t verdict=G20NotRun,reason=G20None;
+    uint32_t identity=0,roundsAttempted=0;
+    auto &x=*reinterpret_cast<G20Context *>(dsiG20Context);
+    for(unsigned i=0;i<72;++i)dsiG20Context[i]=0;
+    const uint64_t underrunsBefore=g20Underruns();
+    r[12]=underrunsBefore;
+    r[4]=__atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED);
+    r[5]=__atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED);
+    auto finish=[&]() {
+        r[1]=uint64_t(verdict)|(uint64_t(reason)<<8) |
+            (uint64_t(dsiGateEffectiveLevel())<<16) |
+            (uint64_t(dsiGateLevel)<<24) |
+            (uint64_t(roundsAttempted)<<32) |
+            (uint64_t(__builtin_popcount(x.roundPassMask))<<40) |
+            (uint64_t(x.markerWritten)<<48) |
+            (uint64_t(x.markerVisible)<<56);
+        r[3]|=uint64_t(identity)<<32;
+        r[6]=__atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED);
+        r[7]=__atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED);
+        r[13]=g20Underruns();
+        if(c.lock) {
+            IOLockLock(c.lock);
+            r[14]|=uint64_t(g20FaultBitmap())<<32;
+            IOLockUnlock(c.lock);
+        }
+        __atomic_store_n(&dsiG20Valid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    };
+    if(!that || that!=c.controller ||
+       that->getMetaClass()->getClassSize()<0x1C20) {
+        verdict=G20IdentityFailed;reason=G20Controller;
+        finish();return;
+    }
+    identity|=1U<<0;
+    auto fb=__atomic_load_n(&c.pipe[0].memoryFramebuffer,
+        __ATOMIC_ACQUIRE);
+    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {
+        verdict=G20IdentityFailed;reason=G20Framebuffer;
+        finish();return;
+    }
+    identity|=1U<<1;
+    fb->retain();
+    auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+    if(!mutex || !c.lock) {
+        verdict=G20IdentityFailed;reason=G20LockObject;
+        fb->release();finish();return;
+    }
+    x.fb=fb;x.mutex=mutex;
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    bool t0Ok=false;
+    do {
+        if(Display13FBMemory::boundPipe(c.pipe,fb)!=0) {
+            verdict=G20IdentityFailed;reason=G20BoundPipe;break;
+        }
+        identity|=1U<<2;
+        auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+        if(!path || path->getMetaClass()->getClassSize()<0x3730) {
+            verdict=G20IdentityFailed;reason=G20SinglePath;break;
+        }
+        identity|=1U<<3;x.path=path;
+        const auto binding=adlnInspectPathBinding(fb,path,
+            adlnPlatform,adlnOutputWiring,true);
+        r[15]=uint64_t(static_cast<uint32_t>(binding.status)) |
+            (uint64_t(binding.pipe&0xFF)<<16) |
+            (uint64_t(binding.ddi&0xFF)<<24) |
+            (uint64_t(binding.plane&0xFFFF)<<32) |
+            (uint64_t(binding.framebuffer&0xFFFF)<<48);
+        if(binding.status!=TGLFBBinding::Status::Complete ||
+           binding.pipe!=0 || binding.ddi!=0) {
+            verdict=G20IdentityFailed;reason=G20Binding;break;
+        }
+        identity|=1U<<4;
+        if(!dsiGateStrictTarget(fb,path)) {
+            verdict=G20IdentityFailed;reason=G20StrictTarget;break;
+        }
+        identity|=1U<<5;
+        const bool mapValid=c.map &&
+            c.map->getLength()==0x1000000 &&
+            c.map->getVirtualAddress();
+        const uint32_t queueCount=
+            Display13FBMemory::field<uint32_t>(path,0x35F0);
+        // Full 64-slot queue snapshot into the receipt, taken
+        // before any append of ours.
+        {
+            const uint32_t *slots=reinterpret_cast<const uint32_t *>(
+                reinterpret_cast<uint8_t *>(path)+0x32F0);
+            for(unsigned i=0;i<192;i+=2)
+                r[16+i/2]=uint64_t(slots[i]) |
+                    (uint64_t(slots[i+1])<<32);
+        }
+        uint32_t wells=0;
+        bool powered=false;
+        if(mapValid) {
+            const uintptr_t base=c.map->getVirtualAddress();
+            wells=*reinterpret_cast<volatile uint32_t *>(
+                base+0x45404);
+            powered=Display13FBIRQ::powered(wells,0);
+            if(powered)g20Snapshot(base,x.t0);
+        }
+        x.surface=x.t0.v[SurfaceIndex];
+        x.wm0=x.t0.v[WM0Index];
+        x.sagv=x.t0.v[SAGVIndex];
+        x.markerOriginal=x.t0.v[MarkerIndex];
+        x.marker=markerValue(x.markerOriginal);
+        const bool writerBound=mapValid && c.access &&
+            static_cast<OSObject *>(c.access)->
+                getMetaClass()->getClassSize()>=0x68 &&
+            Display13FBMemory::field<uintptr_t>(c.access,0x50)==
+                c.map->getVirtualAddress() &&
+            Display13FBMemory::field<uint32_t>(c.access,0x60)==
+                0x1000000 &&
+            Display13FBMemory::field<uintptr_t>(
+                Display13FBMemory::field<void *>(c.access,0),0x130)==
+                adlnWMWrite32 &&
+            adlnWriterMappingBound();
+        T0Inputs in;
+        in.identity=true;
+        in.powered=powered;
+        in.engine=c.engineEnabled;
+        in.hooks=display13FBWatermarkHooksReady;
+        in.mapValid=mapValid;
+        in.writerBound=writerBound;
+        in.armFunctions=adlnWMArmUpdate && adlnWMPrepareTrigger &&
+            adlnWMWrite32 && orgDisplay13GMBusWrite;
+        in.queueCount=queueCount;
+        in.fbByte=Display13FBMemory::field<uint8_t>(fb,0x4A48);
+        in.dbufUpdating=c.dbuf.updating!=0;
+        in.dbufFaulted=c.dbuf.faulted;
+        in.dbufPendingRaw=c.dbuf.pipe[0].pendingRaw;
+        in.dsbIdle=powered && dsbIdle(x.t0);
+        in.faults=g20FaultBitmap()!=0;
+        in.wmPending=c.pipe[0].wmPending!=0;
+        in.wmBusy=c.pipe[0].wmProgramming ||
+            c.pipe[0].wmCommitting || c.pipe[0].destroyingPath;
+        in.surfaceValid=powered && x.surface &&
+            x.surface!=UINT32_MAX && !(x.surface&4095) &&
+            x.t0.v[snapshotIndex(0x701AC)]==x.surface;
+        in.wm0Enabled=(x.wm0&Display13WM::Enabled)!=0;
+        in.sagvEnabled=(x.sagv&Display13WM::Enabled)!=0;
+        in.markerDisabled=!(x.markerOriginal&
+            Display13WM::Enabled);
+        const uint32_t mask=t0Mask(in);
+        r[2]=mask;
+        uint32_t firstMissing=UINT32_MAX;
+        for(unsigned i=0;i<15;++i)
+            if(!(mask&(1U<<i))) {firstMissing=i;break;}
+        r[3]=firstMissing;
+        r[8]=uint64_t(queueCount) |
+            (uint64_t(Display13FBMemory::field<uint8_t>(
+                fb,0x4A48))<<32) |
+            (uint64_t(Display13FBMemory::field<uint8_t>(
+                that,0x1B4C))<<40) |
+            (uint64_t(Display13FBMemory::field<uint8_t>(
+                that,0x1B0B))<<48);
+            // fastPathCovered<<56 stays 0: FastWriteRegister32
+            // is not intercepted (see ledger comment).
+        r[9]=uint64_t(x.surface)|(uint64_t(x.wm0)<<32);
+        r[10]=uint64_t(x.sagv)|(uint64_t(x.markerOriginal)<<32);
+        r[11]=uint64_t(x.marker)|(uint64_t(wells)<<32);
+        r[14]=g20FaultBitmap();
+        g20PackSnapshot(&r[112],x.t0);
+        r[139]=uint64_t(x.t0.frame)|(uint64_t(queueCount)<<32);
+        t0Ok=mask==T0RequiredMask;
+        if(!t0Ok) {verdict=G20T0Failed;reason=G20T0;}
+    } while(false);
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    if(t0Ok) {
+        unsigned round=0;
+        bool restoreAttempt=false;
+        for(;;) {
+            const uint32_t fail=g20Round(x,r,round,restoreAttempt);
+            ++roundsAttempted;
+            const Next next=nextAfter(round,!fail,
+                x.markerWritten);
+            if(next==Next::Continue) {++round;continue;}
+            if(next==Next::Restore) {
+                round=2;restoreAttempt=true;continue;
+            }
+            break;
+        }
+        const bool pass0=x.roundPassMask&1U;
+        const bool pass1=x.roundPassMask&2U;
+        const bool pass2=x.roundPassMask&4U;
+        if(pass0 && pass1 && pass2)verdict=G20Complete;
+        else if(!pass0)verdict=G20Round1Failed;
+        else if(!pass1)
+            verdict=!x.markerWritten ? G20Round2FailedNoMarker :
+                pass2 ? G20Round2FailedRestored :
+                G20Round2FailedRestoreFailed;
+        else verdict=G20Round3Failed;
+        if(verdict!=G20Complete)reason=G20Round;
+    }
+    fb->release();
+    finish();
+}
+
 // G13 accepted veto (effective level<4, dual-link only; always in
 // G14): accepted=true is the irreversible point with no 15MB
 // fallback, so below L4 it is forced false. Snapshot the pre-veto
@@ -1721,6 +2211,10 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
     // takes FB mutex -> owner lock itself and cannot change
     // accepted or the veto below.
     if(veto)dsiGateCapturePreVetoWM(that);
+    // G20/stage60: first true write, still pre-veto and below
+    // Accepted. Identity writeback rounds only; the result
+    // cannot change accepted or the veto below.
+    if(veto)dsiGateG20Writeback(that);
     if(veto) {
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(irqEnabled)wrapDisplay13FBDisableIRQ(that);

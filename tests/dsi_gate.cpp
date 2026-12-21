@@ -309,5 +309,14 @@ int main() {
     assert(g18FirstFail(((1U<<G18CheckCount)-1)&
            ~((1U<<14)|(1U<<20)))==14);
     assert(g18FirstFail((1U<<G18CheckCount)-1)==UINT32_MAX);
+    // G20/stage60 writeback receipt layout: header + 64 queue
+    // slots + T0 snapshot + three 56-word rounds fits 320.
+    assert(G20Words==320);
+    assert(G20QueueWords==96);
+    assert(G20SnapshotWords==27);
+    assert(G20RoundWords==56);
+    assert(G20RoundBase==140);
+    assert(G20RoundBase+3*G20RoundWords<=G20Words);
+    assert(G20Complete==7 && G20T0Failed==2);
     return 0;
 }

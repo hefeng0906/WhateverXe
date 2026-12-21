@@ -640,5 +640,83 @@ constexpr uint32_t g18FirstFail(uint32_t passMask) {
 constexpr unsigned G18Words=96;
 // G19 FrameAdvance bounded wait: ~3 frames at 58.8Hz.
 constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
+
+// G20/stage60 first true write (WEXDSIG20WritebackReceipt,
+// 320x uint64). Pre-veto identity writeback rounds (see
+// Display13WM::Writeback): round 1 rewrites enabled WM0/SAGV
+// with their originals, round 2 marks the disabled 0x70254
+// level, round 3 restores it; each round queues one
+// {0x7019C,surface,0x13} packet and arms once inside a
+// WriteRegister32 interception window that drops and records
+// every non-allowed write on the arming thread. L2 veto,
+// Accepted and CDCLK are untouched; no program/latch state is
+// filled. Layout (decoder: decode_diag_g20.py):
+//   [0]=1 version
+//   [1]=verdict | reason<<8 | effective<<16 | configured<<24 |
+//       roundsAttempted<<32 | roundsPassed<<40 |
+//       markerWritten<<48 | markerVisible<<56
+//   [2]=T0 pass mask (Display13WM::Writeback::T0Check bits)
+//   [3]=T0 first missing check index (UINT32_MAX if none) |
+//       identity/prereq bitmap<<32
+//   [4]=ledger baseline segment A (0x40000..0x4FFFF writes)
+//   [5]=ledger baseline segment B (0x70000..0x7FFFF writes)
+//   [6]=ledger final A   [7]=ledger final B
+//   [8]=queueCountT0 | fb+0x4A48<<32 | controller+0x1B4C<<40 |
+//       controller+0x1B0B<<48 | fastPathCovered<<56 (0: the
+//       FastWriteRegister32 path is not intercepted; snapshot
+//       diff is its fallback evidence)
+//   [9]=surface | WM0 original<<32
+//   [10]=SAGV original | marker-level original<<32
+//   [11]=marker value | wells T0<<32
+//   [12]=pipe0 underruns T0 (UINT64_MAX if unavailable)
+//   [13]=pipe0 underruns final
+//   [14]=fault bitmap before | after<<32 (bridge/clock/memory/
+//        watermark/dbuf, as G16 [46])
+//   [15]=binding status/pipe/ddi/plane/slot (as G16 [3])
+//   [16..111]=trigger queue 64 slots at T0, each slot
+//        {reg,value,dirty} packed two uint32 per word
+//        (96 words; slot i at [16+3*i/2] low/high halves)
+//   [112..138]=T0 snapshot: 54 registers packed pairs in
+//        Display13WM::Writeback::SnapshotRegisters order
+//   [139]=T0 framecount | queueCount<<32
+//   rounds at [140+56*round .. +55], round 0/1/2 =
+//   identity/marker/restore:
+//     [+0]=round | pass<<8 | failMask<<16 (RoundFail bits) |
+//          attempted<<48 | restoredAttempt<<56
+//     [+1]=queueBefore | queueAfterArm<<32
+//     [+2]=frameBefore | frameT1 (queue drained)<<32
+//     [+3]=frameT2 | frameAdvance<<32
+//     [+4]=waitUs | timeout<<32
+//     [+5]=ledgerDeltaA | ledgerDeltaB<<32 (arm window)
+//     [+6]=windowAllowed | windowBlocked<<32
+//     [+7]=diffMask T1 vs T0   [+8]=diffMask T2 vs T0
+//     [+9]=WM write readback0 | readback1<<32 (pre-arm;
+//          round0: WM0/SAGV, round1/2: marker level / 0)
+//     [+10]=marker level at T2 | surface at T2<<32
+//     [+11]=PipeIIR raw T1 | raw T2<<32
+//     [+12..27]=arm window records, 8 x {reg|value<<32,
+//          callerOffset|blocked<<32}; callerOffset is donor-
+//          image-relative when inside the donor, else raw low32
+//     [+28..54]=T2 snapshot packed pairs (as T0)
+//     [+55]=T2 framecount | queueCount<<32
+//   [308..319]=reserved
+enum G20Verdict : uint32_t {
+    G20NotRun=0,G20IdentityFailed=1,G20T0Failed=2,
+    G20Round1Failed=3,G20Round2FailedRestored=4,
+    G20Round2FailedRestoreFailed=5,G20Round3Failed=6,
+    G20Complete=7,G20Round2FailedNoMarker=8
+};
+enum G20Reason : uint32_t {
+    G20None=0,G20NotDualL2=1,G20Controller=2,G20Framebuffer=3,
+    G20BoundPipe=4,G20SinglePath=5,G20Binding=6,G20StrictTarget=7,
+    G20LockObject=8,G20T0=9,G20Round=10
+};
+constexpr unsigned G20Words=320;
+constexpr unsigned G20QueueWords=96;
+constexpr unsigned G20SnapshotWords=27;
+constexpr unsigned G20RoundWords=56;
+constexpr unsigned G20RoundBase=140;
+static_assert(G20RoundBase+3*G20RoundWords<=G20Words,
+    "G20 receipt layout overflow");
 } } }
 #endif

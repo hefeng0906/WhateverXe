@@ -581,5 +581,222 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
         io.delayUs(1000);
     }
 }
+// G20/stage60 first true write (pre-veto, L2 veto unchanged, no
+// Accepted crossing): identity writeback rounds against the
+// firmware-programmed WM state. Round 1 rewrites the enabled
+// levels (WM0 0x70240, SAGV 0x70258) with their read-back
+// originals; round 2 writes a distinguishable marker into the
+// disabled level 0x70254 (enable bit stays 0) so the
+// write/trigger/latch/readback chain is observable, which an
+// identity write alone cannot prove; round 3 restores the
+// original disabled value. Each round queues exactly one
+// {0x7019C,surface,0x13} trigger packet and arms once; the arm
+// window intercepts every other donor WriteRegister32 on the
+// arming thread. Pure decision logic only: the adapter owns
+// locks, MMIO and the donor calls. Plane register names follow
+// the i915 skl+ universal layout (unchanged on ICL+):
+// STRIDE 0x70188, POS 0x7018C, SIZE 0x70190, KEYVAL 0x70194,
+// KEYMSK 0x70198, SURF 0x7019C, KEYMAX 0x701A0, OFFSET
+// 0x701A4, SURFLIVE 0x701AC, AUX_DIST 0x701C0, AUX_OFFSET
+// 0x701C4, CUS_CTL 0x701C8, COLOR_CTL 0x701CC. The snapshot
+// still samples the whole 0x70180..0x701AC segment plus
+// 0x701C0/0x701C4/0x701C8/0x701CC so no verdict depends on a
+// name.
+namespace Writeback {
+constexpr unsigned SnapshotCount=54;
+constexpr uint32_t SnapshotRegisters[SnapshotCount]={
+    0x70180,0x70184,0x70188,0x7018C,0x70190,0x70194,0x70198,
+    0x7019C,0x701A0,0x701A4,0x701A8,0x701AC,0x701C0,0x701C4,
+    0x701C8,0x701CC, // primary plane segment + aux/color
+    0x70080,0x70084,0x70088,0x700AC, // cursor group
+    0x70240,0x70244,0x70248,0x7024C,0x70250,0x70254,0x70258,
+    0x7025C,0x70268,0x7027C, // primary WM + DDB
+    0x70140,0x70144,0x70148,0x7014C,0x70150,0x70154,0x70158,
+    0x7015C,0x70168,0x7017C, // cursor WM + DDB
+    0x45008,0x44FE8,0x44300,0x44304, // DBUF slices
+    0x4438C,0x45404,0x45004,0x45270, // MBUS, wells, IPC, linetime
+    0x70008,0x70028, // pipe conf, arbitration
+    0x70B08,0x70C08,0x70D08, // DSB0..2 control
+    0x44408 // PipeIIR raw (underrun bits judged separately)
+};
+constexpr unsigned snapshotIndex(uint32_t reg) {
+    for(unsigned i=0;i<SnapshotCount;++i)
+        if(SnapshotRegisters[i]==reg)return i;
+    return SnapshotCount;
+}
+constexpr unsigned WM0Index=snapshotIndex(0x70240);
+constexpr unsigned MarkerIndex=snapshotIndex(0x70254);
+constexpr unsigned SAGVIndex=snapshotIndex(0x70258);
+constexpr unsigned SurfaceIndex=snapshotIndex(0x7019C);
+constexpr unsigned IPCIndex=snapshotIndex(0x45004);
+constexpr unsigned IIRIndex=snapshotIndex(0x44408);
+static_assert(WM0Index<SnapshotCount && MarkerIndex<SnapshotCount &&
+    SAGVIndex<SnapshotCount && SurfaceIndex<SnapshotCount &&
+    IPCIndex<SnapshotCount && IIRIndex<SnapshotCount,
+    "G20 snapshot register missing");
+// DSB control and PipeIIR are exempt from full-word equality:
+// DSB is judged on its enable/trigger idle bits, PipeIIR on
+// its underrun bits (vblank/DSB status bits legitimately move
+// between snapshots). Their raw values stay in the receipt.
+constexpr uint64_t diffExemptMask() {
+    return (1ULL<<snapshotIndex(0x70B08)) |
+        (1ULL<<snapshotIndex(0x70C08)) |
+        (1ULL<<snapshotIndex(0x70D08)) | (1ULL<<IIRIndex);
+}
+struct Snapshot {
+    uint32_t v[SnapshotCount] {};
+    uint32_t frame {};
+};
+inline uint64_t diffMask(const Snapshot &a,const Snapshot &b,
+                         uint64_t exempt=diffExemptMask()) {
+    uint64_t mask=0;
+    for(unsigned i=0;i<SnapshotCount;++i)
+        if(a.v[i]!=b.v[i])mask|=1ULL<<i;
+    return mask&~exempt;
+}
+inline bool dsbIdle(const Snapshot &s) {
+    const unsigned idx[3]={snapshotIndex(0x70B08),
+        snapshotIndex(0x70C08),snapshotIndex(0x70D08)};
+    for(unsigned i:idx)
+        if(s.v[i]==UINT32_MAX || (s.v[i]&((1U<<31)|1U)))return false;
+    return true;
+}
+constexpr uint32_t UnderrunMask=0x80600000U; // PipeIIR bits 21/22/31
+inline uint32_t underrunBits(const Snapshot &s) {
+    return s.v[IIRIndex]&UnderrunMask;
+}
+// Marker for the disabled level: enable bit forced 0, lines
+// field preserved, blocks field replaced by a feature value
+// that cannot equal the original (reset default 0x4007 ->
+// 0x45A5). Writing a disabled level is the i915 pattern for
+// unused WM levels; the level stays disabled throughout.
+inline uint32_t markerValue(uint32_t original) {
+    const uint32_t base=original&~Enabled&~0xFFFU;
+    const uint32_t marker=base|0x5A5U;
+    return marker!=original ? marker : (base|0xA5AU);
+}
+// Write ledger segments: donor WriteRegister32 traffic landing
+// in the display register ranges. The baseline is recorded,
+// never required to be zero (adopt/IRQ-enable may already have
+// written); only the arm-window delta is judged. The
+// FastWriteRegister32 path is NOT covered (see adapter): the
+// snapshot diff is the fallback evidence for it.
+inline int ledgerSegment(uint32_t reg) {
+    if(reg>=0x40000 && reg<0x50000)return 0;
+    if(reg>=0x70000 && reg<0x80000)return 1;
+    return -1;
+}
+enum class WindowAction : uint32_t {Pass,Allow,Block};
+// Inside the arm window, on the arming thread only, the single
+// allowed write is the queued surface trigger itself, once.
+// Everything else is dropped before it reaches hardware and
+// recorded; other threads pass through untouched (their writes
+// still land in the ledger and the snapshot diff).
+inline WindowAction windowAction(bool active,bool sameThread,
+        uint32_t reg,uint32_t value,uint32_t allowedReg,
+        uint32_t allowedValue,bool allowedSeen) {
+    if(!active || !sameThread)return WindowAction::Pass;
+    if(reg==allowedReg && value==allowedValue && !allowedSeen)
+        return WindowAction::Allow;
+    return WindowAction::Block;
+}
+// T0 hard conditions, evaluated before any write. Every bit is
+// required; a missing bit stops the experiment with zero
+// writes and the veto proceeds unchanged.
+enum T0Check : uint32_t {
+    T0Identity=1U<<0,T0Powered=1U<<1,T0Engine=1U<<2,
+    T0Hooks=1U<<3,T0Map=1U<<4,T0Writer=1U<<5,T0QueueEmpty=1U<<6,
+    T0DBUFIdle=1U<<7,T0DSBIdle=1U<<8,T0NoFaults=1U<<9,
+    T0NoPending=1U<<10,T0Surface=1U<<11,T0EnabledLevels=1U<<12,
+    T0MarkerDisabled=1U<<13,T0ArmFunctions=1U<<14
+};
+constexpr uint32_t T0RequiredMask=(1U<<15)-1;
+struct T0Inputs {
+    bool identity {},powered {},engine {},hooks {},mapValid {};
+    bool writerBound {},armFunctions {};
+    uint32_t queueCount {};
+    bool dbufUpdating {},dbufFaulted {};
+    uint32_t dbufPendingRaw {};
+    bool dsbIdle {},faults {},wmPending {},wmBusy {},fbByte {};
+    bool surfaceValid {},wm0Enabled {},sagvEnabled {};
+    bool markerDisabled {};
+};
+inline uint32_t t0Mask(const T0Inputs &in) {
+    uint32_t mask=0;
+    if(in.identity)mask|=T0Identity;
+    if(in.powered)mask|=T0Powered;
+    if(in.engine)mask|=T0Engine;
+    if(in.hooks)mask|=T0Hooks;
+    if(in.mapValid)mask|=T0Map;
+    if(in.writerBound)mask|=T0Writer;
+    if(!in.queueCount && !in.fbByte)mask|=T0QueueEmpty;
+    if(!in.dbufUpdating && !in.dbufFaulted && !in.dbufPendingRaw)
+        mask|=T0DBUFIdle;
+    if(in.dsbIdle)mask|=T0DSBIdle;
+    if(!in.faults)mask|=T0NoFaults;
+    if(!in.wmPending && !in.wmBusy)mask|=T0NoPending;
+    if(in.surfaceValid)mask|=T0Surface;
+    if(in.wm0Enabled && in.sagvEnabled)mask|=T0EnabledLevels;
+    if(in.markerDisabled)mask|=T0MarkerDisabled;
+    if(in.armFunctions)mask|=T0ArmFunctions;
+    return mask;
+}
+enum RoundFail : uint32_t {
+    RoundQueue=1U<<0,RoundFrame=1U<<1,RoundWindow=1U<<2,
+    RoundLedger=1U<<3,RoundDiff=1U<<4,RoundPending=1U<<5,
+    RoundFault=1U<<6,RoundUnderrun=1U<<7,RoundDSB=1U<<8,
+    RoundReadback=1U<<9,RoundTimeout=1U<<10
+};
+struct RoundInputs {
+    bool queued {},queueDrained {},timeout {};
+    uint32_t frameAdvance {};
+    uint32_t windowAllowed {},windowBlocked {};
+    uint64_t ledgerDelta {};
+    uint64_t diff {};
+    bool pendingClear {},faultsClear {},underrunClear {};
+    bool dsbIdle {},readbackOk {};
+};
+// One round passes only when every criterion holds: trigger
+// queued and drained back to 0, frame advanced >=2 after the
+// drain, arm window saw exactly the allowed write and blocked
+// nothing, ledger window delta ==1, snapshot identical to T0
+// (marker round exempts the marker register via the caller's
+// diff mask), no pending/fault/underrun, DSB idle, and the
+// written WM values read back as expected.
+inline uint32_t roundFailMask(const RoundInputs &in) {
+    uint32_t fail=0;
+    if(!in.queued || !in.queueDrained)fail|=RoundQueue;
+    if(in.frameAdvance<2)fail|=RoundFrame;
+    if(in.windowAllowed!=1 || in.windowBlocked)fail|=RoundWindow;
+    if(in.ledgerDelta!=1)fail|=RoundLedger;
+    if(in.diff)fail|=RoundDiff;
+    if(!in.pendingClear)fail|=RoundPending;
+    if(!in.faultsClear)fail|=RoundFault;
+    if(!in.underrunClear)fail|=RoundUnderrun;
+    if(!in.dsbIdle)fail|=RoundDSB;
+    if(!in.readbackOk)fail|=RoundReadback;
+    if(in.timeout)fail|=RoundTimeout;
+    return fail;
+}
+inline uint32_t frameAdvance(uint32_t before,uint32_t after) {
+    const uint32_t delta=after-before;
+    return delta<0x80000000U ? delta : 0;
+}
+enum class Next : uint32_t {Continue,Stop,Restore,Done};
+// Rounds run strictly in order; a failure stops the sequence
+// with no retry, except that a written marker always gets
+// exactly one restore attempt (round 2) even when the marker
+// round itself failed. A disabled-level marker left behind is
+// inert, but restoring it keeps the firmware state pristine.
+inline Next nextAfter(unsigned round,bool pass,bool markerWritten) {
+    if(round>=2)return pass ? Next::Done : Next::Stop;
+    if(pass)return Next::Continue;
+    if(round==1 && markerWritten)return Next::Restore;
+    return Next::Stop;
+}
+// Bounded wait for queue drain + frame advance (total budget
+// across both phases, polled by the adapter).
+constexpr uint32_t WaitBudgetUs=100000;
+}
 }
 #endif
