@@ -4693,7 +4693,7 @@ __attribute__((noinline)) void XE::dsiGateG23Backing(
             (uint64_t(inspectOk)<<6) |
             (uint64_t(poolOk)<<7);
         r[68]=uint64_t(pool.state) |
-            (uint64_t(pool.descriptor!=nullptr)<<8) |
+            (uint64_t(pool.descriptor!=0)<<8) |
             (uint64_t(Display13FBMemory::field<uint8_t>(
                 that,0xDF4))<<16) |
             (uint64_t(Display13FBMemory::field<uint8_t>(
