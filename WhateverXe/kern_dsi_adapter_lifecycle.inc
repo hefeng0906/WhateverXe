@@ -108,8 +108,9 @@ bool XE::dsiGateStrictTarget(IOService *fb,OSObject *path) {
 // never recorded as gate targets).
 bool XE::dsiGateNoopTarget(IOService *fb) {
     return callbackXE->dsiGateDual() && callbackXE->adlnOutputWiring.dsi &&
-        callbackXE->dsiGateEffectiveLevel()>=4 &&
-        callbackXE->dsiGateEffectiveLevel()<6 &&
+        ((callbackXE->dsiGateEffectiveLevel()>=4 &&
+          callbackXE->dsiGateEffectiveLevel()<6) ||
+         callbackXE->dsiGateAcceptedReleased()) &&
         fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
         dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
 }

@@ -60,14 +60,23 @@ int main() {
         DBUFLayout,ClockRecord,Mailbox,WMProgram,ArmUpdate,DBUFWrite,
         ClockSet,ScanoutSetup,Accepted,ModeNoop,Backing,FlipOrg,ScanoutAllocate};
     // Dual-link target admission follows the effective level, so
-    // gate3..gate6 admit exactly the L2 set and nothing above it.
+    // gate3/5/6 admit exactly the L2 set and nothing above it.
+    // Stage64a: configured exactly L4 additionally admits the
+    // Accepted+ModeNoop permit pair and nothing else above L2.
     for(uint32_t level=0;level<7;++level)
         for(auto action:all)
             assert(allows(level,true,action)==
-                   (effectiveLevel(level)>=requiredLevel(action)));
-    for(uint32_t level=3;level<7;++level)
+                   (effectiveLevel(level)>=requiredLevel(action) ||
+                    (acceptedReleased(level) && permitAction(action))));
+    for(uint32_t level:{3U,5U,6U})
         for(auto action:all)
             assert(allows(level,true,action)==allows(2,true,action));
+    assert(acceptedReleased(4) && !acceptedReleased(3) &&
+           !acceptedReleased(5) && !acceptedReleased(6));
+    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,
+                     ScanoutSetup,Backing,FlipOrg})
+        assert(!allows(4,true,action));
+    assert(allows(4,true,Accepted) && allows(4,true,ModeNoop));
     // Peer Target actions are always admitted; shared actions are
     // gated regardless of the target verdict.
     for(uint32_t level=0;level<7;++level)
@@ -105,6 +114,17 @@ int main() {
         complete(receipt,true,action);
     }
     assert(receipt[2]==2 && receipt[3]==2);
+
+    // Stage64a enter: gate4 admits Accepted+ModeNoop, L3/L5/L6
+    // still blocked and recorded.
+    present(flags,4);configure(receipt,ext,4,flags);blocked=false;
+    assert(enter(receipt,ext,4,true,Accepted,blocked));
+    complete(receipt,true,Accepted);
+    assert(enter(receipt,ext,4,true,ModeNoop,blocked));
+    for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,
+                     ScanoutSetup,Backing,FlipOrg})
+        assert(!enter(receipt,ext,4,true,action,blocked));
+    assert(blocked);
 
     // L0 replicates the G10 fallback: IRQ/adopt intercepted, receipt
     // records the block, no fault semantics in the pure layer. The

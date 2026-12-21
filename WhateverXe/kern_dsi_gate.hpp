@@ -130,7 +130,19 @@ constexpr uint32_t requiredLevel(Action action) {
     return 6;
 }
 // G14 hard cap: nothing above L2 executes, whatever was configured.
+// Stage64a permit (single variable): configured exactly L4
+// (-wex-dsi-gate4) releases Accepted and its ModeNoop companion
+// only; LevelCap stays 2, so every L3 true write (WMProgram/
+// ArmUpdate/DBUFWrite/ClockSet/ScanoutSetup), Backing (L5) and
+// FlipOrg (L6) remain intercepted exactly as at L2. gate3/5/6
+// configure no release at all.
 constexpr uint32_t LevelCap=2;
+constexpr bool acceptedReleased(uint32_t configured) {
+    return configured==4;
+}
+constexpr bool permitAction(Action action) {
+    return action==Accepted || action==ModeNoop;
+}
 constexpr uint32_t effectiveLevel(uint32_t configured) {
     return configured>LevelCap ? LevelCap : configured;
 }
@@ -153,6 +165,8 @@ constexpr bool allows(uint32_t configured,bool dual,Action action,
                       bool target=true) {
     if(!dual)return true;
     if(scope(action)==Scope::Target && !target)return true;
+    if(acceptedReleased(configured) && permitAction(action))
+        return true;
     return effectiveLevel(configured)>=requiredLevel(action);
 }
 constexpr unsigned ReceiptWords=16,ExtWords=80;
@@ -186,7 +200,8 @@ inline bool enter(uint64_t receipt[16],uint64_t ext[80],
     const uint64_t bit=1ULL<<action;
     const uint32_t level=requiredLevel(action);
     if(scope(action)==Scope::Shared)ext[5]|=bit;
-    if(effective<level) {
+    if(effective<level &&
+       !(acceptedReleased(configured) && permitAction(action))) {
         blockedFlag=true;
         receipt[1]|=1ULL<<16;ext[1]|=1ULL<<32;
         receipt[4]=action;++receipt[5];receipt[9]|=bit;

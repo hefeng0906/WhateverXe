@@ -610,7 +610,8 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                 // retains the GOP surface; no backing probe, no
                 // publishMode/presentation org transaction.
                 if(callbackXE->dsiGateDual() &&
-                   callbackXE->dsiGateEffectiveLevel()==4) {
+                   (callbackXE->dsiGateEffectiveLevel()==4 ||
+                    callbackXE->dsiGateAcceptedReleased())) {
                     const bool gateTarget=dsiGateStrictTarget(fb,
                         Display13FBMemory::singlePath<OSObject *>(fb));
                     callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop,gateTarget);

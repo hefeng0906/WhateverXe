@@ -328,6 +328,25 @@ private:
     uint32_t dsiGateEffectiveLevel() const {
         return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);
     }
+    // Stage64a: configured L4 releases Accepted+ModeNoop only.
+    bool dsiGateAcceptedReleased() const {
+        return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
+    }
+    // G64/stage64a receipt (WEXDSIG64Receipt, 16 words):
+    // [0]=1 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
+    // [4]=pcode passed groups [5]=pcode data count
+    // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
+    // [11]=window pcode passed writes [12..15]=reserved.
+    // Member storage; flushDSIGateReceipt publishes, SYSLOG
+    // lines at parse/release carry the same facts to the
+    // OpenCore file log (receipt persistence before 64).
+    uint64_t dsiG64Receipt[16] {},dsiG64Staging[16] {};
+    volatile uint32_t dsiG64Valid {};
+    volatile uint32_t dsiG64PcodeStage {};
+    volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
+        dsiG64PcodeDeviant {},dsiG64PcodeWindowPassed {};
+    uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
     // non-target Target action is admitted and records nothing.

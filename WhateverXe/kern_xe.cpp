@@ -9063,6 +9063,62 @@ static void g20LedgerCount(uint64_t reg) {
         __atomic_fetch_add(&g20Ledger.count[segment],1,
             __ATOMIC_RELAXED);
 }
+// Stage64a PCODE command 8 (donor disassembly: loadRingTableEntry
+// -> hwWriteMailbox(8,data), write-only ring-table entry, no reply
+// consumed). Narrow-shape pass only: exact {DATA,any}/{DATA1,0}/
+// {MAILBOX,0x80000008} group order, and when the donor base is
+// known the caller return offset must be one of the three
+// hwWriteMailbox write sites. Anything else keeps the existing
+// interception. Outside an experiment window the writes already
+// reach hardware natively; there we only count complete groups
+// and record the first DATA values for the G64 receipt.
+static bool g64PcodeCallerOk(uintptr_t caller) {
+    const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
+        callbackXE->adlnWMWrite32-0x5EB5C : 0;
+    if(!donorBase || caller<donorBase) return !donorBase;
+    const uintptr_t off=caller-donorBase;
+    return off==0x4696C || off==0x46983 || off==0x469A2;
+}
+static void g64PcodeObserve(uint64_t reg,uint32_t value,
+                            uintptr_t caller) {
+    if(reg>UINT32_MAX ||
+       !Display13WM::Writeback::pcodeShape(
+           static_cast<uint32_t>(reg),value)) return;
+    auto *xe=callbackXE;
+    uint32_t stage=__atomic_load_n(&xe->dsiG64PcodeStage,
+        __ATOMIC_RELAXED);
+    for(;;) {
+        const int next=Display13WM::Writeback::pcodeNextStage(
+            stage,static_cast<uint32_t>(reg));
+        if(next<0) {
+            __atomic_fetch_add(&xe->dsiG64PcodeDeviant,1,
+                __ATOMIC_RELAXED);
+            const uint32_t restart=
+                reg==Display13WM::Writeback::PcodeDataReg ? 1 : 0;
+            if(__atomic_compare_exchange_n(&xe->dsiG64PcodeStage,
+                    &stage,restart,false,__ATOMIC_ACQ_REL,
+                    __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if(__atomic_compare_exchange_n(&xe->dsiG64PcodeStage,
+                &stage,static_cast<uint32_t>(next),false,
+                __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+            if(reg==Display13WM::Writeback::PcodeDataReg) {
+                const uint64_t slot=__atomic_fetch_add(
+                    &xe->dsiG64PcodeDataCount,1,__ATOMIC_RELAXED);
+                if(slot<arrsize(xe->dsiG64PcodeData))
+                    xe->dsiG64PcodeData[slot]=value;
+            }
+            if(reg==Display13WM::Writeback::PcodeMailboxReg &&
+               g64PcodeCallerOk(caller))
+                __atomic_fetch_add(&xe->dsiG64PcodeGroups,1,
+                    __ATOMIC_RELAXED);
+            __atomic_store_n(&xe->dsiGateDirty,1U,
+                __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
 static bool adlnArbitrationSerialize(void *,void *,OSSerialize *serializer) {
     const uint64_t header[] {1,__atomic_load_n(&adlnArbitrationCounts[0],__ATOMIC_ACQUIRE),
         __atomic_load_n(&adlnArbitrationCounts[1],__ATOMIC_ACQUIRE),__atomic_load_n(&adlnArbitrationCounts[2],__ATOMIC_ACQUIRE)};
@@ -9298,9 +9354,21 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
                         &g20Window.pcodeStage,&stage,
                         static_cast<uint32_t>(next),false,
                         __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
-                    recordBlocked=2;
-                    __atomic_fetch_add(&g20Window.pcodeBlocked,
-                        1U,__ATOMIC_RELAXED);
+                    // Stage64a: shape+order-exact command 8
+                    // passes to hardware (ring-table write);
+                    // deviant shape/order stays blocked above.
+                    if(callbackXE->dsiGateAcceptedReleased() &&
+                       g64PcodeCallerOk(reinterpret_cast<uintptr_t>(
+                           __builtin_return_address(0)))) {
+                        blocked=false;recordBlocked=3;
+                        __atomic_fetch_add(
+                            &callbackXE->dsiG64PcodeWindowPassed,1,
+                            __ATOMIC_RELAXED);
+                    } else {
+                        recordBlocked=2;
+                        __atomic_fetch_add(&g20Window.pcodeBlocked,
+                            1U,__ATOMIC_RELAXED);
+                    }
                     if(reg==Display13WM::Writeback::
                             PcodeDataReg) {
                         const uint32_t slot=__atomic_fetch_add(
@@ -9333,6 +9401,10 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
             record.blocked=recordBlocked;
         }
         if(blocked)return; // dropped, never reaches hardware
+    } else if(callbackXE->dsiGateDual() &&
+              callbackXE->dsiGateAcceptedReleased()) {
+        g64PcodeObserve(reg,value,reinterpret_cast<uintptr_t>(
+            __builtin_return_address(0)));
     }
     g20LedgerCount(reg);
     if(display13DeferClock(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;

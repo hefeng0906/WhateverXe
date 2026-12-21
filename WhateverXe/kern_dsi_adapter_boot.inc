@@ -75,6 +75,22 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         __ATOMIC_ACQUIRE)!=0;
     if(g23Valid)
         memcpy(dsiG23Staging,dsiG23Receipt,sizeof(dsiG23Staging));
+    const bool g64Valid=__atomic_load_n(&dsiG64Valid,
+        __ATOMIC_ACQUIRE)!=0;
+    if(g64Valid) {
+        memcpy(dsiG64Staging,dsiG64Receipt,sizeof(dsiG64Staging));
+        dsiG64Staging[4]=__atomic_load_n(&dsiG64PcodeGroups,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[5]=__atomic_load_n(&dsiG64PcodeDataCount,
+            __ATOMIC_RELAXED);
+        for(unsigned i=0;i<4;++i)
+            dsiG64Staging[6+i]=uint64_t(dsiG64PcodeData[2*i])|
+                (uint64_t(dsiG64PcodeData[2*i+1])<<32);
+        dsiG64Staging[10]=__atomic_load_n(&dsiG64PcodeDeviant,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[11]=__atomic_load_n(
+            &dsiG64PcodeWindowPassed,__ATOMIC_RELAXED);
+    }
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -135,6 +151,11 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         g23OverlayCollect(dsiG23Staging);
         root->setProperty("WEXDSIG23BackingReceipt",
             dsiG23Staging,sizeof(dsiG23Staging));
+    }
+    if(g64Valid) {
+        dsiG64Staging[0]=1;
+        root->setProperty("WEXDSIG64Receipt",
+            dsiG64Staging,sizeof(dsiG64Staging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
@@ -375,6 +396,17 @@ void XE::parseDSIGate() {
         XELP::DSI::Gate::traceInit(dsiG15Trace);
         __sync_lock_release(&dsiGateLock);
     }
+    if(dsiGateAcceptedReleased()) {
+        dsiG64Receipt[0]=1;
+        dsiG64Receipt[1]=dsiGateLevel|
+            (uint64_t(dsiGateEffectiveLevel())<<8)|(1ULL<<16)|
+            (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
+        __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
+    }
+    SYSLOG("igfx","WEX64a gate configured=%u effective=%u "
+        "acceptedReleased=%u noaccel=%u",dsiGateLevel,
+        dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
+        checkKernelArgument("-wex-noaccel"));
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     flushDSIGateReceipt();
 }
@@ -5344,7 +5376,11 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         (uint64_t(!power.dbuf.updating)<<9)|
         (uint64_t(!power.watermarkFaulted)<<10)|
         (uint64_t(power.latency.status==Display13WM::Status::Complete)<<11);
-    const bool veto=dsiGateEffectiveLevel()<4;
+    // Stage64a: configured L4 releases Accepted only (IRQ stays
+    // enabled, no fault poisoning); pre-veto experiments and
+    // every L3/L5/L6 interception are unchanged.
+    const bool veto=dsiGateEffectiveLevel()<4 &&
+        !dsiGateAcceptedReleased();
     dsiG15Mark(XELP::DSI::Gate::StageV0,uint32_t(conditions));
     uint64_t admittedPipes=0,peerOnline=0;
     auto &irq=display13FBIRQ;
@@ -5405,6 +5441,17 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(accepted)dsiGateComplete(XELP::DSI::Gate::Accepted);
         else dsiGateFail(XELP::DSI::Gate::Accepted,acceptedReceipt[18]);
+        if(dsiGateAcceptedReleased()) {
+            dsiG64Receipt[2]=conditions;
+            dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
+                (uint64_t(accepted)<<16);
+            __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
+            SYSLOG("igfx","WEX64a accepted release "
+                "conditions=0x%llx preAccepted=%u final=%u "
+                "firstFail=%llu",(unsigned long long)conditions,
+                conditions==0xFFF,accepted,
+                (unsigned long long)acceptedReceipt[18]);
+        }
     }
     if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
         XELP::DSI::Gate::snapshotAccepted(dsiGateReceipt,
