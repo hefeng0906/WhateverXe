@@ -642,7 +642,7 @@ constexpr unsigned G18Words=96;
 constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 
 // G20/stage60 first true write (WEXDSIG20WritebackReceipt,
-// 320x uint64). Pre-veto identity writeback rounds (see
+// 352x uint64; 320 through stage60c, +32 in stage60d). Pre-veto identity writeback rounds (see
 // Display13WM::Writeback): round 1 rewrites enabled WM0/SAGV
 // with their originals, round 2 marks the disabled 0x70254
 // level, round 3 restores it; each round queues one
@@ -706,6 +706,11 @@ constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 //       consumed<<8 | nativeBypassed<<16 |
 //       rejectMask<<32 (1=no-fault/identity, 2=queue recheck)
 //   [314]=permits issued total (cap 3); [315..319]=reserved
+//   [320+8*round]=stage60d PCODE intercepted count |
+//       data-value count<<32; [+1..+4]=first 8 DATA input
+//       values packed pairs (cross-round comparison);
+//       [+5..+7]=reserved. PCODE writes are dropped, never
+//       delivered; see Display13WM::Writeback::pcodeShape.
 enum G20Verdict : uint32_t {
     G20NotRun=0,G20IdentityFailed=1,G20T0Failed=2,
     G20Round1Failed=3,G20Round2FailedRestored=4,
@@ -717,7 +722,7 @@ enum G20Reason : uint32_t {
     G20BoundPipe=4,G20SinglePath=5,G20Binding=6,G20StrictTarget=7,
     G20LockObject=8,G20T0=9,G20Round=10
 };
-constexpr unsigned G20Words=320;
+constexpr unsigned G20Words=352;
 constexpr unsigned G20QueueWords=96;
 constexpr unsigned G20SnapshotWords=27;
 constexpr unsigned G20RoundWords=56;

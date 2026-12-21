@@ -8855,6 +8855,16 @@ struct G20ArmWindow {
     volatile uint32_t active {};
     uint32_t allowedReg {},allowedValue {};
     volatile uint32_t allowedSeen {},blocked {},recorded {};
+    // Stage60d PCODE accounting: shape+order-exact mailbox
+    // writes are still dropped, but counted apart from
+    // blocked and their DATA inputs recorded (first 8) for
+    // cross-round comparison. pcodeStage is the group order
+    // state (0=data,1=data1,2=mailbox), claimed by CAS so a
+    // delegated thread cannot corrupt the sequence silently:
+    // a broken sequence falls back to plain blocked/fail.
+    volatile uint32_t pcodeBlocked {},pcodeStage {};
+    volatile uint32_t pcodeDataCount {};
+    uint32_t pcodeData[8] {};
     // Permit state: issued/consumed/reject/nativeBypassed are
     // per-round (reset by g20Round); issuedTotal caps the
     // whole experiment at 3 and is reset once per writeback.
@@ -9066,19 +9076,53 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
         // write (arming thread or delegated flush thread)
         // passes and any second identical write is blocked.
         bool blocked=true;
-        if(reg<=UINT32_MAX &&
-           Display13WM::Writeback::windowAction(true,
+        uint32_t recordBlocked=1;
+        const auto action=reg<=UINT32_MAX ?
+            Display13WM::Writeback::windowAction(true,
                static_cast<uint32_t>(reg),value,
                g20Window.allowedReg,g20Window.allowedValue,
                __atomic_load_n(&g20Window.allowedSeen,
-                   __ATOMIC_RELAXED)!=0)==
+                   __ATOMIC_RELAXED)!=0) :
+            Display13WM::Writeback::WindowAction::Block;
+        if(action==
                Display13WM::Writeback::WindowAction::Allow) {
             uint32_t expected=0;
             blocked=!__atomic_compare_exchange_n(
                 &g20Window.allowedSeen,&expected,1U,false,
                 __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+            if(!blocked)recordBlocked=0;
+        } else if(action==
+               Display13WM::Writeback::WindowAction::BlockPcode) {
+            // Stage60d: dropped like any blocked write; only
+            // the accounting differs, and only while the
+            // data/data1/mailbox group order holds exactly.
+            uint32_t stage=__atomic_load_n(
+                &g20Window.pcodeStage,__ATOMIC_RELAXED);
+            for(;;) {
+                const int next=Display13WM::Writeback::
+                    pcodeNextStage(stage,
+                        static_cast<uint32_t>(reg));
+                if(next<0)break;
+                if(__atomic_compare_exchange_n(
+                        &g20Window.pcodeStage,&stage,
+                        static_cast<uint32_t>(next),false,
+                        __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                    recordBlocked=2;
+                    __atomic_fetch_add(&g20Window.pcodeBlocked,
+                        1U,__ATOMIC_RELAXED);
+                    if(reg==Display13WM::Writeback::
+                            PcodeDataReg) {
+                        const uint32_t slot=__atomic_fetch_add(
+                            &g20Window.pcodeDataCount,1U,
+                            __ATOMIC_RELAXED);
+                        if(slot<arrsize(g20Window.pcodeData))
+                            g20Window.pcodeData[slot]=value;
+                    }
+                    break;
+                }
+            }
         }
-        if(blocked)
+        if(blocked && recordBlocked==1)
             __atomic_fetch_add(&g20Window.blocked,1U,
                 __ATOMIC_RELAXED);
         const uint32_t slot=__atomic_fetch_add(
@@ -9095,7 +9139,7 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
                 caller-donorBase<=0x200000 ?
                 static_cast<uint32_t>(caller-donorBase) :
                 static_cast<uint32_t>(caller);
-            record.blocked=blocked;
+            record.blocked=recordBlocked;
         }
         if(blocked)return; // dropped, never reaches hardware
     }

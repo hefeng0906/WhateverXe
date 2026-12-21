@@ -1740,7 +1740,9 @@ __attribute__((noinline)) static uint32_t g20Round(
     for(unsigned i=0;i<XELP::DSI::Gate::G20RoundWords;++i)rw[i]=0;
     rw[0]=round|(1ULL<<48)|(uint64_t(restoreAttempt)<<56);
     g20Window.allowedSeen=0;g20Window.blocked=0;
-    g20Window.recorded=0;
+    g20Window.recorded=0;g20Window.pcodeBlocked=0;
+    g20Window.pcodeStage=0;g20Window.pcodeDataCount=0;
+    for(auto &v:g20Window.pcodeData)v=0;
     __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
     g20Window.armPermitIssued=0;g20Window.armPermitConsumed=0;
     g20Window.permitRejectMask=0;g20Window.nativeBypassed=0;
@@ -1831,7 +1833,9 @@ __attribute__((noinline)) static uint32_t g20Round(
         g20Window.allowedReg=0x7019C;
         g20Window.allowedValue=x.surface;
         g20Window.allowedSeen=0;g20Window.blocked=0;
-        g20Window.recorded=0;
+        g20Window.recorded=0;g20Window.pcodeBlocked=0;
+        g20Window.pcodeStage=0;g20Window.pcodeDataCount=0;
+        for(auto &v:g20Window.pcodeData)v=0;
         __atomic_store_n(&g20Window.thread,
             reinterpret_cast<uintptr_t>(current_thread()),
             __ATOMIC_RELAXED);
@@ -1927,6 +1931,8 @@ __attribute__((noinline)) static uint32_t g20Round(
     in.frameAdvance=frameAdvance(frameT1,frameT2);
     in.windowAllowed=g20Window.allowedSeen;
     in.windowBlocked=g20Window.blocked;
+    in.windowPcodeBlocked=g20Window.pcodeBlocked;
+    in.windowPcodeTruncated=g20Window.pcodeStage!=0;
     in.ledgerDelta=ledgerDelta[0]+ledgerDelta[1];
     in.diff=diffT1|diffT2;
     in.pendingClear=pendingClear;
@@ -1964,6 +1970,14 @@ __attribute__((noinline)) static uint32_t g20Round(
         (uint64_t(g20Window.nativeBypassed)<<16) |
         (uint64_t(g20Window.permitRejectMask)<<32);
     receipt[314]=g20Window.armPermitIssuedTotal;
+    // Stage60d PCODE accounting (dropped writes, data inputs
+    // for cross-round comparison); layout in kern_dsi_gate.hpp.
+    uint64_t *pw=&receipt[320+8*round];
+    pw[0]=uint64_t(g20Window.pcodeBlocked) |
+        (uint64_t(g20Window.pcodeDataCount)<<32);
+    for(unsigned i=0;i<8;i+=2)
+        pw[1+i/2]=uint64_t(g20Window.pcodeData[i]) |
+            (uint64_t(g20Window.pcodeData[i+1])<<32);
     return fail;
 }
 __attribute__((noinline)) void XE::dsiGateG20Writeback(

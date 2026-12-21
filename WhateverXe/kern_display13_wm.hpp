@@ -686,7 +686,40 @@ inline int ledgerSegment(uint32_t reg) {
     if(reg>=0x70000 && reg<0x80000)return 1;
     return -1;
 }
-enum class WindowAction : uint32_t {Pass,Allow,Block};
+enum class WindowAction : uint32_t {Pass,Allow,Block,BlockPcode};
+// Stage60d (Zhipu review of stage60c blocked=18): inside arm,
+// donor issues PCODE mailbox-shaped writes
+// {0x138128,data}/{0x13812c,0}/{0x138124,0x80000008} in
+// groups. Command 8 is NOT proven to be a query (it may be a
+// display-frequency-change notification), so these writes
+// stay intercepted and dropped exactly as in stage60c --
+// nothing extra reaches hardware. Only the accounting
+// changes: a write whose shape matches exactly is classified
+// BlockPcode, counted separately and excluded from the
+// Window fail criterion; any deviation (wrong register,
+// data1!=0, mailbox!=0x80000008, out-of-order group) is a
+// plain Block and still fails the round. This classification
+// exists only for the G20 verification rounds; after
+// Accepted, arm runs normally and the command's meaning must
+// be established before deciding how to treat it there.
+constexpr uint32_t PcodeDataReg=0x138128;
+constexpr uint32_t PcodeData1Reg=0x13812C;
+constexpr uint32_t PcodeMailboxReg=0x138124;
+constexpr uint32_t PcodeMailboxValue=0x80000008U;
+inline bool pcodeShape(uint32_t reg,uint32_t value) {
+    return reg==PcodeDataReg ||
+        (reg==PcodeData1Reg && !value) ||
+        (reg==PcodeMailboxReg && value==PcodeMailboxValue);
+}
+// Group order state machine: stage 0 expects DATA, 1 expects
+// DATA1, 2 expects MAILBOX, then back to 0. Returns the next
+// stage, or -1 when reg breaks the group shape.
+inline int pcodeNextStage(uint32_t stage,uint32_t reg) {
+    if(stage==0 && reg==PcodeDataReg)return 1;
+    if(stage==1 && reg==PcodeData1Reg)return 2;
+    if(stage==2 && reg==PcodeMailboxReg)return 0;
+    return -1;
+}
 // Inside the arm window, on the arming thread only, the single
 // allowed write is the queued surface trigger itself, once.
 // Everything else is dropped before it reaches hardware and
@@ -703,6 +736,7 @@ inline WindowAction windowAction(bool active,
     if(!active)return WindowAction::Pass;
     if(reg==allowedReg && value==allowedValue && !allowedSeen)
         return WindowAction::Allow;
+    if(pcodeShape(reg,value))return WindowAction::BlockPcode;
     return WindowAction::Block;
 }
 // T0 hard conditions, evaluated before any write. Every bit is
@@ -768,6 +802,13 @@ struct RoundInputs {
     bool queued {},queueDrained {},timeout {};
     uint32_t frameAdvance {};
     uint32_t windowAllowed {},windowBlocked {};
+    // PCODE-shaped intercepted writes (stage60d): recorded
+    // for cross-round comparison, never a fail by themselves.
+    uint32_t windowPcodeBlocked {};
+    // A PCODE group left open at window close (stage!=0) is
+    // truncated: its remaining writes would land outside the
+    // window, so it still fails Window.
+    bool windowPcodeTruncated {};
     uint64_t ledgerDelta {};
     uint64_t diff {};
     bool pendingClear {},faultsClear {},underrunClear {};
@@ -777,7 +818,9 @@ struct RoundInputs {
 // One round passes only when every criterion holds: trigger
 // queued and drained back to 0, frame advanced >=2 after the
 // drain, arm window saw exactly the allowed write and blocked
-// nothing, ledger window delta ==1, snapshot identical to T0
+// nothing outside the PCODE-shaped group (stage60d: those are
+// still dropped, just accounted separately), ledger window
+// delta ==1, snapshot identical to T0
 // (marker round exempts the marker register via the caller's
 // diff mask), no pending/fault/underrun, DSB idle, and the
 // written WM values read back as expected.
@@ -785,7 +828,8 @@ inline uint32_t roundFailMask(const RoundInputs &in) {
     uint32_t fail=0;
     if(!in.queued || !in.queueDrained)fail|=RoundQueue;
     if(in.frameAdvance<2)fail|=RoundFrame;
-    if(in.windowAllowed!=1 || in.windowBlocked)fail|=RoundWindow;
+    if(in.windowAllowed!=1 || in.windowBlocked ||
+       in.windowPcodeTruncated)fail|=RoundWindow;
     if(in.ledgerDelta!=1)fail|=RoundLedger;
     if(in.diff)fail|=RoundDiff;
     if(!in.pendingClear)fail|=RoundPending;

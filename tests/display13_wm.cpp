@@ -686,6 +686,29 @@ int main() {
             0x1000,false)==WindowAction::Block);
         assert(windowAction(true,0x45004,8,0x7019C,
             0x1000,false)==WindowAction::Block);
+        // Stage60d PCODE shape: exact trio classified apart
+        // (still dropped by the caller), deviations plain Block.
+        assert(windowAction(true,0x138128,0xA0010,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x13812C,0,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x138124,0x80000008,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x13812C,1,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(true,0x138124,0x80000006,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(true,0x138120,0,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(false,0x138128,0xA0010,0x7019C,
+            0,false)==WindowAction::Pass);
+        // Group order: data -> data1 -> mailbox -> data ...
+        assert(pcodeNextStage(0,0x138128)==1);
+        assert(pcodeNextStage(1,0x13812C)==2);
+        assert(pcodeNextStage(2,0x138124)==0);
+        assert(pcodeNextStage(0,0x13812C)==-1);
+        assert(pcodeNextStage(1,0x138128)==-1);
+        assert(pcodeNextStage(2,0x138128)==-1);
         // T0 hard conditions: all required, each bit load-bearing.
         T0Inputs t0;
         t0.identity=t0.powered=t0.engine=t0.hooks=t0.mapValid=true;
@@ -740,6 +763,11 @@ int main() {
         round.dsbIdle=round.readbackOk=true;
         round.permitConsumed=1;
         assert(!roundFailMask(round));
+        // Stage60d: PCODE intercepted count alone never fails.
+        RoundInputs rpcode=round;rpcode.windowPcodeBlocked=18;
+        assert(!roundFailMask(rpcode));
+        rpcode.windowPcodeTruncated=true;
+        assert(roundFailMask(rpcode)&RoundWindow);
         RoundInputs rbad=round;rbad.frameAdvance=1;
         assert(roundFailMask(rbad)&RoundFrame);
         rbad=round;rbad.windowBlocked=1;

@@ -259,11 +259,11 @@ private:
     uint64_t dsiG18Context[48] {};
     volatile uint32_t dsiG18Valid {};
     // G20/stage60 first true write (WEXDSIG20WritebackReceipt,
-    // 320 words; layout in kern_dsi_gate.hpp). One-shot
+    // 352 words; layout in kern_dsi_gate.hpp). One-shot
     // pre-veto identity writeback rounds after the G16-G19
     // capture and before the veto poisons state; member
     // storage only, published by flushDSIGateReceipt.
-    uint64_t dsiG20Receipt[320] {},dsiG20Staging[320] {};
+    uint64_t dsiG20Receipt[352] {},dsiG20Staging[352] {};
     uint64_t dsiG20Context[72] {};
     volatile uint32_t dsiG20Done {},dsiG20Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
