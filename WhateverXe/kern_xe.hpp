@@ -272,7 +272,7 @@ private:
     // capture, replacing the G20 rounds this round; member
     // storage only, published by flushDSIGateReceipt.
     uint64_t dsiG21Receipt[352] {},dsiG21Staging[352] {};
-    uint64_t dsiG21Context[320] {};
+    uint64_t dsiG21Context[640] {};
     volatile uint32_t dsiG21Done {},dsiG21Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.

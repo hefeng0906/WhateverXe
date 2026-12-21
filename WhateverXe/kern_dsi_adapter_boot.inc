@@ -2284,7 +2284,7 @@ struct G21Context {
     Display13WM::Writeback::SecondarySnapshot secT0,secProg,
         secRest;
 };
-static_assert(sizeof(G21Context)<=320*sizeof(uint64_t),
+static_assert(sizeof(G21Context)<=640*sizeof(uint64_t),
     "G21 context exceeds member storage");
 static const uint32_t g21WMRegisters[9]={
     0x70240,0x70244,0x70248,0x7024C,0x70250,0x70254,
@@ -2375,7 +2375,7 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     uint32_t identity=0;
     bool programAttempted=false,restoreAttempted=false;
     auto &x=*reinterpret_cast<G21Context *>(dsiG21Context);
-    for(unsigned i=0;i<320;++i)dsiG21Context[i]=0;
+    for(unsigned i=0;i<640;++i)dsiG21Context[i]=0;
     const uint64_t underrunsBefore=g20Underruns();
     r[11]=underrunsBefore;
     r[4]=__atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED);
