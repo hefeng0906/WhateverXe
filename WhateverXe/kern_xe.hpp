@@ -387,6 +387,11 @@ private:
     static bool g22DbufPermitConsume(bool cursor,OSObject *plane,
         IOService *fb,uint32_t start,uint32_t end,bool wait,
         bool gateTarget);
+    // 64a PCODE command 8 narrow pass/observe; static members
+    // (not free helpers) because they read callbackXE privates.
+    static bool g64PcodeCallerOk(uintptr_t caller);
+    static void g64PcodeObserve(uint64_t reg,uint32_t value,
+        uintptr_t caller);
     static bool dsiGateNoopTarget(IOService *fb);
     static bool dsiGateFlipOrg(IOService *fb);
     void applyDSIGateAccepted(IOService *that,bool started,

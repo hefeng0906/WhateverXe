@@ -9072,14 +9072,14 @@ static void g20LedgerCount(uint64_t reg) {
 // interception. Outside an experiment window the writes already
 // reach hardware natively; there we only count complete groups
 // and record the first DATA values for the G64 receipt.
-static bool g64PcodeCallerOk(uintptr_t caller) {
+bool XE::g64PcodeCallerOk(uintptr_t caller) {
     const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
         callbackXE->adlnWMWrite32-0x5EB5C : 0;
     if(!donorBase || caller<donorBase) return !donorBase;
     const uintptr_t off=caller-donorBase;
     return off==0x4696C || off==0x46983 || off==0x469A2;
 }
-static void g64PcodeObserve(uint64_t reg,uint32_t value,
+void XE::g64PcodeObserve(uint64_t reg,uint32_t value,
                             uintptr_t caller) {
     if(reg>UINT32_MAX ||
        !Display13WM::Writeback::pcodeShape(
