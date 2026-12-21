@@ -67,6 +67,10 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         __ATOMIC_ACQUIRE)!=0;
     if(g21Valid)
         memcpy(dsiG21Staging,dsiG21Receipt,sizeof(dsiG21Staging));
+    const bool g22Valid=__atomic_load_n(&dsiG22Valid,
+        __ATOMIC_ACQUIRE)!=0;
+    if(g22Valid)
+        memcpy(dsiG22Staging,dsiG22Receipt,sizeof(dsiG22Staging));
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
     dsiGateStaging[5]=__atomic_load_n(&dsiGateBlockTotal,__ATOMIC_RELAXED);
@@ -114,6 +118,11 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         dsiG21Staging[0]=1;
         root->setProperty("WEXDSIG21WMProgramReceipt",
             dsiG21Staging,sizeof(dsiG21Staging));
+    }
+    if(g22Valid) {
+        dsiG22Staging[0]=1;
+        root->setProperty("WEXDSIG22DBUFReceipt",
+            dsiG22Staging,sizeof(dsiG22Staging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
@@ -1970,8 +1979,7 @@ __attribute__((noinline)) static uint32_t g20Round(
     rw[10]=uint64_t(x.cur.v[MarkerIndex]) |
         (uint64_t(x.cur.v[SurfaceIndex])<<32);
     rw[11]=uint64_t(iirT1)|(uint64_t(x.cur.v[IIRIndex])<<32);
-    for(unsigned i=0;i<g20Window.recorded &&
-            i<arrsize(g20Window.records);++i) {
+    for(unsigned i=0;i<g20Window.recorded && i<16;++i) {
         const auto &record=g20Window.records[i];
         rw[12+2*i]=uint64_t(record.reg)|(uint64_t(record.value)<<32);
         rw[13+2*i]=uint64_t(record.caller) |
@@ -2347,9 +2355,17 @@ static void g21WindowReset(
     g20Window.programPermitConsumed=0;
     g20Window.permitRejectMask=0;g20Window.nativeBypassed=0;
     g20Window.tolerateWatermarkFault=tolerate ? 1 : 0;
+    __atomic_store_n(&g20Window.dbufPermitPrimary,0U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitCursor,0U,
+        __ATOMIC_RELAXED);
+    g20Window.dbufPermitIssued=0;g20Window.dbufPermitConsumed=0;
+    g20Window.dbufPrimaryConsumed=0;
+    g20Window.dbufCursorConsumed=0;
+    g20Window.dbufPlane=0;
 }
 static void g21WindowReceipt(uint64_t *r,unsigned base,
-        unsigned recordBase) {
+        unsigned recordBase,unsigned maxRecords=16) {
     r[base]=uint64_t(g20Window.allowedSeen) |
         (uint64_t(g20Window.blocked)<<32);
     r[base+1]=uint64_t(g20Window.pcodeBlocked) |
@@ -2358,6 +2374,7 @@ static void g21WindowReceipt(uint64_t *r,unsigned base,
         r[base+2+i/2]=uint64_t(g20Window.pcodeData[i]) |
             (uint64_t(g20Window.pcodeData[i+1])<<32);
     for(unsigned i=0;i<g20Window.recorded &&
+            i<maxRecords &&
             i<arrsize(g20Window.records);++i) {
         const auto &record=g20Window.records[i];
         r[recordBase+2*i]=uint64_t(record.reg) |
@@ -3159,6 +3176,1166 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
     finish();
 }
 
+// G22/stage62 DBUF layout true write + WM reprogram + latch
+// + restore. Runs once, pre-veto, after the G16-G19 capture,
+// replacing the G21 program this round (WM program/latch
+// proven in 61b). Primary DDB [0,2048)->[40,2048) through
+// the donor org (wait=false, timed) and cursor DDB
+// empty->[0,40) through the cursor wrap, each under its own
+// single-use DBUFWrite permit inside one interception window
+// (allowed list DDBx2 + IPC? + WM 9 + trigger = 13; PCODE
+// command-8 groups stay intercepted/classified), then
+// adlnWMEnable reprograms WM at allocation 2008 and arms
+// under the 61b permits so the donor latch verifies the new
+// DDB pair (61a inherited ClockFits). The intermediate state
+// (new DDB + old WM allocation 2048) is never armed or
+// frame-waited; cursor WM is not programmed (cursor inactive,
+// 40 blocks are a reservation only). A ~1.1s observation
+// checks underrun/frame deltas; restore writes the inherited
+// DDB pair directly (cursor cleared first, then primary, one
+// burst with WM 9 + IPC, no arm/frame wait between) and arms
+// under a second permit tolerating this experiment's own
+// watermarkFaulted, with the full primary + secondary diff
+// identical to T0. CPU state (plane pending DDB/WM fields,
+// stored plans/programs/latch, watermarkClockHz, wmPending,
+// DBUF state) is saved before and restored after; a latched
+// watermarkFaulted stays. LevelCap, veto, Accepted and CDCLK
+// untouched; any failure stops, restore runs at most once,
+// and the veto proceeds exactly as before.
+struct G22Context {
+    IOService *fb;
+    OSObject *path;
+    OSObject *plane;
+    IORecursiveLock *mutex;
+    uint32_t surface {},ipcOriginal {},wantedIPC {};
+    uint32_t inherited[9] {},expected[9] {};
+    uint32_t planePendingOriginal {},trackedRaw {};
+    uint32_t inheritedPrimaryRaw {},inheritedCursorRaw {};
+    uint32_t planeWMFields[18] {};
+    Display13WM::Plan plan,savedPlan,savedCursorPlan;
+    Display13WM::Program savedProgram,savedCursorProgram;
+    Display13WM::Latch savedLatch;
+    Display13DBUF::State savedDbuf;
+    uint64_t savedWatermarkClockHz {};
+    uint32_t savedWmPending {},savedWmSurface {};
+    uint32_t savedWmSurface1 {};
+    bool savedWm0Only {},savedWm0Only1 {};
+    uint32_t wells {},poweredMask {};
+    uint32_t sliceRegs[4] {};
+    uint32_t layoutStatus {},layoutPrimaryStart {};
+    uint32_t layoutPrimaryEnd {},layoutCursorStart {};
+    uint32_t layoutCursorEnd {};
+    uint32_t plannedStatus {},plannedPrimaryStart {};
+    uint32_t plannedPrimaryEnd {},plannedCursorStart {};
+    uint32_t plannedCursorEnd {};
+    bool layoutActive {};
+    uint32_t wantedPrimary {},wantedCursor {},wantedRetire {};
+    bool primaryStepOk {},cursorStepOk {};
+    uint32_t primaryDurationUs {},cursorDurationUs {};
+    uint32_t planePendingAfterPrimary {};
+    uint32_t planePendingAfterCursor {};
+    Display13WM::Writeback::Snapshot t0,prog,rest;
+    Display13WM::Writeback::SecondarySnapshot secT0,secProg,
+        secRest;
+    // Phase scratch in member storage, not on the boot stack
+    // (CI boot_stack_limits: frame budget 2048 bytes).
+    Display13WM::Writeback::AllowedWrite list[
+        Display13WM::Writeback::WindowListMax] {};
+    Display13WM::Program program;
+    Display13WM::Latch latch;
+    uint64_t ledgerBefore[2] {},ledgerDelta[2] {};
+    uint64_t secDiff[2] {};
+    Display13WM::Writeback::T0Inputs t0in;
+};
+static_assert(sizeof(G22Context)<=640*sizeof(uint64_t),
+    "G22 context exceeds member storage");
+static uint64_t g22DbufStateWord(
+        const Display13DBUF::State &d) {
+    return uint64_t(d.begun)|(uint64_t(d.faulted)<<8) |
+        (uint64_t(d.updating&0xFF)<<16) |
+        (uint64_t(d.selected&0xFF)<<24) |
+        (uint64_t(d.capacity&0xFF)<<32) |
+        (uint64_t(d.joined)<<40) |
+        (uint64_t(d.consumers&0xFF)<<48) |
+        (uint64_t(d.unretired&0xFF)<<56);
+}
+// Read-only layout queries for the G22 T0, in their own frame
+// (boot stack budget). singlePipeLayout/plannedLayout must
+// both name primary [40,2048) + cursor [0,40).
+__attribute__((noinline)) static void g22CaptureLayouts(
+        uintptr_t base,bool readable,
+        const Display13DBUF::State &dbuf,G22Context &x) {
+    struct LayoutIO {
+        uintptr_t base;
+        uint32_t read(uint32_t reg) const {
+            return base ? *reinterpret_cast<
+                volatile uint32_t *>(base+reg) : UINT32_MAX;
+        }
+    } layoutIO {base};
+    const auto layout=readable ?
+        Display13DBUF::singlePipeLayout(layoutIO,dbuf) :
+        Display13DBUF::Layout {};
+    x.layoutStatus=static_cast<uint32_t>(layout.status);
+    x.layoutActive=layout.active;
+    x.layoutPrimaryStart=layout.primary.start;
+    x.layoutPrimaryEnd=layout.primary.end;
+    x.layoutCursorStart=layout.cursor.start;
+    x.layoutCursorEnd=layout.cursor.end;
+    const auto planned=Display13DBUF::plannedLayout(
+        dbuf.capacity ? dbuf.capacity : dbuf.selected,0);
+    x.plannedStatus=static_cast<uint32_t>(planned.status);
+    x.plannedPrimaryStart=planned.primary.start;
+    x.plannedPrimaryEnd=planned.primary.end;
+    x.plannedCursorStart=planned.cursor.start;
+    x.plannedCursorEnd=planned.cursor.end;
+}
+__attribute__((noinline)) void XE::dsiGateG22DBUF(
+        IOService *that) {
+    using namespace XELP::DSI::Gate;
+    using namespace Display13WM::Writeback;
+    if(!dsiGateDual() || dsiGateEffectiveLevel()!=2)return;
+    if(__atomic_exchange_n(&dsiG22Done,1U,__ATOMIC_ACQ_REL))return;
+    auto &c=display13FBPower;
+    uint64_t *r=dsiG22Receipt;
+    for(unsigned i=0;i<G22Words;++i)r[i]=0;
+    r[0]=1;r[3]=UINT32_MAX;
+    g20Window.armPermitIssuedTotal=0;
+    __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.programPermit,0U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitPrimary,0U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitCursor,0U,
+        __ATOMIC_RELAXED);
+    uint32_t verdict=G22NotRun,reason=G22None;
+    uint32_t identity=0;
+    bool programAttempted=false,restoreAttempted=false;
+    auto &x=*reinterpret_cast<G22Context *>(dsiG22Context);
+    for(unsigned i=0;i<640;++i)dsiG22Context[i]=0;
+    const uint64_t underrunsBefore=g20Underruns();
+    r[11]=underrunsBefore;
+    r[4]=__atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED);
+    r[5]=__atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED);
+    auto finish=[&]() {
+        r[1]=uint64_t(verdict)|(uint64_t(reason)<<8) |
+            (uint64_t(dsiGateEffectiveLevel())<<16) |
+            (uint64_t(dsiGateLevel)<<24) |
+            (uint64_t(programAttempted)<<32) |
+            (uint64_t(restoreAttempted)<<40);
+        r[3]|=uint64_t(identity)<<32;
+        r[6]=__atomic_load_n(&g20Ledger.count[0],
+            __ATOMIC_RELAXED);
+        r[7]=__atomic_load_n(&g20Ledger.count[1],
+            __ATOMIC_RELAXED);
+        r[12]=g20Underruns();
+        if(c.lock) {
+            IOLockLock(c.lock);
+            r[14]=g20FaultBitmap();
+            IOLockUnlock(c.lock);
+        }
+        __atomic_store_n(&dsiG22Valid,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    };
+    if(!that || that!=c.controller ||
+       that->getMetaClass()->getClassSize()<0x1C20) {
+        verdict=G22IdentityFailed;reason=G22Controller;
+        finish();return;
+    }
+    identity|=1U<<0;
+    auto fb=__atomic_load_n(&c.pipe[0].memoryFramebuffer,
+        __ATOMIC_ACQUIRE);
+    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {
+        verdict=G22IdentityFailed;reason=G22Framebuffer;
+        finish();return;
+    }
+    identity|=1U<<1;
+    fb->retain();
+    auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+    if(!mutex || !c.lock) {
+        verdict=G22IdentityFailed;reason=G22LockObject;
+        fb->release();finish();return;
+    }
+    x.fb=fb;x.mutex=mutex;
+    const uint32_t controllerIPC=
+        Display13FBMemory::field<uint8_t>(that,0x1B4C);
+    const uint32_t wm0OnlyByte=
+        Display13FBMemory::field<uint8_t>(that,0x1B0B);
+    bool t0Ok=false;
+    uint32_t t0MaskSeen=0;
+    unsigned t0Attempts=0;
+    for(unsigned attempt=0;attempt<5;++attempt) {
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    do {
+        if(Display13FBMemory::boundPipe(c.pipe,fb)!=0) {
+            verdict=G22IdentityFailed;reason=G22BoundPipe;break;
+        }
+        identity|=1U<<2;
+        auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+        if(!path || path->getMetaClass()->getClassSize()<0x3730) {
+            verdict=G22IdentityFailed;reason=G22SinglePath;break;
+        }
+        identity|=1U<<3;x.path=path;
+        const auto binding=adlnInspectPathBinding(fb,path,
+            adlnPlatform,adlnOutputWiring,true);
+        r[15]=uint64_t(static_cast<uint32_t>(binding.status)) |
+            (uint64_t(binding.pipe&0xFF)<<16) |
+            (uint64_t(binding.ddi&0xFF)<<24) |
+            (uint64_t(binding.plane&0xFFFF)<<32) |
+            (uint64_t(binding.framebuffer&0xFFFF)<<48);
+        if(binding.status!=TGLFBBinding::Status::Complete ||
+           binding.pipe!=0 || binding.ddi!=0) {
+            verdict=G22IdentityFailed;reason=G22Binding;break;
+        }
+        identity|=1U<<4;
+        if(!dsiGateStrictTarget(fb,path)) {
+            verdict=G22IdentityFailed;reason=G22StrictTarget;break;
+        }
+        identity|=1U<<5;
+        const bool mapValid=c.map &&
+            c.map->getLength()==0x1000000 &&
+            c.map->getVirtualAddress();
+        const uintptr_t base=mapValid ?
+            c.map->getVirtualAddress() : 0;
+        auto read=[&](uint32_t reg) {
+            return base ? *reinterpret_cast<volatile uint32_t *>(
+                base+reg) : UINT32_MAX;
+        };
+        const uint32_t queueCount=
+            Display13FBMemory::field<uint32_t>(path,0x35F0);
+        uint32_t wells=0;
+        bool powered=false;
+        if(mapValid) {
+            wells=read(0x45404);
+            powered=Display13FBIRQ::powered(wells,0);
+            x.poweredMask=0;
+            for(unsigned p=0;p<3;++p)
+                if(Display13FBIRQ::powered(wells,p))
+                    x.poweredMask|=1U<<p;
+            if(powered) {
+                g20Snapshot(base,x.t0);
+                g21Secondary(base,x.poweredMask,x.secT0);
+            }
+        }
+        x.wells=wells;
+        x.surface=x.t0.v[SurfaceIndex];
+        x.ipcOriginal=x.t0.v[IPCIndex];
+        x.wantedIPC=x.ipcOriginal|(controllerIPC ? 8U : 0U);
+        for(unsigned i=0;i<9;++i)
+            x.inherited[i]=x.t0.v[snapshotIndex(
+                g21WMRegisters[i])];
+        // Plane object and setup inputs (adlnWMSetup reads
+        // plane+0x100 ctl, +0x10C pending DDB, +0x11C size).
+        auto plane=Display13FBMemory::field<OSObject *>(
+            path,0x32C8);
+        const bool planeObject=plane &&
+            plane->getMetaClass()->getClassSize()>=0x1C8 &&
+            Display13FBMemory::field<IOService *>(plane,0x68)==fb &&
+            Display13FBMemory::field<OSObject *>(plane,0x70)==path;
+        if(planeObject)x.plane=plane;
+        const uint32_t planeSize=planeObject ?
+            Display13FBMemory::field<uint32_t>(plane,0x11C) : 0;
+        const uint32_t width=(planeSize&0x1FFF)+1;
+        const uint32_t height=((planeSize>>16)&0x1FFF)+1;
+        const uint32_t ctl=planeObject ?
+            Display13FBMemory::field<uint32_t>(plane,0x100) : 0;
+        x.planePendingOriginal=planeObject ?
+            Display13FBMemory::field<uint32_t>(plane,0x10C) : 0;
+        const auto &alloc=c.dbuf.pipe[0];
+        x.trackedRaw=Display13DBUF::hardwareRaw(c.dbuf,0,
+            alloc.primary);
+        const uint32_t cursorRaw=Display13DBUF::hardwareRaw(
+            c.dbuf,0,alloc.cursor);
+        const auto range=Display13DBUF::hardwareRange(c.dbuf,0,
+            x.trackedRaw);
+        const uint32_t allocation=
+            Display13DBUF::valid(range) ?
+            range.end-range.start : 0;
+        const bool allocationOk=powered &&
+            x.trackedRaw!=UINT32_MAX &&
+            x.trackedRaw==x.t0.v[snapshotIndex(0x7027C)] &&
+            cursorRaw!=UINT32_MAX &&
+            cursorRaw==x.t0.v[snapshotIndex(0x7017C)] &&
+            allocation &&
+            !(Display13DBUF::slices(range) &
+              ~Display13DBUF::allowed(c.dbuf,0)) &&
+            !Display13DBUF::overlap(range,alloc.cursor);
+        const bool latencyOk=
+            c.latency.status==Display13WM::Status::Complete;
+        const uint64_t pixelHz=
+            uint64_t(dsiProfile.mode.clockKHz)*1000;
+        const uint32_t htotal=dsiProfile.wmHtotal();
+        const bool ipcPlan=(x.ipcOriginal&8) || controllerIPC;
+        const bool yTiled=((ctl>>10)&7)==4;
+        // 62: the WM plan is recomputed at the new allocation
+        // 2008 ([40,2048)); adlnWMSetup derives the same plan
+        // from the plane pending DDB the org writes.
+        x.plan=Display13WM::plan(width,htotal,pixelHz,
+            2008,c.latency,ipcPlan,yTiled,height);
+        const bool canonicalOk=x.plan.status==
+                Display13WM::Status::Complete &&
+            x.plan.allocation==2008 &&
+            x.plan.normal[0].enable && x.plan.sagv.enable &&
+            x.plan.transition.enable && !wm0OnlyByte;
+        if(canonicalOk) {
+            for(unsigned i=0;i<6;++i)
+                x.expected[i]=x.plan.normal[i].encoded();
+            x.expected[6]=x.plan.transition.encoded();
+            x.expected[7]=x.plan.sagv.encoded();
+            x.expected[8]=x.plan.sagvTransition.encoded();
+        }
+        const uint32_t hwSize=x.t0.v[snapshotIndex(0x70190)];
+        const bool planInputsOk=planeObject && powered &&
+            Display13WM::supportedRGBControl(ctl) &&
+            width==((hwSize&0x1FFF)+1) &&
+            height==(((hwSize>>16)&0x1FFF)+1) &&
+            yTiled==(((x.t0.v[snapshotIndex(0x70180)]>>10)&7)==4) &&
+            display13FBWatermarkHooksReady && c.dbuf.begun &&
+            Display13DBUF::stableForWatermarks(c.dbuf,0);
+        // Retire zero-write precheck: power() writes slice
+        // request registers directly through the map, outside
+        // the window/ledger, so retire must be provably
+        // write-free before any program write.
+        uint32_t unretiredAfter=0;
+        for(unsigned p=1;p<3;++p)
+            unretiredAfter|=c.dbuf.pipe[p].unretired;
+        const uint32_t consumersAfter=
+            Display13DBUF::tracked(c.dbuf) |
+            (c.dbuf.updating ? unretiredAfter : 0);
+        const uint32_t wanted=consumersAfter|unretiredAfter|
+            c.dbuf.initialRequests;
+        uint32_t sliceRequestBits=0;
+        bool retireOk=powered && c.dbuf.begun &&
+            (c.dbuf.selected&1U) && !c.dbuf.updating &&
+            !c.dbuf.faulted &&
+            read(0x4438C)==c.dbuf.mbus &&
+            (wells&3)==3;
+        for(unsigned i=0;i<4;++i) {
+            const uint32_t value=x.t0.v[snapshotIndex(
+                Display13DBUF::regs[i])];
+            if(value&Display13DBUF::Request)
+                sliceRequestBits|=1U<<i;
+            const bool enable=(wanted>>i)&1U;
+            const bool request=
+                (value&Display13DBUF::Request)!=0;
+            const bool on=(value&Display13DBUF::On)!=0;
+            if(value==UINT32_MAX || on!=enable ||
+               (enable && !request) ||
+               (!enable && (c.dbuf.owned&(1U<<i))))
+                retireOk=false;
+        }
+        r[67]=uint64_t(wanted)|(uint64_t(consumersAfter)<<8) |
+            (uint64_t(unretiredAfter)<<16) |
+            (uint64_t(c.dbuf.initialRequests)<<24) |
+            (uint64_t(c.dbuf.owned)<<32) |
+            (uint64_t(c.dbuf.requested)<<40) |
+            (uint64_t(c.dbuf.powered)<<48);
+        r[68]=sliceRequestBits;
+        // Latch inputs proven read-only since G18/G19; recheck
+        // the load-bearing ones so latch cannot fault on a
+        // stale assumption.
+        auto scaler=Display13FBMemory::field<OSObject *>(
+            path,0x32C0);
+        const bool scalerOk=scaler &&
+            scaler->getMetaClass()->getClassSize()>=0x58;
+        bool otherPlanesOff=powered;
+        for(unsigned i=0;i<4;++i)
+            if(x.secT0.v[i*11]&Display13WM::Enabled)
+                otherPlanesOff=false;
+        Display13FBClockIO clockIO {c.map};
+        const uint64_t nativeHz=mapValid ?
+            Display13Clock::read(clockIO,
+                display13ClockVariant()).nativeHz() : 0;
+        const bool inheritedClockOk=nativeHz &&
+            (dsiG15Trace[79]&2ULL) &&
+            dsiG15Trace[53]==nativeHz && !underrunsBefore;
+        const uint32_t timingReg=c.transcoders.timing(0);
+        const uint32_t ht=powered ? read(timingReg) : 0;
+        const uint32_t vt=powered ? read(timingReg+0xC) : 0;
+        // DSI transcoder conf lives at transcoders.control(0)
+        // (0x7B008), not snapshot 0x70008 (normal PIPECONF,
+        // correctly 0 on the DSI route; stage61b T0 false-fail).
+        const uint32_t pipeConf=powered ?
+            read(c.transcoders.control(0)) : 0;
+        const bool cursorOff=
+            !(x.t0.v[snapshotIndex(0x70080)]&63);
+        const bool linetimeOk=
+            x.t0.v[snapshotIndex(0x45270)]==
+                Display13WM::pipeLineTime(htotal,pixelHz);
+        const bool timingOk=
+            ((ht>>16)&0x3FFF)+1==1440 &&
+            (ht&0x3FFF)+1==width/2 &&
+            ((vt>>16)&0x3FFF)+1>=height;
+        const bool confOk=
+            (pipeConf&0xC0000000U)==0xC0000000U;
+        const bool latchInputsOk=powered && scalerOk &&
+            cursorOff && otherPlanesOff && inheritedClockOk &&
+            linetimeOk && timingOk && confOk;
+        const bool secondaryOk=powered &&
+            (x.poweredMask&1U) && otherPlanesOff;
+        // Writer binding sub-conditions, as G20 stage60b.
+        const bool wAccess=c.access!=nullptr;
+        const bool wSize=wAccess &&
+            static_cast<OSObject *>(c.access)->
+                getMetaClass()->getClassSize()>=0x68;
+        const bool wLen=wSize &&
+            Display13FBMemory::field<uint32_t>(c.access,0x60)==
+                0x1000000;
+        const bool wSlot=wSize &&
+            Display13FBMemory::field<void *>(c.access,0) &&
+            Display13FBMemory::field<uintptr_t>(
+                Display13FBMemory::field<void *>(c.access,0),0x130)==
+                adlnWMWrite32;
+        const bool wBound=adlnWriterMappingBound();
+        // 62 DBUF T0 additions: every admission condition of
+        // wrapAlderLakeNPrimaryDBUF, wrapDisplay13CursorDBUF
+        // and adlnWMEnable is prechecked here; any missing bit
+        // stops with zero writes. Layout queries are read-only.
+        x.inheritedPrimaryRaw=
+            x.t0.v[snapshotIndex(0x7027C)];
+        x.inheritedCursorRaw=x.t0.v[snapshotIndex(0x7017C)];
+        for(unsigned i=0;i<4;++i)
+            x.sliceRegs[i]=x.t0.v[snapshotIndex(
+                Display13DBUF::regs[i])];
+        g22CaptureLayouts(base,powered && mapValid,c.dbuf,x);
+        const bool dbufStateOk=c.dbuf.begun &&
+            !c.dbuf.faulted && !c.dbuf.updating &&
+            c.dbuf.selected==1 &&
+            (!c.dbuf.capacity || c.dbuf.capacity==7) &&
+            !c.dbuf.joined && !c.dbuf.restorePending &&
+            !alloc.pendingRaw && !alloc.pendingCursor &&
+            !alloc.heldPrimary.end && !alloc.heldCursor.end &&
+            c.dbuf.consumers==3 && !(c.dbuf.unretired&~3U);
+        const bool inheritedLayoutOk=powered &&
+            alloc.primary.start==0 && alloc.primary.end==2048 &&
+            !alloc.cursor.end && allocation==2048 &&
+            x.inheritedPrimaryRaw==G22InheritedPrimaryDDBRaw &&
+            !x.inheritedCursorRaw &&
+            x.trackedRaw==G22InheritedPrimaryDDBRaw &&
+            !cursorRaw;
+        const bool plannedLayoutOk=
+            x.layoutStatus==static_cast<uint32_t>(
+                Display13DBUF::Status::Complete) &&
+            x.layoutActive &&
+            x.layoutPrimaryStart==40 &&
+            x.layoutPrimaryEnd==2048 &&
+            !x.layoutCursorStart && x.layoutCursorEnd==40 &&
+            x.plannedStatus==static_cast<uint32_t>(
+                Display13DBUF::Status::Complete) &&
+            x.plannedPrimaryStart==40 &&
+            x.plannedPrimaryEnd==2048 &&
+            !x.plannedCursorStart && x.plannedCursorEnd==40;
+        const bool dbufHooksOk=display13FBDBUFHooksReady &&
+            display13FBWatermarkHooksReady && c.engineEnabled;
+        x.wantedPrimary=c.dbuf.consumers|c.dbuf.unretired|
+            Display13DBUF::slices({40,2048});
+        x.wantedCursor=c.dbuf.consumers|c.dbuf.unretired|
+            Display13DBUF::slices({0,40});
+        x.wantedRetire=consumersAfter|unretiredAfter;
+        const bool powerOk=retireOk &&
+            Display13DBUF::powerWriteFree(x.wantedPrimary,
+                c.dbuf.initialRequests,c.dbuf.owned,
+                x.sliceRegs) &&
+            Display13DBUF::powerWriteFree(x.wantedCursor,
+                c.dbuf.initialRequests,c.dbuf.owned,
+                x.sliceRegs) &&
+            Display13DBUF::powerWriteFree(x.wantedRetire,
+                c.dbuf.initialRequests,c.dbuf.owned,
+                x.sliceRegs);
+        const bool cursorAdmissionOk=planeObject && cursorOff &&
+            !Display13FBMemory::field<uint8_t>(fb,0x4A48) &&
+            wAccess && wSize && wLen && wSlot && wBound &&
+            c.map && c.access && !g20FaultBitmap() &&
+            !c.pipe[0].wmProgramming &&
+            !c.pipe[0].wmCommitting &&
+            !c.pipe[0].destroyingPath &&
+            x.t0.v[snapshotIndex(0x70080)]!=UINT32_MAX;
+        const bool primaryAdmissionOk=planeObject &&
+            orgAlderLakeNPrimaryDBUF &&
+            display13FBDBUFHooksReady && c.engineEnabled &&
+            !g20FaultBitmap() &&
+            !c.pipe[0].wmProgramming &&
+            !c.pipe[0].wmCommitting &&
+            !c.pipe[0].destroyingPath;
+        const bool restorePlanOk=inheritedLayoutOk &&
+            WindowListMax>=13 && G22RestoreWriteCount==13;
+        auto &in=x.t0in;in={};
+        in.identity=true;
+        in.powered=powered;
+        in.engine=c.engineEnabled;
+        in.hooks=display13FBWatermarkHooksReady;
+        in.mapValid=mapValid;
+        in.writerBound=mapValid && wAccess && wSize && wLen &&
+            wSlot && wBound;
+        in.armFunctions=adlnWMArmUpdate && adlnWMPrepareTrigger &&
+            adlnWMWrite32 && orgDisplay13GMBusWrite;
+        in.queueCount=queueCount;
+        in.fbByte=Display13FBMemory::field<uint8_t>(fb,0x4A48);
+        in.dbufUpdating=c.dbuf.updating!=0;
+        in.dbufFaulted=c.dbuf.faulted;
+        in.dbufPendingRaw=c.dbuf.pipe[0].pendingRaw;
+        in.dsbIdle=powered && dsbIdle(x.t0);
+        in.faults=g20FaultBitmap()!=0;
+        in.wmPending=c.pipe[0].wmPending!=0;
+        in.wmBusy=c.pipe[0].wmProgramming ||
+            c.pipe[0].wmCommitting || c.pipe[0].destroyingPath;
+        const bool sNotMax=x.surface!=UINT32_MAX;
+        const bool sAligned=!(x.surface&4095);
+        const bool sLiveEq=
+            x.t0.v[snapshotIndex(0x701AC)]==x.surface;
+        in.surfaceValid=powered && sNotMax && sAligned && sLiveEq;
+        in.planeEnabled=powered &&
+            (x.t0.v[snapshotIndex(0x70180)]&
+             Display13WM::Enabled)!=0;
+        in.wm0Enabled=(x.inherited[0]&
+            Display13WM::Enabled)!=0;
+        in.sagvEnabled=(x.inherited[7]&
+            Display13WM::Enabled)!=0;
+        in.markerDisabled=!(x.inherited[5]&
+            Display13WM::Enabled);
+        uint32_t mask=t0Mask(in);
+        if(planInputsOk)mask|=G21T0PlanInputs;
+        if(retireOk)mask|=G21T0RetireZeroWrite;
+        if(secondaryOk)mask|=G21T0Secondary;
+        if(planeObject)mask|=G21T0PlaneObject;
+        if(latencyOk)mask|=G21T0Latency;
+        if(allocationOk)mask|=G21T0Allocation;
+        if(canonicalOk)mask|=G21T0Canonical;
+        if(latchInputsOk)mask|=G21T0LatchInputs;
+        if(dbufStateOk)mask|=G22T0DBUFState;
+        if(inheritedLayoutOk)mask|=G22T0InheritedLayout;
+        if(plannedLayoutOk)mask|=G22T0PlannedLayout;
+        if(dbufHooksOk)mask|=G22T0DBUFHooks;
+        if(powerOk)mask|=G22T0PowerZeroWrite;
+        if(cursorAdmissionOk)mask|=G22T0CursorAdmission;
+        if(primaryAdmissionOk)mask|=G22T0PrimaryAdmission;
+        if(restorePlanOk)mask|=G22T0RestorePlan;
+        t0MaskSeen=mask;
+        r[2]=mask;
+        uint32_t firstMissing=UINT32_MAX;
+        for(unsigned i=0;i<32;++i)
+            if(!(mask&(1U<<i))) {firstMissing=i;break;}
+        r[3]=firstMissing;
+        r[8]=uint64_t(queueCount) |
+            (uint64_t(in.fbByte)<<32) |
+            (uint64_t(controllerIPC)<<40) |
+            (uint64_t(wm0OnlyByte)<<48);
+        r[9]=uint64_t(x.surface) |
+            (uint64_t(x.ipcOriginal)<<32);
+        r[10]=uint64_t(wells)|(uint64_t(x.poweredMask)<<32);
+        r[13]=g20FaultBitmap();
+        r[26]=uint64_t(static_cast<uint32_t>(x.plan.status)) |
+            (uint64_t(width)<<32);
+        r[27]=uint64_t(height)|(uint64_t(htotal)<<32);
+        r[28]=pixelHz;
+        r[29]=uint64_t(2008)|(uint64_t(ctl)<<32);
+        r[80]=uint64_t(x.inheritedPrimaryRaw) |
+            (uint64_t(x.inheritedCursorRaw)<<32);
+        r[81]=uint64_t(G22PrimaryDDBRaw) |
+            (uint64_t(G22CursorDDBRaw)<<32);
+        r[87]=g22DbufStateWord(c.dbuf);
+        r[91]=uint64_t(x.layoutStatus) |
+            (uint64_t(x.layoutActive)<<8) |
+            (uint64_t(x.layoutPrimaryStart)<<16) |
+            (uint64_t(x.layoutPrimaryEnd)<<32) |
+            (uint64_t(x.layoutCursorStart)<<48);
+        r[92]=uint64_t(x.plannedStatus) |
+            (uint64_t(x.plannedPrimaryStart)<<16) |
+            (uint64_t(x.plannedPrimaryEnd)<<32) |
+            (uint64_t(x.plannedCursorStart)<<48);
+        r[93]=uint64_t(x.wantedPrimary&0xFF) |
+            (uint64_t(x.wantedCursor&0xFF)<<8) |
+            (uint64_t(x.wantedRetire&0xFF)<<16) |
+            (uint64_t(c.dbuf.initialRequests&0xFF)<<24) |
+            (uint64_t(c.dbuf.owned&0xFF)<<32) |
+            (uint64_t(c.dbuf.requested&0xFF)<<40) |
+            (uint64_t(c.dbuf.powered&0xFF)<<48);
+        r[94]=uint64_t(display13FBDBUFHooksReady) |
+            (uint64_t(display13FBWatermarkHooksReady)<<8) |
+            (uint64_t(c.engineEnabled)<<16) |
+            (uint64_t(c.dbuf.restorePending&0xFF)<<24) |
+            (uint64_t(orgAlderLakeNPrimaryDBUF!=0)<<32);
+        r[95]=uint64_t(allocation)|(uint64_t(ctl)<<32);
+        r[69]=uint64_t(x.planePendingOriginal) |
+            (uint64_t(x.trackedRaw)<<32);
+        r[70]=c.pipe[0].wmPending;
+        r[73]=uint64_t(mapValid)|(uint64_t(wAccess)<<1) |
+            (uint64_t(wSize)<<2)|(uint64_t(wLen)<<3) |
+            (uint64_t(wSlot)<<4)|(uint64_t(wBound)<<5) |
+            (uint64_t(powered)<<8)|(uint64_t(sNotMax)<<9) |
+            (uint64_t(sAligned)<<10)|(uint64_t(sLiveEq)<<11) |
+            (uint64_t(in.planeEnabled)<<12) |
+            (uint64_t(planeObject)<<16) |
+            (uint64_t(canonicalOk)<<17) |
+            (uint64_t(retireOk)<<18) |
+            (uint64_t(secondaryOk)<<19) |
+            (uint64_t(latencyOk)<<20) |
+            (uint64_t(allocationOk)<<21) |
+            (uint64_t(latchInputsOk)<<22) |
+            (uint64_t(scalerOk)<<23) |
+            (uint64_t(inheritedClockOk)<<24) |
+            (uint64_t(otherPlanesOff)<<25) |
+            (uint64_t(cursorOff)<<26) |
+            (uint64_t(linetimeOk)<<27) |
+            (uint64_t(timingOk)<<28) |
+            (uint64_t(confOk)<<29) |
+            (uint64_t(dbufStateOk)<<32) |
+            (uint64_t(inheritedLayoutOk)<<33) |
+            (uint64_t(plannedLayoutOk)<<34) |
+            (uint64_t(dbufHooksOk)<<35) |
+            (uint64_t(powerOk)<<36) |
+            (uint64_t(cursorAdmissionOk)<<37) |
+            (uint64_t(primaryAdmissionOk)<<38) |
+            (uint64_t(restorePlanOk)<<39);
+        g21Pack9(&r[16],x.inherited);
+        g21Pack9(&r[21],x.expected);
+        g20PackSnapshot(&r[G22SnapshotBase],x.t0);
+        g21PackSecondary(&r[G22SecondaryBase],x.secT0);
+        t0Ok=mask==G22T0RequiredMask;
+        if(!t0Ok) {verdict=G22T0Failed;reason=G22T0;}
+    } while(false);
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    ++t0Attempts;
+    if(attempt<4)r[74]|=uint64_t(t0MaskSeen)<<(16*attempt);
+    const uint32_t missing=G22T0RequiredMask&~t0MaskSeen;
+    if(t0Ok || verdict==G22IdentityFailed || !missing ||
+       (missing&~(T0TransientMask|G22T0DBUFState)))break;
+    IOSleep(20);
+    }
+    r[75]=t0Attempts;
+    if(!t0Ok) {fb->release();finish();return;}
+    const uintptr_t base=c.map->getVirtualAddress();
+    auto read=[&](uint32_t reg) {
+        return *reinterpret_cast<volatile uint32_t *>(base+reg);
+    };
+    // Save CPU state. Unlike 61b the plane pending DDB is
+    // NOT prefilled: the donor org writes the new raw there
+    // (wrapAlderLakeNPrimaryDBUF verifies it), and
+    // adlnWMSetup then derives allocation 2008 from it.
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    x.savedPlan=c.pipe[0].wm[0];
+    x.savedProgram=c.pipe[0].wmProgram[0];
+    x.savedLatch=c.pipe[0].wmLatch;
+    x.savedDbuf=c.dbuf;
+    x.savedWatermarkClockHz=c.pipe[0].watermarkClockHz;
+    x.savedWmPending=c.pipe[0].wmPending;
+    x.savedWmSurface=c.pipe[0].wmSurface[0];
+    x.savedWm0Only=c.pipe[0].wm0Only[0];
+    x.savedCursorPlan=c.pipe[0].wm[1];
+    x.savedCursorProgram=c.pipe[0].wmProgram[1];
+    x.savedWmSurface1=c.pipe[0].wmSurface[1];
+    x.savedWm0Only1=c.pipe[0].wm0Only[1];
+    for(unsigned i=0;i<18;++i)
+        x.planeWMFields[i]=Display13FBMemory::field<uint32_t>(
+            x.plane,0x15C+4*i);
+    const uint32_t queueBeforeProgram=
+        Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    // Program window: exact allowed list (DDB primary, DDB
+    // cursor, IPC if needed, WM 9, trigger = 13 expected),
+    // DBUF permits x2 + program/arm permits.
+    unsigned count=0;
+    x.list[count++]={0x7027C,G22PrimaryDDBRaw};
+    x.list[count++]={0x7017C,G22CursorDDBRaw};
+    if(x.ipcOriginal!=x.wantedIPC)
+        x.list[count++]={0x45004,x.wantedIPC};
+    for(unsigned i=0;i<9;++i)
+        x.list[count++]={g21WMRegisters[i],x.expected[i]};
+    x.list[count++]={0x7019C,x.surface};
+    const unsigned programCount=count;
+    g21WindowReset(x.list,count,x.surface,false);
+    x.ledgerBefore[0]=__atomic_load_n(&g20Ledger.count[0],
+        __ATOMIC_RELAXED);
+    x.ledgerBefore[1]=__atomic_load_n(&g20Ledger.count[1],
+        __ATOMIC_RELAXED);
+    g20Window.programPermitIssued=1;
+    __atomic_store_n(&g20Window.programPermit,1U,
+        __ATOMIC_RELAXED);
+    g20Window.dbufPlane=
+        reinterpret_cast<uintptr_t>(x.plane);
+    g20Window.dbufPermitIssued=2;
+    __atomic_store_n(&g20Window.dbufPermitPrimary,1U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitCursor,1U,
+        __ATOMIC_RELAXED);
+    if(g20Window.armPermitIssuedTotal<3) {
+        ++g20Window.armPermitIssuedTotal;
+        g20Window.armPermitIssued=1;
+        __atomic_store_n(&g20Window.armPermit,1U,
+            __ATOMIC_RELAXED);
+    }
+    programAttempted=true;
+    __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
+    // DBUF relayout first, WM reprogram immediately after:
+    // the intermediate state (new DDB + old WM allocation
+    // 2048) is never armed or frame-waited. A failed step
+    // stops the sequence; restore below runs once if any
+    // write landed. The org may sleep waiting for vblank
+    // (wait=false still bounds it); durations are receipted.
+    {
+        auto nowUs=[]() {
+            uint64_t ticks=0,ns=0;
+            clock_get_uptime(&ticks);
+            absolutetime_to_nanoseconds(ticks,&ns);
+            return ns/1000;
+        };
+        const uint64_t t0=nowUs();
+        wrapAlderLakeNPrimaryDBUF(x.plane,40,2047,false);
+        x.primaryDurationUs=
+            static_cast<uint32_t>(nowUs()-t0);
+        IORecursiveLockLock(mutex);
+        IOLockLock(c.lock);
+        r[82]=uint64_t(read(0x7027C)) |
+            (uint64_t(read(0x7017C))<<32);
+        x.planePendingAfterPrimary=
+            Display13FBMemory::field<uint32_t>(x.plane,0x10C);
+        x.primaryStepOk=!c.dbuf.faulted && !c.dbuf.updating &&
+            !g20FaultBitmap() &&
+            read(0x7027C)==G22PrimaryDDBRaw &&
+            read(0x7017C)==x.inheritedCursorRaw &&
+            x.planePendingAfterPrimary==G22PrimaryDDBRaw &&
+            c.dbuf.pipe[0].primary.start==40 &&
+            c.dbuf.pipe[0].primary.end==2048 &&
+            !c.dbuf.pipe[0].cursor.end;
+        IOLockUnlock(c.lock);
+        IORecursiveLockUnlock(mutex);
+        if(x.primaryStepOk) {
+            const uint64_t t1=nowUs();
+            wrapDisplay13CursorDBUF(x.plane);
+            x.cursorDurationUs=
+                static_cast<uint32_t>(nowUs()-t1);
+            IORecursiveLockLock(mutex);
+            IOLockLock(c.lock);
+            r[83]=uint64_t(read(0x7027C)) |
+                (uint64_t(read(0x7017C))<<32);
+            x.planePendingAfterCursor=
+                Display13FBMemory::field<uint32_t>(
+                    x.plane,0x10C);
+            x.cursorStepOk=!c.dbuf.faulted &&
+                !c.dbuf.updating && !g20FaultBitmap() &&
+                read(0x7027C)==G22PrimaryDDBRaw &&
+                read(0x7017C)==G22CursorDDBRaw &&
+                c.dbuf.pipe[0].primary.start==40 &&
+                c.dbuf.pipe[0].primary.end==2048 &&
+                !c.dbuf.pipe[0].cursor.start &&
+                c.dbuf.pipe[0].cursor.end==40;
+            IOLockUnlock(c.lock);
+            IORecursiveLockUnlock(mutex);
+        }
+        r[86]=uint64_t(x.primaryDurationUs) |
+            (uint64_t(x.cursorDurationUs)<<32);
+        r[90]=uint64_t(x.planePendingAfterPrimary) |
+            (uint64_t(x.planePendingAfterCursor)<<32);
+    }
+    if(x.primaryStepOk && x.cursorStepOk)
+        adlnWMEnable(x.plane,true,false);
+    __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
+    __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.programPermit,0U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitPrimary,0U,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&g20Window.dbufPermitCursor,0U,
+        __ATOMIC_RELAXED);
+    for(unsigned s=0;s<2;++s)
+        x.ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
+            __ATOMIC_RELAXED)-x.ledgerBefore[s];
+    r[77]=programCount;
+    const bool programPcodeTruncated=g20Window.pcodeStage!=0;
+    g21WindowReceipt(r,43,G22WindowBase,32);
+    r[55]=uint64_t(x.ledgerDelta[0])|(x.ledgerDelta[1]<<32);
+    r[79]=uint64_t(g20Window.dbufPermitIssued) |
+        (uint64_t(g20Window.dbufPermitConsumed)<<8) |
+        (uint64_t(g20Window.dbufPrimaryConsumed)<<16) |
+        (uint64_t(g20Window.dbufCursorConsumed)<<24) |
+        (uint64_t(g20Window.permitRejectMask)<<32);
+    r[57]=uint64_t(g20Window.programPermitIssued) |
+        (uint64_t(g20Window.programPermitConsumed)<<8) |
+        (uint64_t(g20Window.armPermitIssued)<<16) |
+        (uint64_t(g20Window.armPermitConsumed)<<24) |
+        (uint64_t(g20Window.permitRejectMask)<<32);
+    // After-program state and snapshots.
+    uint32_t queueAfterProgram=UINT32_MAX,wmPendingAfter=0;
+    uint32_t faultAfterProgram=0;
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    x.program=c.pipe[0].wmProgram[0];
+    x.latch=c.pipe[0].wmLatch;
+    wmPendingAfter=c.pipe[0].wmPending;
+    faultAfterProgram=g20FaultBitmap();
+    r[71]=c.pipe[0].watermarkClockHz;
+    queueAfterProgram=
+        Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+    g20Snapshot(base,x.prog);
+    g21Secondary(base,x.poweredMask,x.secProg);
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    r[30]=uint64_t(static_cast<uint32_t>(x.program.status)) |
+        (uint64_t(x.program.writes)<<8) |
+        (uint64_t(x.program.readbacks)<<16) |
+        (uint64_t(queueAfterProgram==0)<<24) |
+        (uint64_t(queueAfterProgram)<<32);
+    r[31]=uint64_t(x.program.lastReg) |
+        (uint64_t(x.program.expected)<<32);
+    r[32]=uint64_t(x.program.observed) |
+        (uint64_t(x.surface)<<32);
+    r[33]=uint64_t(static_cast<uint32_t>(x.latch.status)) |
+        (uint64_t(static_cast<uint32_t>(x.latch.check))<<8) |
+        (uint64_t(x.latch.clockDonorFits)<<16) |
+        (uint64_t(x.latch.clockInherited)<<24) |
+        (uint64_t(x.latch.clockFitsPass)<<32);
+    r[34]=uint64_t(x.latch.frameBefore) |
+        (uint64_t(x.latch.frameAfter)<<32);
+    r[35]=uint64_t(x.latch.waitUs)|(uint64_t(x.latch.budgetUs)<<32);
+    r[36]=uint64_t(x.latch.lastReg)|(uint64_t(x.latch.expected)<<32);
+    r[37]=uint64_t(x.latch.observed) |
+        (uint64_t(x.latch.pipeControl)<<32);
+    r[38]=uint64_t(x.latch.planeControl) |
+        (uint64_t(x.latch.cursorControl)<<32);
+    r[39]=x.latch.clockHz;
+    r[59]=uint64_t(queueBeforeProgram) |
+        (uint64_t(queueAfterProgram)<<32);
+    r[13]|=uint64_t(faultAfterProgram)<<32;
+    r[70]|=(uint64_t(wmPendingAfter)<<8);
+    g20PackSnapshot(&r[G22SnapshotBase+27],x.prog);
+    g21PackSecondary(&r[G22SecondaryBase+42],x.secProg);
+    const uint64_t progDiff=diffMask(x.t0,x.prog);
+    secondaryDiffMask(x.secT0,x.secProg,x.secDiff);
+    r[61]=progDiff;r[63]=x.secDiff[0];r[64]=x.secDiff[1];
+    r[84]=uint64_t(x.prog.v[snapshotIndex(0x7027C)]) |
+        (uint64_t(x.prog.v[snapshotIndex(0x7017C)])<<32);
+    {
+        IOLockLock(c.lock);
+        r[88]=g22DbufStateWord(c.dbuf);
+        IOLockUnlock(c.lock);
+    }
+    uint64_t allowedDiff=(1ULL<<IPCIndex) |
+        (1ULL<<snapshotIndex(0x7027C)) |
+        (1ULL<<snapshotIndex(0x7017C));
+    for(unsigned i=0;i<9;++i)
+        allowedDiff|=1ULL<<snapshotIndex(g21WMRegisters[i]);
+    const bool programOk=x.primaryStepOk && x.cursorStepOk &&
+        g20Window.dbufPrimaryConsumed==1 &&
+        g20Window.dbufCursorConsumed==1 &&
+        x.prog.v[snapshotIndex(0x7027C)]==G22PrimaryDDBRaw &&
+        x.prog.v[snapshotIndex(0x7017C)]==G22CursorDDBRaw &&
+        x.program.status==Display13WM::Status::Complete &&
+        x.program.writes==9 && x.program.readbacks==9 &&
+        x.latch.status==Display13WM::Status::Complete &&
+        x.latch.clockFitsPass && x.latch.clockInherited &&
+        !queueAfterProgram &&
+        g20Window.allowedSeen==programCount &&
+        !g20Window.blocked && !programPcodeTruncated &&
+        x.ledgerDelta[0]+x.ledgerDelta[1]==programCount &&
+        g20Window.programPermitConsumed==1 &&
+        g20Window.armPermitConsumed==1 &&
+        !(progDiff&~allowedDiff) &&
+        !x.secDiff[0] && !x.secDiff[1] &&
+        !wmPendingAfter && !faultAfterProgram;
+    // Observation window: canonical WM live at the inherited
+    // clock. Underrun growth revokes the inheritance premise.
+    bool observeOk=false,observeRan=false;
+    if(programOk) {
+        observeRan=true;
+        const uint32_t frameStart=read(0x70040);
+        const uint32_t iirStart=read(0x44408);
+        const uint64_t underStart=g20Underruns();
+        uint64_t vblankStart=UINT64_MAX;
+        if(display13FBIRQ.lock) {
+            const auto saved=IOSimpleLockLockDisableInterrupt(
+                display13FBIRQ.lock);
+            vblankStart=display13FBIRQ.state.vblanks[0];
+            IOSimpleLockUnlockEnableInterrupt(
+                display13FBIRQ.lock,saved);
+        }
+        uint64_t startTicks=0,startNs=0;
+        clock_get_uptime(&startTicks);
+        absolutetime_to_nanoseconds(startTicks,&startNs);
+        uint32_t waitUs=0;
+        while(waitUs<1100000) {
+            IOSleep(10);
+            uint64_t nowTicks=0,nowNs=0;
+            clock_get_uptime(&nowTicks);
+            absolutetime_to_nanoseconds(nowTicks,&nowNs);
+            waitUs=static_cast<uint32_t>((nowNs-startNs)/1000);
+        }
+        const uint32_t frameEnd=read(0x70040);
+        const uint32_t iirEnd=read(0x44408);
+        const uint64_t underEnd=g20Underruns();
+        uint64_t vblankEnd=UINT64_MAX;
+        if(display13FBIRQ.lock) {
+            const auto saved=IOSimpleLockLockDisableInterrupt(
+                display13FBIRQ.lock);
+            vblankEnd=display13FBIRQ.state.vblanks[0];
+            IOSimpleLockUnlockEnableInterrupt(
+                display13FBIRQ.lock,saved);
+        }
+        const uint32_t frameDelta=
+            frameAdvance(frameStart,frameEnd);
+        const uint64_t underDelta=
+            underStart==UINT64_MAX || underEnd==UINT64_MAX ?
+            UINT64_MAX : underEnd-underStart;
+        r[40]=uint64_t(frameDelta) |
+            ((underDelta>UINT32_MAX ? uint64_t(UINT32_MAX) :
+              underDelta)<<32);
+        r[41]=uint64_t(waitUs)|(uint64_t(iirStart)<<32);
+        r[42]=uint64_t(iirEnd)|(uint64_t(frameEnd)<<32);
+        r[78]=vblankStart==UINT64_MAX ||
+                vblankEnd==UINT64_MAX ?
+            UINT64_MAX : vblankEnd-vblankStart;
+        observeOk=!underDelta && frameDelta>=30 &&
+            !(iirEnd&UnderrunMask&~iirStart);
+    }
+    // Restore once if any program write may have landed.
+    bool restoreOk=false;
+    const bool writesLanded=g20Window.allowedSeen ||
+        x.program.writes || x.prog.v[IPCIndex]!=x.ipcOriginal ||
+        x.prog.v[snapshotIndex(0x7027C)]!=
+            x.inheritedPrimaryRaw ||
+        x.prog.v[snapshotIndex(0x7017C)]!=
+            x.inheritedCursorRaw;
+    if(writesLanded) {
+        restoreAttempted=true;
+        uint32_t queueBeforeRestore=UINT32_MAX;
+        IORecursiveLockLock(mutex);
+        IOLockLock(c.lock);
+        queueBeforeRestore=
+            Display13FBMemory::field<uint32_t>(x.path,0x35F0);
+        IOLockUnlock(c.lock);
+        IORecursiveLockUnlock(mutex);
+        r[60]=queueBeforeRestore;
+        if(!queueBeforeRestore) {
+            unsigned rcount=0;
+            x.list[rcount++]={0x7017C,x.inheritedCursorRaw};
+            x.list[rcount++]={0x7027C,x.inheritedPrimaryRaw};
+            for(unsigned i=0;i<9;++i)
+                x.list[rcount++]={g21WMRegisters[i],
+                    x.inherited[i]};
+            x.list[rcount++]={0x45004,x.ipcOriginal};
+            x.list[rcount++]={0x7019C,x.surface};
+            g21WindowReset(x.list,rcount,x.surface,true);
+            x.ledgerBefore[0]=__atomic_load_n(
+                &g20Ledger.count[0],__ATOMIC_RELAXED);
+            x.ledgerBefore[1]=__atomic_load_n(
+                &g20Ledger.count[1],__ATOMIC_RELAXED);
+            __atomic_store_n(&g20Window.active,1U,
+                __ATOMIC_RELEASE);
+            uint32_t readbackMask=0;
+            IORecursiveLockLock(mutex);
+            IOLockLock(c.lock);
+            // Direct DDB restore, cursor cleared first then
+            // primary, one burst with WM/IPC and no arm or
+            // frame wait between (g22RestoreRegister order):
+            // no intermediate overlapping layout is latched.
+            reinterpret_cast<void (*)(void *,uint64_t,
+                uint32_t)>(adlnWMWrite32)(c.access,0x7017C,
+                x.inheritedCursorRaw);
+            if(read(0x7017C)==x.inheritedCursorRaw)
+                readbackMask|=1U<<0;
+            reinterpret_cast<void (*)(void *,uint64_t,
+                uint32_t)>(adlnWMWrite32)(c.access,0x7027C,
+                x.inheritedPrimaryRaw);
+            if(read(0x7027C)==x.inheritedPrimaryRaw)
+                readbackMask|=1U<<1;
+            for(unsigned i=0;i<9;++i) {
+                reinterpret_cast<void (*)(void *,uint64_t,
+                    uint32_t)>(adlnWMWrite32)(c.access,
+                    g21WMRegisters[i],x.inherited[i]);
+                if(read(g21WMRegisters[i])==x.inherited[i])
+                    readbackMask|=1U<<(2+i);
+            }
+            reinterpret_cast<void (*)(void *,uint64_t,uint32_t)>(
+                adlnWMWrite32)(c.access,0x45004,x.ipcOriginal);
+            if(read(0x45004)==x.ipcOriginal)
+                readbackMask|=1U<<11;
+            IOLockUnlock(c.lock);
+            // Queue the trigger under the FB mutex (owner
+            // released), verify the packet, then arm.
+            reinterpret_cast<void (*)(void *,uint32_t,uint32_t,
+                uint32_t)>(adlnWMPrepareTrigger)(
+                    x.path,0x7019C,x.surface,0x13);
+            const bool queued=
+                Display13FBMemory::field<uint32_t>(
+                    x.path,0x35F0)==1 &&
+                Display13FBMemory::field<uint32_t>(
+                    x.path,0x32F0)==0x7019C &&
+                Display13FBMemory::field<uint32_t>(
+                    x.path,0x32F4)==x.surface &&
+                Display13FBMemory::field<uint32_t>(
+                    x.path,0x32F8)==0x13;
+            IORecursiveLockUnlock(mutex);
+            if(queued && g20Window.armPermitIssuedTotal<3) {
+                ++g20Window.armPermitIssuedTotal;
+                g20Window.armPermitIssued=1;
+                __atomic_store_n(&g20Window.armPermit,1U,
+                    __ATOMIC_RELAXED);
+            }
+            if(queued)
+                reinterpret_cast<void (*)(void *)>(
+                    adlnWMArmUpdate)(fb);
+            __atomic_store_n(&g20Window.active,0U,
+                __ATOMIC_RELEASE);
+            __atomic_store_n(&g20Window.armPermit,0U,
+                __ATOMIC_RELAXED);
+            for(unsigned s=0;s<2;++s)
+                x.ledgerDelta[s]=__atomic_load_n(
+                    &g20Ledger.count[s],__ATOMIC_RELAXED)-
+                    x.ledgerBefore[s];
+            const bool restorePcodeTruncated=
+                g20Window.pcodeStage!=0;
+            g21WindowReceipt(r,49,G22WindowBase+64,32);
+            r[56]=uint64_t(x.ledgerDelta[0]) |
+                (x.ledgerDelta[1]<<32);
+            r[58]=uint64_t(g20Window.armPermitIssued)<<16 |
+                (uint64_t(g20Window.armPermitConsumed)<<24) |
+                (uint64_t(g20Window.permitRejectMask)<<32);
+            r[76]=readbackMask;
+            r[77]=uint64_t(programCount) |
+                (uint64_t(rcount)<<32);
+            // Wait queue drain + frame advance >=2, bounded.
+            bool drained=false,timeout=false;
+            uint32_t frameT1=0,frameT2=0,waitUs=0;
+            uint64_t startTicks=0,startNs=0;
+            clock_get_uptime(&startTicks);
+            absolutetime_to_nanoseconds(startTicks,&startNs);
+            for(;;) {
+                const uint32_t queue=
+                    Display13FBMemory::field<uint32_t>(
+                        x.path,0x35F0);
+                const uint32_t frame=read(0x70040);
+                if(!queue && !drained) {
+                    drained=true;frameT1=frame;
+                }
+                if(drained && frameAdvance(frameT1,frame)>=2) {
+                    frameT2=frame;break;
+                }
+                uint64_t nowTicks=0,nowNs=0;
+                clock_get_uptime(&nowTicks);
+                absolutetime_to_nanoseconds(nowTicks,&nowNs);
+                waitUs=static_cast<uint32_t>(
+                    (nowNs-startNs)/1000);
+                if(waitUs>=WaitBudgetUs) {
+                    timeout=true;frameT2=frame;break;
+                }
+                IOSleep(1);
+            }
+            uint32_t queueAfterRestore=UINT32_MAX;
+            IORecursiveLockLock(mutex);
+            IOLockLock(c.lock);
+            g20Snapshot(base,x.rest);
+            g21Secondary(base,x.poweredMask,x.secRest);
+            queueAfterRestore=
+                Display13FBMemory::field<uint32_t>(
+                    x.path,0x35F0);
+            IOLockUnlock(c.lock);
+            IORecursiveLockUnlock(mutex);
+            r[60]|=uint64_t(queueAfterRestore)<<32;
+            g20PackSnapshot(&r[G22SnapshotBase+54],x.rest);
+            g21PackSecondary(&r[G22SecondaryBase+84],x.secRest);
+            const uint64_t restDiff=diffMask(x.t0,x.rest);
+            secondaryDiffMask(x.secT0,x.secRest,x.secDiff);
+            r[62]=restDiff;
+            r[65]=x.secDiff[0];r[66]=x.secDiff[1];
+            r[85]=uint64_t(x.rest.v[snapshotIndex(0x7027C)]) |
+                (uint64_t(x.rest.v[snapshotIndex(0x7017C)])<<32);
+            {
+                IOLockLock(c.lock);
+                r[89]=g22DbufStateWord(c.dbuf);
+                IOLockUnlock(c.lock);
+            }
+            uint32_t sliceAfter=0;
+            for(unsigned i=0;i<4;++i)
+                if(x.rest.v[snapshotIndex(
+                        Display13DBUF::regs[i])] &
+                    Display13DBUF::Request)
+                    sliceAfter|=1U<<i;
+            r[68]|=uint64_t(sliceAfter)<<32;
+            restoreOk=queued && drained && !timeout &&
+                !queueAfterRestore &&
+                frameAdvance(frameT1,frameT2)>=2 &&
+                readbackMask==0xFFF &&
+                g20Window.allowedSeen==rcount &&
+                !g20Window.blocked &&
+                !restorePcodeTruncated &&
+                x.ledgerDelta[0]+x.ledgerDelta[1]==rcount &&
+                g20Window.armPermitConsumed==1 &&
+                !restDiff && !x.secDiff[0] && !x.secDiff[1] &&
+                dsbIdle(x.rest) &&
+                !(underrunBits(x.rest)&~underrunBits(x.t0));
+        }
+    } else {
+        // No write landed (permit/gate refused before any
+        // program write): hardware still holds inherited
+        // state; snapshot it as the restore evidence.
+        IORecursiveLockLock(mutex);
+        IOLockLock(c.lock);
+        g20Snapshot(base,x.rest);
+        g21Secondary(base,x.poweredMask,x.secRest);
+        IOLockUnlock(c.lock);
+        IORecursiveLockUnlock(mutex);
+        g20PackSnapshot(&r[G22SnapshotBase+54],x.rest);
+        g21PackSecondary(&r[G22SecondaryBase+84],x.secRest);
+        const uint64_t restDiff=diffMask(x.t0,x.rest);
+        secondaryDiffMask(x.secT0,x.secRest,x.secDiff);
+        r[62]=restDiff;r[65]=x.secDiff[0];r[66]=x.secDiff[1];
+        restoreOk=!restDiff && !x.secDiff[0] &&
+            !x.secDiff[1];
+    }
+    // Restore CPU state the owner path touched. A latched
+    // watermarkFaulted from this experiment stays (veto
+    // poisons it next anyway); everything else returns to
+    // its pre-experiment value.
+    IORecursiveLockLock(mutex);
+    IOLockLock(c.lock);
+    *reinterpret_cast<uint32_t *>(
+        reinterpret_cast<uint8_t *>(x.plane)+0x10C)=
+        x.planePendingOriginal;
+    for(unsigned i=0;i<18;++i)
+        *reinterpret_cast<uint32_t *>(
+            reinterpret_cast<uint8_t *>(x.plane)+0x15C+4*i)=
+            x.planeWMFields[i];
+    c.pipe[0].wm[0]=x.savedPlan;
+    c.pipe[0].wmProgram[0]=x.savedProgram;
+    c.pipe[0].wmLatch=x.savedLatch;
+    c.pipe[0].watermarkClockHz=x.savedWatermarkClockHz;
+    c.pipe[0].wmPending=x.savedWmPending;
+    c.pipe[0].wmSurface[0]=x.savedWmSurface;
+    c.pipe[0].wm0Only[0]=x.savedWm0Only;
+    c.pipe[0].wm[1]=x.savedCursorPlan;
+    c.pipe[0].wmProgram[1]=x.savedCursorProgram;
+    c.pipe[0].wmSurface[1]=x.savedWmSurface1;
+    c.pipe[0].wm0Only[1]=x.savedWm0Only1;
+    c.dbuf=x.savedDbuf;
+    r[70]|=(uint64_t(c.pipe[0].wmPending)<<16) |
+        (uint64_t(c.pipe[0].wmProgramming)<<24) |
+        (uint64_t(c.pipe[0].wmCommitting)<<32);
+    r[72]=c.pipe[0].watermarkClockHz;
+    IOLockUnlock(c.lock);
+    IORecursiveLockUnlock(mutex);
+    if(programOk && observeOk && restoreOk) {
+        verdict=G22Complete;reason=G22None;
+    } else if(!programOk) {
+        verdict=restoreOk ? G22ProgramFailedRestored :
+            G22ProgramFailedRestoreFailed;
+        reason=!x.primaryStepOk || !x.cursorStepOk ? G22DBUF :
+            x.program.status!=
+                Display13WM::Status::Complete ? G22Program :
+            x.latch.status!=Display13WM::Status::Complete ?
+                G22Latch : G22Window;
+    } else if(observeRan && !observeOk) {
+        verdict=restoreOk ? G22ObserveFailedRestored :
+            G22ObserveFailedRestoreFailed;
+        reason=G22Observe;
+    } else {
+        verdict=G22RestoreFailed;reason=G22Restore;
+    }
+    fb->release();
+    finish();
+}
+
 // G13 accepted veto (effective level<4, dual-link only; always in
 // G14): accepted=true is the irreversible point with no 15MB
 // fallback, so below L4 it is forced false. Snapshot the pre-veto
@@ -3218,11 +4395,11 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
     // takes FB mutex -> owner lock itself and cannot change
     // accepted or the veto below.
     if(veto)dsiGateCapturePreVetoWM(that);
-    // G21/stage61b: WM program + donor latch + restore, still
-    // pre-veto and below Accepted. The G20 rounds do not run
-    // this round; the result cannot change accepted or the
-    // veto below.
-    if(veto)dsiGateG21WMProgram(that);
+    // G22/stage62: DBUF relayout + WM reprogram + latch +
+    // restore, still pre-veto and below Accepted. The G21
+    // program does not run this round; the result cannot
+    // change accepted or the veto below.
+    if(veto)dsiGateG22DBUF(that);
     if(veto) {
         dsiGateEnter(XELP::DSI::Gate::Accepted);
         if(irqEnabled)wrapDisplay13FBDisableIRQ(that);

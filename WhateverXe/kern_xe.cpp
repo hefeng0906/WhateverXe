@@ -8888,8 +8888,18 @@ struct G20ArmWindow {
     volatile uint32_t programPermit {};
     uint32_t programPermitIssued {},programPermitConsumed {};
     uint32_t tolerateWatermarkFault {};
+    // 62/G22 DBUF permits: two single-use slots (primary
+    // relayout, cursor reservation) bound to one plane
+    // identity; see g22DbufPermitConsume.
+    volatile uint32_t dbufPermitPrimary {},dbufPermitCursor {};
+    uint32_t dbufPermitIssued {},dbufPermitConsumed {};
+    uint32_t dbufPrimaryConsumed {},dbufCursorConsumed {};
+    uintptr_t dbufPlane {};
     struct Record {uint32_t reg {},value {},caller {},blocked {};};
-    Record records[16] {};
+    // 32 slots: a G22 window records 13 allowed writes plus
+    // the intercepted PCODE groups (18 in 61b) without losing
+    // the tail; G20/G21 receipt copies stay capped at 16.
+    Record records[32] {};
 };
 static G20ArmWindow g20Window;
 static void g20LedgerCount(uint64_t reg) {
@@ -12377,6 +12387,64 @@ void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
     if(ready)restoreDisplay13Ports(controller);
 }
 
+// 62/G22 single-use DBUFWrite permit consumption, same rules
+// as the 61b program/arm permits: window active, same thread,
+// strict target, exact plane identity and (primary) exact
+// start/end/wait, plus the no-fault identity subset under the
+// owner lock. Consumption skips only the L3 gate interception
+// (no L3 record is forged, complete/fail are suppressed);
+// every admission condition inside the wraps still applies
+// verbatim. A refused candidate leaves the permit unconsumed
+// and falls through to the existing blocked path.
+static bool g22DbufPermitConsume(bool cursor,OSObject *plane,
+        IOService *fb,uint32_t start,uint32_t end,bool wait,
+        bool gateTarget) {
+    auto &c=display13FBPower;
+    if(!gateTarget || !plane || !fb ||
+       !__atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) ||
+       reinterpret_cast<uintptr_t>(current_thread())!=
+           __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) ||
+       reinterpret_cast<uintptr_t>(plane)!=g20Window.dbufPlane ||
+       (!cursor && !Display13WM::Writeback::
+           dbufPermitPrimaryTarget(start,end,wait)) ||
+       !__atomic_load_n(cursor ? &g20Window.dbufPermitCursor :
+           &g20Window.dbufPermitPrimary,__ATOMIC_RELAXED))
+        return false;
+    bool sound=false;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        sound=!callbackXE->dsiStopAttempted &&
+            !dsiFixedMode.changingThread &&
+            !dsiFixedMode.presentationFault &&
+            !c.bridge.state.suspended &&
+            Display13WM::Writeback::armPermitFaultSound(
+                c.memoryFaulted,c.clockFaulted,
+                c.bridge.state.faulted,c.dbuf.faulted,
+                c.watermarkFaulted,false) &&
+            callbackXE->display13FBDBUFHooksReady &&
+            (!cursor ||
+             callbackXE->display13FBWatermarkHooksReady) &&
+            c.engineEnabled && c.dbuf.begun &&
+            !c.dbuf.updating &&
+            c.pipe[0].memoryFramebuffer==fb &&
+            !c.pipe[0].destroyingPath &&
+            !c.pipe[0].wmProgramming &&
+            !c.pipe[0].wmCommitting &&
+            c.transcoders.dsi0Pipe==0;
+        IOLockUnlock(c.lock);
+    }
+    if(!sound) {
+        g20Window.permitRejectMask|=cursor ? 16U : 8U;
+        return false;
+    }
+    __atomic_store_n(cursor ? &g20Window.dbufPermitCursor :
+        &g20Window.dbufPermitPrimary,0U,__ATOMIC_RELAXED);
+    ++g20Window.dbufPermitConsumed;
+    if(cursor)++g20Window.dbufCursorConsumed;
+    else ++g20Window.dbufPrimaryConsumed;
+    return true;
+}
+
 void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,bool wait) {
 	auto &c=display13FBPower;if(!c.lock)return;
 	auto fb=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ? Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
@@ -12385,7 +12453,9 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 	// G14 strict target identity only.
 	const bool gateTarget=dsiGateStrictTarget(fb,
 		Display13FBMemory::field<OSObject *>(plane,0x70));
-	if(callbackXE->dsiGateDual() &&
+	const bool dbufPermitUsed=g22DbufPermitConsume(false,plane,fb,
+		start,end,wait,gateTarget);
+	if(!dbufPermitUsed && callbackXE->dsiGateDual() &&
 	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
 		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
@@ -12430,8 +12500,8 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
     record[18]=Display13DBUF::mbusBase(c.dbuf,pipe);record[19]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBPrimaryDBUF",pipe,record,sizeof(record));
-	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
-	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
+	if(!dbufPermitUsed && gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(!dbufPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value) {
@@ -12492,7 +12562,9 @@ void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
 	if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
 	const bool gateTarget=dsiGateStrictTarget(fb,
 		Display13FBMemory::field<OSObject *>(plane,0x70));
-	if(callbackXE->dsiGateDual() &&
+	const bool dbufPermitUsed=g22DbufPermitConsume(true,plane,fb,
+		0,0,false,gateTarget);
+	if(!dbufPermitUsed && callbackXE->dsiGateDual() &&
 	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
 		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
@@ -12528,8 +12600,8 @@ void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
     record[14]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);record[15]=Display13DBUF::mbusBase(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBCursorDBUF",pipe,record,sizeof(record));
-	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
-	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
+	if(!dbufPermitUsed && gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(!dbufPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::adlnSetupDBUF(IOService *controller,bool optimized) {

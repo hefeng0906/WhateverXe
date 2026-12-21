@@ -326,5 +326,15 @@ int main() {
     assert(G21WindowBase+64<=G21Words);
     assert(G21Complete==8 && G21T0Failed==2);
     assert(G21T0RequiredMask==(1U<<24)-1);
+    // G22/stage62 receipt layout fits 432 with snapshots and
+    // both 32-record window blocks; T0 is the full 32 bits.
+    assert(G22Words==432);
+    assert(G22SnapshotBase==96 && G22SecondaryBase==177);
+    assert(G22WindowBase==303);
+    assert(G22WindowBase+128<=G22Words);
+    assert(G22Complete==8 && G22T0Failed==2 && G22DBUF==15);
+    assert(G22T0RequiredMask==0xFFFFFFFFU);
+    assert(G22T0DBUFState==(1U<<24));
+    assert(G22T0RestorePlan==(1U<<31));
     return 0;
 }

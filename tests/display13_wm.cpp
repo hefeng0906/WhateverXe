@@ -857,6 +857,43 @@ int main() {
         assert(armPermitFaultSound(false,false,false,false,true,true));
         assert(!armPermitFaultSound(true,false,false,false,true,true));
         assert(!armPermitFaultSound(false,false,false,true,true,true));
+        // 62/G22: window list cap covers DDBx2+IPC+WM9+trigger;
+        // DBUF permit target is exactly [40,2048) wait=false;
+        // restore order clears cursor DDB before primary DDB,
+        // then WM 9, IPC, trigger (no overlapping latch).
+        assert(WindowListMax>=14);
+        AllowedWrite g22[13]={{0x7027C,G22PrimaryDDBRaw},
+            {0x7017C,G22CursorDDBRaw},{0x45004,8}};
+        for(unsigned i=0;i<9;++i)
+            g22[3+i]={0x70240+4*i,0x80000000U+i};
+        g22[12]={0x7019C,0};
+        uint32_t claimed=0;
+        for(unsigned i=0;i<13;++i) {
+            const int idx=windowClaimIndex(g22,13,claimed,
+                g22[i].reg,g22[i].value);
+            assert(idx==static_cast<int>(i));
+            claimed|=1U<<idx;
+        }
+        assert(windowClaimIndex(g22,13,claimed,0x7027C,
+            G22PrimaryDDBRaw)==-1);
+        assert(G22PrimaryDDBRaw==0x07FF0028U);
+        assert(G22CursorDDBRaw==0x00270000U);
+        assert(G22InheritedPrimaryDDBRaw==0x07FF0000U);
+        assert(dbufPermitPrimaryTarget(40,2047,false));
+        assert(!dbufPermitPrimaryTarget(40,2047,true));
+        assert(!dbufPermitPrimaryTarget(0,2047,false));
+        assert(!dbufPermitPrimaryTarget(40,2048,false));
+        assert(!dbufPermitPrimaryTarget(41,2047,false));
+        assert(G22RestoreWriteCount==13);
+        assert(g22RestoreRegister(0)==0x7017C);
+        assert(g22RestoreRegister(1)==0x7027C);
+        assert(g22RestoreRegister(2)==0x70240);
+        assert(g22RestoreRegister(8)==0x70268);
+        assert(g22RestoreRegister(9)==0x70258);
+        assert(g22RestoreRegister(10)==0x7025C);
+        assert(g22RestoreRegister(11)==0x45004);
+        assert(g22RestoreRegister(12)==0x7019C);
+        assert(!g22RestoreRegister(13));
     }
     puts("AlderLakeN WM fixtures passed: live PCODE protocol/errors, latency sanitization, Display13 RGB/cursor/SAGV equations, nine-register programming, frame/live-surface latch, bounded failures, and DDB/255-line bounds");
 }

@@ -780,13 +780,14 @@ inline WindowAction windowAction(bool active,
     return WindowAction::Block;
 }
 // 61b/G21: the program/restore windows generalize the single
-// allowed write to an exact allowed-write list (<=12 entries:
-// IPC + WM 9 + trigger, or WM 9 + IPC + trigger). Each entry
+// allowed write to an exact allowed-write list (IPC + WM 9 +
+// trigger, or WM 9 + IPC + trigger; 62/G22 adds the two DDB
+// writes for 13 entries, hence the cap of 14). Each entry
 // is claimed at most once by exact {reg,value} match; a second
 // identical write needs its own list entry. The G20 single
 // trigger is the count==1 special case, behavior unchanged.
 // PCODE-shaped writes stay intercepted/classified as in 60d.
-constexpr unsigned WindowListMax=12;
+constexpr unsigned WindowListMax=14;
 struct AllowedWrite {uint32_t reg {},value {};};
 // Index of the first unclaimed exact match, or -1. claimedMask
 // bit i marks entry i already claimed (adapter claims by CAS
@@ -859,6 +860,38 @@ inline bool armPermitFaultSound(bool memoryFaulted,
     return !memoryFaulted && !clockFaulted && !bridgeFaulted &&
         !dbufFaulted &&
         (!watermarkFaulted || tolerateWatermark);
+}
+// 62/G22 DBUF permit target identity: the program phase may
+// consume exactly two DBUFWrite permits, one for the primary
+// relayout [40,2048) with wait=false and one for the cursor
+// reservation on the same plane (plane identity is checked by
+// the adapter against the issued permit). Any other start/end/
+// wait, or a second primary, is not this experiment and stays
+// behind the L2 cap.
+inline bool dbufPermitPrimaryTarget(uint32_t start,uint32_t end,
+        bool wait) {
+    return start==40 && end==2047 && !wait;
+}
+constexpr uint32_t G22PrimaryDDBRaw=(2047U<<16)|40U;
+constexpr uint32_t G22CursorDDBRaw=39U<<16;
+constexpr uint32_t G22InheritedPrimaryDDBRaw=2047U<<16;
+// 62/G22 restore write order: clear the cursor DDB first, then
+// restore the primary DDB, then WM 9, IPC and the trigger, all
+// in one burst with no arm/frame wait in between, so no
+// intermediate overlapping layout is ever latched. (The owner
+// path cannot restore: preparePrimary's overlap check rejects
+// [0,2048) while the cursor holds [0,40).) Encoded as register
+// ids in write order; WM entries are the 9 program registers.
+constexpr unsigned G22RestoreWriteCount=13;
+inline uint32_t g22RestoreRegister(unsigned index) {
+    const uint32_t wm[9]={0x70240,0x70244,0x70248,0x7024C,
+        0x70250,0x70254,0x70268,0x70258,0x7025C};
+    if(index==0)return 0x7017C;
+    if(index==1)return 0x7027C;
+    if(index>=2 && index<11)return wm[index-2];
+    if(index==11)return 0x45004;
+    if(index==12)return 0x7019C;
+    return 0;
 }
 // T0 hard conditions, evaluated before any write. Every bit is
 // required; a missing bit stops the experiment with zero

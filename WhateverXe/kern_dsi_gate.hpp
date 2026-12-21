@@ -843,5 +843,92 @@ constexpr unsigned G21SecondaryBase=161;
 constexpr unsigned G21WindowBase=287;
 static_assert(G21WindowBase+64<=G21Words,
     "G21 receipt layout overflow");
+// G22/stage62 DBUF layout true write + WM reprogram + latch +
+// restore (WEXDSIG22DBUFReceipt, 432x uint64). Pre-veto, L2
+// cap unchanged: primary DDB [0,2048)->[40,2048) through the
+// donor org (wait=false) and cursor DDB empty->[0,40) through
+// the cursor wrap, each under its own single-use DBUFWrite
+// permit, then adlnWMEnable reprograms WM at allocation 2008
+// and arms under the 61b permits so the donor latch verifies
+// the new DDB pair (61a inherited ClockFits). The intermediate
+// state (new DDB + old WM allocation 2048) is never armed or
+// frame-waited. Cursor WM is not programmed (cursor inactive,
+// 40 blocks are a reservation only). Restore writes the
+// inherited DDB pair directly (cursor cleared first, then
+// primary, no arm/frame wait between: the owner path's overlap
+// check cannot restore [0,2048) over the cursor reservation),
+// then inherited WM 9 + IPC + trigger + permit arm, with the
+// full primary + secondary diff identical to T0. G21 does not
+// run this round; its receipt is absent. Layout (decoder
+// decode_diag_g22.py): header [0..95] mirrors G21 [0..79]
+// (same field meanings; [29] allocation is the new 2008,
+// [76] restore readback bits are cursorDDB|primaryDDB<<1|
+// WM9<<2|IPC<<11, [77] list counts are 13/13 expected) plus:
+//   [79]=DBUF permits issued | consumed<<8 |
+//       primaryConsumed<<16 | cursorConsumed<<24 |
+//       rejectMask<<32 (8=primary,16=cursor)
+//   [80]=inherited DDB primary | cursor<<32
+//   [81]=new DDB expected primary | cursor<<32
+//   [82]=DDB after primary step primary | cursor<<32
+//   [83]=DDB after cursor step primary | cursor<<32
+//   [84]=DDB after program primary | cursor<<32
+//   [85]=DDB after restore primary | cursor<<32
+//   [86]=primary org duration us | cursor wrap duration<<32
+//   [87]=DBUF state T0 bytes: begun|faulted<<8|updating<<16|
+//       selected<<24|capacity<<32|joined<<40|consumers<<48|
+//       unretired<<56
+//   [88]=DBUF state after program (same packing)
+//   [89]=DBUF state after restore, before CPU restore
+//   [90]=plane pending DDB after primary | after cursor<<32
+//   [91]=singlePipeLayout status|active<<8|primaryStart<<16|
+//       primaryEnd<<32|cursorStart<<48
+//   [92]=plannedLayout status|primaryStart<<16|
+//       primaryEnd<<32|cursorStart<<48; inherited allocation
+//       is in [95]
+//   [93]=power wanted bytes: preparePrimary|prepareCursor<<8|
+//       retire<<16|initialRequests<<24|owned<<32|
+//       requested<<40|powered<<48
+//   [94]=hooks bytes: dbufHooks|wmHooks<<8|engine<<16|
+//       restorePending<<24|orgPrimaryPresent<<32
+//   [95]=inherited allocation | plane ctl<<32
+//   [96..122]=T0 primary snapshot (54 regs packed pairs)
+//   [123..149]=after-program primary snapshot
+//   [150..176]=after-restore primary snapshot
+//   [177..218]=T0 secondary snapshot (84 packed pairs)
+//   [219..260]=after-program secondary snapshot
+//   [261..302]=after-restore secondary snapshot
+//   [303..366]=program window records 32x {reg|value<<32,
+//       callerOffset|blocked<<32} (blocked 0 allow,1 block,
+//       2 PCODE-intercepted; 13 allowed + ~18 PCODE fits)
+//   [367..430]=restore window records (same)
+//   [431]=reserved
+enum G22Verdict : uint32_t {
+    G22NotRun=0,G22IdentityFailed=1,G22T0Failed=2,
+    G22ProgramFailedRestored=3,G22ProgramFailedRestoreFailed=4,
+    G22ObserveFailedRestored=5,G22ObserveFailedRestoreFailed=6,
+    G22RestoreFailed=7,G22Complete=8
+};
+enum G22Reason : uint32_t {
+    G22None=0,G22NotDualL2=1,G22Controller=2,G22Framebuffer=3,
+    G22BoundPipe=4,G22SinglePath=5,G22Binding=6,G22StrictTarget=7,
+    G22LockObject=8,G22T0=9,G22Program=10,G22Latch=11,
+    G22Observe=12,G22Restore=13,G22Window=14,G22DBUF=15
+};
+// T0 bits 0..23 mirror G21 (allocation/canonical now refer to
+// the new 2008 plan); 24..31 are the 62 DBUF additions. All
+// evaluated, none hidden; any missing bit is zero writes.
+enum G22T0Check : uint32_t {
+    G22T0DBUFState=1U<<24,G22T0InheritedLayout=1U<<25,
+    G22T0PlannedLayout=1U<<26,G22T0DBUFHooks=1U<<27,
+    G22T0PowerZeroWrite=1U<<28,G22T0CursorAdmission=1U<<29,
+    G22T0PrimaryAdmission=1U<<30,G22T0RestorePlan=1U<<31
+};
+constexpr uint32_t G22T0RequiredMask=0xFFFFFFFFU;
+constexpr unsigned G22Words=432;
+constexpr unsigned G22SnapshotBase=96;
+constexpr unsigned G22SecondaryBase=177;
+constexpr unsigned G22WindowBase=303;
+static_assert(G22WindowBase+128<=G22Words,
+    "G22 receipt layout overflow");
 } } }
 #endif

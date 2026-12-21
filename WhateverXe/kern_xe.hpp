@@ -274,6 +274,14 @@ private:
     uint64_t dsiG21Receipt[352] {},dsiG21Staging[352] {};
     uint64_t dsiG21Context[640] {};
     volatile uint32_t dsiG21Done {},dsiG21Valid {};
+    // G22/stage62 DBUF layout true write + WM reprogram +
+    // latch + restore (WEXDSIG22DBUFReceipt, 432 words; layout
+    // in kern_dsi_gate.hpp). One-shot pre-veto after the
+    // G16-G19 capture, replacing the G21 program this round;
+    // member storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG22Receipt[432] {},dsiG22Staging[432] {};
+    uint64_t dsiG22Context[640] {};
+    volatile uint32_t dsiG22Done {},dsiG22Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
     void dsiGateCapturePreVetoWM(IOService *that);
@@ -286,6 +294,11 @@ private:
     // permit windows around adlnWMEnable and the restore arm.
     // Result cannot change the veto.
     void dsiGateG21WMProgram(IOService *that);
+    // G22 DBUF relayout/WM reprogram/latch/restore; own lock
+    // acquisition, permit windows around the DBUF wraps,
+    // adlnWMEnable and the restore arm. Result cannot change
+    // the veto.
+    void dsiGateG22DBUF(IOService *that);
     void flushDSIGateReceipt();
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
                     uint32_t ownershipAdd=0);
