@@ -674,18 +674,17 @@ int main() {
         assert(ledgerSegment(0xC5100)==-1);
         assert(ledgerSegment(0x3FFFF)==-1);
         assert(ledgerSegment(0x80000)==-1);
-        // Arm window: only the first allowed write passes.
-        assert(windowAction(false,true,0x7019C,0x1000,0x7019C,
+        // Arm window: only the first allowed write passes, on
+        // any thread (stage60c: judged by register/value).
+        assert(windowAction(false,0x7019C,0x1000,0x7019C,
             0x1000,false)==WindowAction::Pass);
-        assert(windowAction(true,false,0x45004,8,0x7019C,
-            0x1000,false)==WindowAction::Pass);
-        assert(windowAction(true,true,0x7019C,0x1000,0x7019C,
+        assert(windowAction(true,0x7019C,0x1000,0x7019C,
             0x1000,false)==WindowAction::Allow);
-        assert(windowAction(true,true,0x7019C,0x1000,0x7019C,
+        assert(windowAction(true,0x7019C,0x1000,0x7019C,
             0x1000,true)==WindowAction::Block);
-        assert(windowAction(true,true,0x7019C,0x2000,0x7019C,
+        assert(windowAction(true,0x7019C,0x2000,0x7019C,
             0x1000,false)==WindowAction::Block);
-        assert(windowAction(true,true,0x45004,8,0x7019C,
+        assert(windowAction(true,0x45004,8,0x7019C,
             0x1000,false)==WindowAction::Block);
         // T0 hard conditions: all required, each bit load-bearing.
         T0Inputs t0;
@@ -739,6 +738,7 @@ int main() {
         round.ledgerDelta=1;round.pendingClear=true;
         round.faultsClear=round.underrunClear=true;
         round.dsbIdle=round.readbackOk=true;
+        round.permitConsumed=1;
         assert(!roundFailMask(round));
         RoundInputs rbad=round;rbad.frameAdvance=1;
         assert(roundFailMask(rbad)&RoundFrame);
@@ -754,6 +754,10 @@ int main() {
         assert(roundFailMask(rbad)&RoundQueue);
         rbad=round;rbad.timeout=true;
         assert(roundFailMask(rbad)&RoundTimeout);
+        rbad=round;rbad.permitConsumed=0;
+        assert(roundFailMask(rbad)&RoundPermit);
+        rbad=round;rbad.permitConsumed=2;
+        assert(roundFailMask(rbad)&RoundPermit);
         // Frame advance wraps forward only.
         assert(frameAdvance(100,102)==2);
         assert(frameAdvance(0xFFFFFFFE,1)==3);

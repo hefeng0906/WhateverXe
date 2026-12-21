@@ -648,7 +648,7 @@ constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 // level, round 3 restores it; each round queues one
 // {0x7019C,surface,0x13} packet and arms once inside a
 // WriteRegister32 interception window that drops and records
-// every non-allowed write on the arming thread. L2 veto,
+// every non-allowed write on any thread (stage60c). L2 veto,
 // Accepted and CDCLK are untouched; no program/latch state is
 // filled. Layout (decoder: decode_diag_g20.py):
 //   [0]=1 version
@@ -701,7 +701,11 @@ constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 //     [+55]=T2 framecount | queueCount<<32
 //   [308]=T0 sub-diagnostic bits (writer/surface/plane)
 //   [309]=T0 attempt masks, 16 bits each (stage60b retry)
-//   [310]=T0 attempts; [311..319]=reserved
+//   [310]=T0 attempts
+//   [311..313]=stage60c arm permit per round: issued |
+//       consumed<<8 | nativeBypassed<<16 |
+//       rejectMask<<32 (1=no-fault/identity, 2=queue recheck)
+//   [314]=permits issued total (cap 3); [315..319]=reserved
 enum G20Verdict : uint32_t {
     G20NotRun=0,G20IdentityFailed=1,G20T0Failed=2,
     G20Round1Failed=3,G20Round2FailedRestored=4,

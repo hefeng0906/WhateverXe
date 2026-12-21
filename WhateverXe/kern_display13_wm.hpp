@@ -692,10 +692,15 @@ enum class WindowAction : uint32_t {Pass,Allow,Block};
 // Everything else is dropped before it reaches hardware and
 // recorded; other threads pass through untouched (their writes
 // still land in the ledger and the snapshot diff).
-inline WindowAction windowAction(bool active,bool sameThread,
+// Stage60c (Zhipu hardening 3): interception is judged by
+// register/value on every thread, not only the arming thread:
+// if armUpdate delegates the flush write to another donor
+// thread, that thread's unexpected writes must still be
+// dropped. Only permit consumption stays thread-bound.
+inline WindowAction windowAction(bool active,
         uint32_t reg,uint32_t value,uint32_t allowedReg,
         uint32_t allowedValue,bool allowedSeen) {
-    if(!active || !sameThread)return WindowAction::Pass;
+    if(!active)return WindowAction::Pass;
     if(reg==allowedReg && value==allowedValue && !allowedSeen)
         return WindowAction::Allow;
     return WindowAction::Block;
@@ -757,7 +762,7 @@ enum RoundFail : uint32_t {
     RoundQueue=1U<<0,RoundFrame=1U<<1,RoundWindow=1U<<2,
     RoundLedger=1U<<3,RoundDiff=1U<<4,RoundPending=1U<<5,
     RoundFault=1U<<6,RoundUnderrun=1U<<7,RoundDSB=1U<<8,
-    RoundReadback=1U<<9,RoundTimeout=1U<<10
+    RoundReadback=1U<<9,RoundTimeout=1U<<10,RoundPermit=1U<<11
 };
 struct RoundInputs {
     bool queued {},queueDrained {},timeout {};
@@ -767,6 +772,7 @@ struct RoundInputs {
     uint64_t diff {};
     bool pendingClear {},faultsClear {},underrunClear {};
     bool dsbIdle {},readbackOk {};
+    uint32_t permitConsumed {};
 };
 // One round passes only when every criterion holds: trigger
 // queued and drained back to 0, frame advanced >=2 after the
@@ -788,6 +794,7 @@ inline uint32_t roundFailMask(const RoundInputs &in) {
     if(!in.dsbIdle)fail|=RoundDSB;
     if(!in.readbackOk)fail|=RoundReadback;
     if(in.timeout)fail|=RoundTimeout;
+    if(in.permitConsumed!=1)fail|=RoundPermit;
     return fail;
 }
 inline uint32_t frameAdvance(uint32_t before,uint32_t after) {

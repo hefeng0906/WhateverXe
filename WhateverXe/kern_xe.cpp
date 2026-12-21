@@ -8830,13 +8830,22 @@ static volatile uint32_t adlnArbitrationCounts[3] {};
 // and the TGL route lives in a different donor binary), so
 // the ledger does not cover that path; the G20 snapshot diff
 // is the fallback evidence and the receipt says so.
-// The arm window is scoped to the arming thread: while
-// active, that thread's writes other than the single allowed
-// {0x7019C,surface} trigger are dropped before hardware and
-// recorded. Records are touched only by the arming thread
-// (setup, arm and teardown are the same thread), so no lock
-// or allocation is needed on this possibly preemption-
-// disabled path; ledger counters are atomic.
+// While the arm window is active, writes on ANY thread other
+// than the single allowed {0x7019C,surface} trigger are
+// dropped before hardware and recorded (stage60c, Zhipu
+// hardening 3: judged by register/value, so a flush delegated
+// to another donor thread is still intercepted). Counters and
+// record slots are claimed atomically; no lock or allocation
+// on this possibly preemption-disabled path.
+// Stage60c arm permit: armUpdate is L3 and the L2 cap blocks
+// it in wrapDisplay13WMArmUpdate, and dsiNativeUpdateAllowed
+// would block it again pre-veto. G20 issues a single-use,
+// thread-bound permit per round (global cap 3); the wrap
+// consumes it only after the no-fault/identity subset check
+// and the under-FB-lock queue recheck pass, then calls
+// display13WMArmUpdate directly. LevelCap, the level table
+// and every other L3/L4 interception are unchanged, and no
+// L3 gate record is forged.
 struct G20WriteLedger {
     volatile uint64_t count[2] {};
 };
@@ -8845,7 +8854,14 @@ struct G20ArmWindow {
     volatile uintptr_t thread {};
     volatile uint32_t active {};
     uint32_t allowedReg {},allowedValue {};
-    uint32_t allowedSeen {},blocked {},recorded {};
+    volatile uint32_t allowedSeen {},blocked {},recorded {};
+    // Permit state: issued/consumed/reject/nativeBypassed are
+    // per-round (reset by g20Round); issuedTotal caps the
+    // whole experiment at 3 and is reset once per writeback.
+    volatile uint32_t armPermit {};
+    uint32_t armPermitIssued {},armPermitConsumed {};
+    uint32_t armPermitIssuedTotal {},permitRejectMask {};
+    uint32_t nativeBypassed {};
     struct Record {uint32_t reg {},value {},caller {},blocked {};};
     Record records[8] {};
 };
@@ -9045,37 +9061,43 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
     // clock deferral, translation or hardware. The allowed
     // trigger write falls through the normal path unchanged.
     if(__atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE)) {
-        const auto thread=reinterpret_cast<uintptr_t>(current_thread());
-        const bool sameThread=thread==
-            __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED);
-        const auto action=reg>UINT32_MAX ?
-            (sameThread ? Display13WM::Writeback::WindowAction::Block
-                        : Display13WM::Writeback::WindowAction::Pass) :
-            Display13WM::Writeback::windowAction(
-            true,sameThread,static_cast<uint32_t>(reg),value,
-            g20Window.allowedReg,g20Window.allowedValue,
-            g20Window.allowedSeen!=0);
-        if(action!=Display13WM::Writeback::WindowAction::Pass) {
-            const bool blocked=action==
-                Display13WM::Writeback::WindowAction::Block;
-            if(blocked)++g20Window.blocked;
-            else ++g20Window.allowedSeen;
-            if(g20Window.recorded<arrsize(g20Window.records)) {
-                const auto caller=reinterpret_cast<uintptr_t>(
-                    __builtin_return_address(0));
-                const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
-                    callbackXE->adlnWMWrite32-0x5EB5C : 0;
-                auto &record=g20Window.records[g20Window.recorded++];
-                record.reg=static_cast<uint32_t>(reg);
-                record.value=value;
-                record.caller=donorBase && caller>=donorBase &&
-                    caller-donorBase<=0x200000 ?
-                    static_cast<uint32_t>(caller-donorBase) :
-                    static_cast<uint32_t>(caller);
-                record.blocked=blocked;
-            }
-            if(blocked)return; // dropped, never reaches hardware
+        // Every thread is judged by register/value; the single
+        // allowed trigger is claimed atomically so exactly one
+        // write (arming thread or delegated flush thread)
+        // passes and any second identical write is blocked.
+        bool blocked=true;
+        if(reg<=UINT32_MAX &&
+           Display13WM::Writeback::windowAction(true,
+               static_cast<uint32_t>(reg),value,
+               g20Window.allowedReg,g20Window.allowedValue,
+               __atomic_load_n(&g20Window.allowedSeen,
+                   __ATOMIC_RELAXED)!=0)==
+               Display13WM::Writeback::WindowAction::Allow) {
+            uint32_t expected=0;
+            blocked=!__atomic_compare_exchange_n(
+                &g20Window.allowedSeen,&expected,1U,false,
+                __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         }
+        if(blocked)
+            __atomic_fetch_add(&g20Window.blocked,1U,
+                __ATOMIC_RELAXED);
+        const uint32_t slot=__atomic_fetch_add(
+            &g20Window.recorded,1U,__ATOMIC_RELAXED);
+        if(slot<arrsize(g20Window.records)) {
+            const auto caller=reinterpret_cast<uintptr_t>(
+                __builtin_return_address(0));
+            const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
+                callbackXE->adlnWMWrite32-0x5EB5C : 0;
+            auto &record=g20Window.records[slot];
+            record.reg=static_cast<uint32_t>(reg);
+            record.value=value;
+            record.caller=donorBase && caller>=donorBase &&
+                caller-donorBase<=0x200000 ?
+                static_cast<uint32_t>(caller-donorBase) :
+                static_cast<uint32_t>(caller);
+            record.blocked=blocked;
+        }
+        if(blocked)return; // dropped, never reaches hardware
     }
     g20LedgerCount(reg);
     if(display13DeferClock(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;
@@ -11469,7 +11491,79 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
             // target identity for gate recording/interception.
             const bool gateTarget=dsiGateStrictTarget(fb,
                 Display13FBMemory::singlePath<OSObject *>(fb));
-            if(callbackXE->dsiGateDual() &&
+            // Stage60c single-use G20 arm permit. Candidate:
+            // window active, arming thread, permit issued,
+            // strict target identity. Consumption additionally
+            // requires (Zhipu hardening 1) the always-true
+            // subset of dsiNativeUpdateAllowed -- no faults,
+            // no mode switch/stop in flight, fb/path/controller
+            // identity consistent; only the post-Accepted
+            // conditions (resourcesReady, modeReady, port
+            // association) are bypassed -- and (hardening 2)
+            // a queue recheck under the FB mutex DSIModeScope
+            // already holds: still exactly our one packet.
+            // Any failure leaves the permit unconsumed and
+            // falls through to the existing blocked path.
+            bool permitUsed=false;
+            if(gateTarget &&
+               __atomic_load_n(&g20Window.active,
+                   __ATOMIC_ACQUIRE) &&
+               reinterpret_cast<uintptr_t>(current_thread())==
+                   __atomic_load_n(&g20Window.thread,
+                       __ATOMIC_RELAXED) &&
+               __atomic_load_n(&g20Window.armPermit,
+                   __ATOMIC_RELAXED)) {
+                auto &c=display13FBPower;
+                const auto path=
+                    Display13FBMemory::singlePath<OSObject *>(fb);
+                bool sound=false;
+                if(c.lock && path &&
+                   path->getMetaClass()->getClassSize()>=0x3730) {
+                    IOLockLock(c.lock);
+                    sound=!callbackXE->dsiStopAttempted &&
+                        !dsiFixedMode.changingThread &&
+                        !dsiFixedMode.presentationFault &&
+                        !c.memoryFaulted && !c.clockFaulted &&
+                        !c.bridge.state.faulted &&
+                        !c.bridge.state.suspended &&
+                        !c.dbuf.faulted && !c.watermarkFaulted &&
+                        c.pipe[0].memoryFramebuffer==fb &&
+                        !c.pipe[0].destroyingPath &&
+                        c.transcoders.dsi0Pipe==0 &&
+                        Display13FBMemory::field<IOService *>(
+                            fb,0x1D0)==c.controller &&
+                        Display13FBMemory::field<IOService *>(
+                            path,0x32B0)==fb &&
+                        Display13FBMemory::field<uint32_t>(
+                            path,0x3640)==0 &&
+                        Display13FBMemory::field<uint32_t>(
+                            path,0x3644)==2;
+                    IOLockUnlock(c.lock);
+                }
+                if(!sound)g20Window.permitRejectMask|=1U;
+                const bool queueSound=sound &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x35F0)==1 &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F0)==g20Window.allowedReg &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F4)==g20Window.allowedValue &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F8)==0x13;
+                if(sound && !queueSound)
+                    g20Window.permitRejectMask|=2U;
+                if(queueSound) {
+                    __atomic_store_n(&g20Window.armPermit,0U,
+                        __ATOMIC_RELAXED);
+                    ++g20Window.armPermitConsumed;
+                    g20Window.nativeBypassed=1;
+                    permitUsed=true;
+                    display13WMArmUpdate(fb);
+                }
+            }
+            if(permitUsed) {
+                // No dsiGateComplete: highestEntered stays L2.
+            } else if(callbackXE->dsiGateDual() &&
                !callbackXE->dsiGateEnter(XELP::DSI::Gate::ArmUpdate,
                    gateTarget)) {
                 // Blocked: fall through to scope exit + flush.

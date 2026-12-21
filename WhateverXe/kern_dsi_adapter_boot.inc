@@ -1741,6 +1741,9 @@ __attribute__((noinline)) static uint32_t g20Round(
     rw[0]=round|(1ULL<<48)|(uint64_t(restoreAttempt)<<56);
     g20Window.allowedSeen=0;g20Window.blocked=0;
     g20Window.recorded=0;
+    __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
+    g20Window.armPermitIssued=0;g20Window.armPermitConsumed=0;
+    g20Window.permitRejectMask=0;g20Window.nativeBypassed=0;
     const uintptr_t base=c.map->getVirtualAddress();
     auto read=[&](uint32_t reg) {
         return *reinterpret_cast<volatile uint32_t *>(base+reg);
@@ -1818,9 +1821,10 @@ __attribute__((noinline)) static uint32_t g20Round(
     queueAfterArm=Display13FBMemory::field<uint32_t>(x.path,0x35F0);
     IORecursiveLockUnlock(x.mutex);
     if(queued) {
-        // Arm inside the interception window: only the queued
-        // {0x7019C,surface} write may reach hardware from this
-        // thread; anything else is dropped and recorded.
+        // Arm inside the interception window with the
+        // single-use permit: only the queued {0x7019C,surface}
+        // write may reach hardware from any thread; anything
+        // else is dropped and recorded.
         const uint64_t ledgerBefore[2]={
             __atomic_load_n(&g20Ledger.count[0],__ATOMIC_RELAXED),
             __atomic_load_n(&g20Ledger.count[1],__ATOMIC_RELAXED)};
@@ -1831,10 +1835,21 @@ __attribute__((noinline)) static uint32_t g20Round(
         __atomic_store_n(&g20Window.thread,
             reinterpret_cast<uintptr_t>(current_thread()),
             __ATOMIC_RELAXED);
+        // Stage60c: issue the single-use arm permit (global
+        // cap 3, one per round) with the window; cleared
+        // after the arm call whatever happened.
+        if(g20Window.armPermitIssuedTotal<3) {
+            ++g20Window.armPermitIssuedTotal;
+            g20Window.armPermitIssued=1;
+            __atomic_store_n(&g20Window.armPermit,1U,
+                __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&g20Window.active,1U,__ATOMIC_RELEASE);
         reinterpret_cast<void (*)(void *)>(
             x.wmArmUpdate)(x.fb);
         __atomic_store_n(&g20Window.active,0U,__ATOMIC_RELEASE);
+        __atomic_store_n(&g20Window.armPermit,0U,
+            __ATOMIC_RELAXED);
         for(unsigned s=0;s<2;++s)
             ledgerDelta[s]=__atomic_load_n(&g20Ledger.count[s],
                 __ATOMIC_RELAXED)-ledgerBefore[s];
@@ -1919,6 +1934,7 @@ __attribute__((noinline)) static uint32_t g20Round(
     in.underrunClear=!(underrunBits(x.cur)&~underrunBits(x.t0));
     in.dsbIdle=dsbIdle(x.cur);
     in.readbackOk=readbackOk;
+    in.permitConsumed=g20Window.armPermitConsumed;
     fail=roundFailMask(in);
     if(!fail)x.roundPassMask|=1U<<round;
     rw[0]|=(uint64_t(!fail)<<8)|(uint64_t(fail)<<16);
@@ -1943,6 +1959,11 @@ __attribute__((noinline)) static uint32_t g20Round(
     }
     g20PackSnapshot(&rw[28],x.cur);
     rw[55]=uint64_t(x.cur.frame)|(uint64_t(queueFinal)<<32);
+    receipt[311+round]=uint64_t(g20Window.armPermitIssued) |
+        (uint64_t(g20Window.armPermitConsumed)<<8) |
+        (uint64_t(g20Window.nativeBypassed)<<16) |
+        (uint64_t(g20Window.permitRejectMask)<<32);
+    receipt[314]=g20Window.armPermitIssuedTotal;
     return fail;
 }
 __attribute__((noinline)) void XE::dsiGateG20Writeback(
@@ -1955,6 +1976,8 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
     uint64_t *r=dsiG20Receipt;
     for(unsigned i=0;i<G20Words;++i)r[i]=0;
     r[0]=1;r[3]=UINT32_MAX;
+    g20Window.armPermitIssuedTotal=0;
+    __atomic_store_n(&g20Window.armPermit,0U,__ATOMIC_RELAXED);
     uint32_t verdict=G20NotRun,reason=G20None;
     uint32_t identity=0,roundsAttempted=0;
     auto &x=*reinterpret_cast<G20Context *>(dsiG20Context);
