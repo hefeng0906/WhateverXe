@@ -332,20 +332,28 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64/stage64a receipt (WEXDSIG64Receipt, 16 words):
-    // [0]=1 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // G64 receipt (WEXDSIG64Receipt, 32 words; v2 stage64c):
+    // [0]=2 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
-    // [4]=pcode passed groups [5]=pcode data count
+    // [4]=pcode cmd8 groups attempted [5]=pcode data count
     // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
-    // [11]=window pcode passed writes [12..15]=reserved.
+    // [11]=window pcode passed writes (64c: must stay 0)
+    // [12]=pcode cmd8 mailbox writes blocked (64c interception)
+    // [13]=heartbeat seconds [14]=last action kind|code<<8|ms<<16
+    // [15]=blocked gate total [16]=noop total
+    // [17]=mode noop [18]=flip noop [19]=cursor noop (img+state)
+    // [20]=gamma-family noop [21..24]=first ms: accepted release,
+    // mode noop, flip noop, pcode cmd8 blocked [25..31]=reserved.
     // Member storage; flushDSIGateReceipt publishes, SYSLOG
     // lines at parse/release carry the same facts to the
     // OpenCore file log (receipt persistence before 64).
-    uint64_t dsiG64Receipt[16] {},dsiG64Staging[16] {};
+    uint64_t dsiG64Receipt[32] {},dsiG64Staging[32] {};
     volatile uint32_t dsiG64Valid {};
     volatile uint32_t dsiG64PcodeStage {};
     volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
-        dsiG64PcodeDeviant {},dsiG64PcodeWindowPassed {};
+        dsiG64PcodeDeviant {},dsiG64PcodeWindowPassed {},
+        dsiG64PcodeCmd8Blocked {},dsiG64Heartbeat {},
+        dsiG64LastAction {},dsiG64FirstMs[4] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -390,6 +398,13 @@ private:
     // 64a PCODE command 8 narrow pass/observe; static members
     // (not free helpers) because they read callbackXE privates.
     static bool g64PcodeCallerOk(uintptr_t caller);
+    // Stage64c trace: kind 1=gate admitted 2=gate blocked
+    // 3=noop(code=NoopKind) 4=pcode cmd8 blocked
+    // 5=accepted release. Gate4 only; updates last action +
+    // first-times, throttled SYSLOG. Never writes hardware.
+    void dsiG64Trace(uint32_t kind,uint32_t code);
+    void dsiG64StartHeartbeat();
+    static void dsiG64HeartbeatTick(void *,void *);
     static void g64PcodeObserve(uint64_t reg,uint32_t value,
         uintptr_t caller);
     static bool dsiGateNoopTarget(IOService *fb);

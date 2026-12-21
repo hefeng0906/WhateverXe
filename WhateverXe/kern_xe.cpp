@@ -9063,7 +9063,7 @@ static void g20LedgerCount(uint64_t reg) {
         __atomic_fetch_add(&g20Ledger.count[segment],1,
             __ATOMIC_RELAXED);
 }
-// Stage64a PCODE command 8 (donor disassembly: loadRingTableEntry
+// Stage64a/c PCODE command 8 (donor disassembly: loadRingTableEntry
 // -> hwWriteMailbox(8,data), write-only ring-table entry, no reply
 // consumed). Narrow-shape pass only: exact {DATA,any}/{DATA1,0}/
 // {MAILBOX,0x80000008} group order, and when the donor base is
@@ -9354,20 +9354,19 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
                         &g20Window.pcodeStage,&stage,
                         static_cast<uint32_t>(next),false,
                         __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
-                    // Stage64a: shape+order-exact command 8
-                    // passes to hardware (ring-table write);
-                    // deviant shape/order stays blocked above.
-                    if(callbackXE->dsiGateAcceptedReleased() &&
-                       g64PcodeCallerOk(reinterpret_cast<uintptr_t>(
-                           __builtin_return_address(0)))) {
-                        blocked=false;recordBlocked=3;
+                    // Stage64c: command 8 interception restored
+                    // (64a narrow pass reverted, collective
+                    // single-variable exclusion). Window writes
+                    // drop exactly as in 60d-63b.
+                    recordBlocked=2;
+                    __atomic_fetch_add(&g20Window.pcodeBlocked,
+                        1U,__ATOMIC_RELAXED);
+                    if(reg==Display13WM::Writeback::
+                            PcodeMailboxReg) {
                         __atomic_fetch_add(
-                            &callbackXE->dsiG64PcodeWindowPassed,1,
+                            &callbackXE->dsiG64PcodeCmd8Blocked,1,
                             __ATOMIC_RELAXED);
-                    } else {
-                        recordBlocked=2;
-                        __atomic_fetch_add(&g20Window.pcodeBlocked,
-                            1U,__ATOMIC_RELAXED);
+                        callbackXE->dsiG64Trace(4,0);
                     }
                     if(reg==Display13WM::Writeback::
                             PcodeDataReg) {
@@ -9405,6 +9404,19 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
               callbackXE->dsiGateAcceptedReleased()) {
         g64PcodeObserve(reg,value,reinterpret_cast<uintptr_t>(
             __builtin_return_address(0)));
+        // Stage64c: outside experiment windows command 8
+        // reached hardware natively in every stage; dropping
+        // only the MAILBOX trigger write (DATA/DATA1 scratch
+        // writes pass, so other mailbox commands are unharmed)
+        // is the actual exclusion test. Count every attempt.
+        if(reg==Display13WM::Writeback::PcodeMailboxReg &&
+           value==Display13WM::Writeback::PcodeMailboxValue) {
+            __atomic_fetch_add(
+                &callbackXE->dsiG64PcodeCmd8Blocked,1,
+                __ATOMIC_RELAXED);
+            callbackXE->dsiG64Trace(4,0);
+            return; // dropped, ring-table entry never submitted
+        }
     }
     g20LedgerCount(reg);
     if(display13DeferClock(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;

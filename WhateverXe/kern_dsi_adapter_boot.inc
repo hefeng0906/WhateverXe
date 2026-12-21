@@ -90,6 +90,31 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             __ATOMIC_RELAXED);
         dsiG64Staging[11]=__atomic_load_n(
             &dsiG64PcodeWindowPassed,__ATOMIC_RELAXED);
+        dsiG64Staging[12]=__atomic_load_n(
+            &dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED);
+        dsiG64Staging[13]=__atomic_load_n(&dsiG64Heartbeat,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[14]=__atomic_load_n(&dsiG64LastAction,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[15]=__atomic_load_n(&dsiGateBlockTotal,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[16]=__atomic_load_n(&dsiGateNoopTotal,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[17]=__atomic_load_n(&dsiGateCounters[7],
+            __ATOMIC_RELAXED);
+        dsiG64Staging[18]=__atomic_load_n(&dsiGateCounters[2],
+            __ATOMIC_RELAXED);
+        dsiG64Staging[19]=__atomic_load_n(&dsiGateCounters[0],
+            __ATOMIC_RELAXED)+__atomic_load_n(&dsiGateCounters[1],
+            __ATOMIC_RELAXED);
+        dsiG64Staging[20]=__atomic_load_n(&dsiGateCounters[3],
+            __ATOMIC_RELAXED)+__atomic_load_n(&dsiGateCounters[4],
+            __ATOMIC_RELAXED)+__atomic_load_n(&dsiGateCounters[5],
+            __ATOMIC_RELAXED)+__atomic_load_n(&dsiGateCounters[6],
+            __ATOMIC_RELAXED);
+        for(unsigned i=0;i<4;++i)
+            dsiG64Staging[21+i]=__atomic_load_n(&dsiG64FirstMs[i],
+                __ATOMIC_RELAXED);
     }
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
@@ -153,7 +178,7 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             dsiG23Staging,sizeof(dsiG23Staging));
     }
     if(g64Valid) {
-        dsiG64Staging[0]=1;
+        dsiG64Staging[0]=2;
         root->setProperty("WEXDSIG64Receipt",
             dsiG64Staging,sizeof(dsiG64Staging));
     }
@@ -232,6 +257,101 @@ void XE::dsiG15CaptureClock(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
+// Stage64c trace/heartbeat (collective: Kimi lastBlocked+alive,
+// Zhipu heartbeat into registry + counts + first times + last
+// action; screen text may stop updating after Accepted, so the
+// registry receipt is flushed every heartbeat second too).
+static uint64_t dsiG64NowMs() {
+    uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);return ns/1000000;
+}
+void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
+    if(!dsiGateAcceptedReleased())return;
+    const uint64_t ms=dsiG64NowMs();
+    __atomic_store_n(&dsiG64LastAction,
+        uint64_t(kind)|(uint64_t(code)<<8)|(ms<<16),
+        __ATOMIC_RELAXED);
+    int first=-1;
+    if(kind==5)first=0;
+    else if(kind==3 && code==XELP::DSI::Gate::NoopMode)first=1;
+    else if(kind==3 && code==XELP::DSI::Gate::NoopFlip)first=2;
+    else if(kind==4)first=3;
+    bool firstSeen=false;
+    if(first>=0) {
+        uint64_t expected=0;
+        firstSeen=__atomic_compare_exchange_n(
+            &dsiG64FirstMs[first],&expected,ms,false,
+            __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    }
+    const uint64_t total=kind==3 ?
+        __atomic_load_n(&dsiGateNoopTotal,__ATOMIC_RELAXED) :
+        kind==2 ? __atomic_load_n(&dsiGateBlockTotal,
+            __ATOMIC_RELAXED) :
+        kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
+            __ATOMIC_RELAXED) : 0;
+    if(firstSeen || (total && total%60==0))
+        SYSLOG("igfx","WEX64c trace kind=%u code=%u ms=%llu "
+            "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
+            "pcode8Blocked=%llu",kind,code,
+            (unsigned long long)ms,
+            (unsigned long long)__atomic_load_n(&dsiGateNoopTotal,
+                __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&dsiGateBlockTotal,
+                __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&dsiGateCounters[7],
+                __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&dsiGateCounters[2],
+                __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(
+                &dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED));
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+static thread_call_t dsiG64HeartbeatCall;
+void XE::dsiG64HeartbeatTick(void *,void *) {
+    auto *xe=callbackXE;
+    const uint64_t sec=__atomic_add_fetch(&xe->dsiG64Heartbeat,1,
+        __ATOMIC_RELAXED);
+    const uint64_t last=__atomic_load_n(&xe->dsiG64LastAction,
+        __ATOMIC_RELAXED);
+    SYSLOG("igfx","WEX64c alive sec=%llu noop=%llu blocked=%llu "
+        "modeNoop=%llu flipNoop=%llu pcode8Blocked=%llu "
+        "lastKind=%llu lastCode=%llu lastMs=%llu",
+        (unsigned long long)sec,
+        (unsigned long long)__atomic_load_n(&xe->dsiGateNoopTotal,
+            __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&xe->dsiGateBlockTotal,
+            __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&xe->dsiGateCounters[7],
+            __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&xe->dsiGateCounters[2],
+            __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(
+            &xe->dsiG64PcodeCmd8Blocked,__ATOMIC_RELAXED),
+        (unsigned long long)(last&0xFF),
+        (unsigned long long)((last>>8)&0xFF),
+        (unsigned long long)(last>>16));
+    __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
+    xe->flushDSIGateReceipt();
+    if(sec<600 && dsiG64HeartbeatCall) {
+        uint64_t deadline;
+        clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
+        thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
+    }
+}
+void XE::dsiG64StartHeartbeat() {
+    if(dsiG64HeartbeatCall)return;
+    dsiG64HeartbeatCall=thread_call_allocate_with_options(
+        XE::dsiG64HeartbeatTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
+        THREAD_CALL_OPTIONS_ONCE);
+    if(!dsiG64HeartbeatCall) {
+        SYSLOG("igfx","WEX64c heartbeat alloc failed");return;
+    }
+    uint64_t deadline;
+    clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
+    thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
+    SYSLOG("igfx","WEX64c heartbeat started");
+}
+
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
     const bool admitted=XELP::DSI::Gate::allows(dsiGateLevel,
         dsiGateDual(),action,target);
@@ -250,6 +370,7 @@ bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
         __sync_lock_release(&dsiGateLock);
     }
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    dsiG64Trace(admitted?1:2,action);
     return admitted;
 }
 
@@ -281,6 +402,7 @@ void XE::dsiGateNoop(uint32_t kind) {
     dsiGateSaturatingInc(&dsiGateNoopTotal);
     if(kind<8)dsiGateSaturatingInc(&dsiGateCounters[kind]);
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+    dsiG64Trace(3,kind);
 }
 
 // Transaction entry/exit evidence. Entry is recorded before any
@@ -397,18 +519,19 @@ void XE::parseDSIGate() {
         __sync_lock_release(&dsiGateLock);
     }
     if(dsiGateAcceptedReleased()) {
-        dsiG64Receipt[0]=1;
+        dsiG64Receipt[0]=2;
         dsiG64Receipt[1]=dsiGateLevel|
             (uint64_t(dsiGateEffectiveLevel())<<8)|(1ULL<<16)|
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX64a gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX64c gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
     flushDSIGateReceipt();
+    if(dsiGateAcceptedReleased())dsiG64StartHeartbeat();
 }
 
 // G14 vblank heartbeat window. Called from setupWorkLoop after the
@@ -5446,11 +5569,12 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX64a accepted release "
+            SYSLOG("igfx","WEX64c accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,
                 (unsigned long long)acceptedReceipt[18]);
+            dsiG64Trace(5,0);
         }
     }
     if(!__sync_lock_test_and_set(&dsiGateLock,1)) {
