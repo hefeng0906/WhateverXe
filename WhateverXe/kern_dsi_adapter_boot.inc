@@ -2621,16 +2621,25 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
         const uint32_t timingReg=c.transcoders.timing(0);
         const uint32_t ht=powered ? read(timingReg) : 0;
         const uint32_t vt=powered ? read(timingReg+0xC) : 0;
-        const bool latchInputsOk=powered && scalerOk &&
-            !(x.t0.v[snapshotIndex(0x70080)]&63) &&
-            otherPlanesOff && inheritedClockOk &&
+        // DSI transcoder conf lives at transcoders.control(0)
+        // (0x7B008), not snapshot 0x70008 (normal PIPECONF,
+        // correctly 0 on the DSI route; stage61b T0 false-fail).
+        const uint32_t pipeConf=powered ?
+            read(c.transcoders.control(0)) : 0;
+        const bool cursorOff=
+            !(x.t0.v[snapshotIndex(0x70080)]&63);
+        const bool linetimeOk=
             x.t0.v[snapshotIndex(0x45270)]==
-                Display13WM::pipeLineTime(htotal,pixelHz) &&
+                Display13WM::pipeLineTime(htotal,pixelHz);
+        const bool timingOk=
             ((ht>>16)&0x3FFF)+1==1440 &&
             (ht&0x3FFF)+1==width/2 &&
-            ((vt>>16)&0x3FFF)+1>=height &&
-            (x.t0.v[snapshotIndex(0x70008)]&0xC0000000)==
-                0xC0000000;
+            ((vt>>16)&0x3FFF)+1>=height;
+        const bool confOk=
+            (pipeConf&0xC0000000U)==0xC0000000U;
+        const bool latchInputsOk=powered && scalerOk &&
+            cursorOff && otherPlanesOff && inheritedClockOk &&
+            linetimeOk && timingOk && confOk;
         const bool secondaryOk=powered &&
             (x.poweredMask&1U) && otherPlanesOff;
         // Writer binding sub-conditions, as G20 stage60b.
@@ -2727,7 +2736,11 @@ __attribute__((noinline)) void XE::dsiGateG21WMProgram(
             (uint64_t(latchInputsOk)<<22) |
             (uint64_t(scalerOk)<<23) |
             (uint64_t(inheritedClockOk)<<24) |
-            (uint64_t(otherPlanesOff)<<25);
+            (uint64_t(otherPlanesOff)<<25) |
+            (uint64_t(cursorOff)<<26) |
+            (uint64_t(linetimeOk)<<27) |
+            (uint64_t(timingOk)<<28) |
+            (uint64_t(confOk)<<29);
         g21Pack9(&r[16],x.inherited);
         g21Pack9(&r[21],x.expected);
         g20PackSnapshot(&r[G21SnapshotBase],x.t0);
