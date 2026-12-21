@@ -8895,6 +8895,14 @@ struct G20ArmWindow {
     uint32_t dbufPermitIssued {},dbufPermitConsumed {};
     uint32_t dbufPrimaryConsumed {},dbufCursorConsumed {};
     uintptr_t dbufPlane {};
+    // 63a/G23 backing permit: single-use, bound to one FB
+    // identity; consumed by prepareDSINativeBacking only
+    // inside the active window on the issuing thread, letting
+    // the alloc-only chain run below the L5 Backing gate
+    // without forging its record. See dsiGateG23Backing.
+    volatile uint32_t backingPermit {};
+    uint32_t backingPermitIssued {},backingPermitConsumed {};
+    uintptr_t backingFb {};
     struct Record {uint32_t reg {},value {},caller {},blocked {};};
     // 32 slots: a G22 window records 13 allowed writes plus
     // the intercepted PCODE groups (18 in 61b) without losing

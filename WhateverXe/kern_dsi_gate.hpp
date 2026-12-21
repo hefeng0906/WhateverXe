@@ -930,5 +930,96 @@ constexpr unsigned G22SecondaryBase=177;
 constexpr unsigned G22WindowBase=303;
 static_assert(G22WindowBase+128<=G22Words,
     "G22 receipt layout overflow");
+// G23/stage63a backing allocate/validate/pattern/discard
+// (WEXDSIG23BackingReceipt, 432x uint64). Pre-veto, L2 cap
+// unchanged: one native scanout allocation through
+// allocscanmem under a single-use backing permit (window
+// active + same thread + strict FB identity + no-fault
+// subset; the L5 Backing gate record is not forged and
+// LevelCap is not raised), PTE proof inside the allocator
+// GPU lock, pattern fill + readback checksum instead of the
+// zero clear, then discard through freescanmem. No surface
+// switch, no publication, no geometry probe: the GOP scanout
+// is never touched and the window allowed list is empty, so
+// any donor display-segment write is intercepted/recorded.
+// G22 does not run this round. Layout mirrors G22 (header
+// [0..95], snapshots, two 32-record windows); decoder
+// decode_diag_g23.py. Header fields: [16]=request
+// columns|rows<<32 [17]=kind|flags<<32 [18]=reserve
+// [19]=fbIndex|tileMode<<32 [20]=expectedBytes
+// [21]=record refs|kind<<32 [22]=record flags|pitch<<32
+// [23]=record gpu [24]=record bytes|columns<<32
+// [25]=proof status|verifiedPages<<32 [26]=proof bytes
+// [27]=proof gpu [28]=proof pitch|proof refs<<32
+// [29]=pattern checksum [30]=pattern mismatches
+// [31]=pattern base word [32]=alloc duration us
+// [33]=discard duration us [34]=alloc nativeResult|free<<32
+// [35]=stage|allocated<<8|initialized<<16|freed<<24|
+// discardOk<<32|pendingAfter<<40|patternVerified<<48
+// [36]=owner subdiag [37]=pipe field match bits
+// [38]=descriptor length [39]=map length
+// [40]=frameT0|frameAfterAlloc<<32
+// [41]=frameAfterDiscard|frameDelta<<32 [42]=underrunDelta
+// [43..48]=alloc window [49..54]=discard window
+// [55]/[56]=ledger deltas [57]/[58]=permit words
+// [59]=queue before|afterAlloc<<32
+// [60]=queue afterDiscard|pendingAfter<<32
+// [61]/[62]=primary diff masks [63..66]=secondary diffs
+// [67]=reserve after discard [68]=pool word
+// [79]=backing permit issued|consumed<<8|rejectMask<<32
+// [80]=inherited DDB [81]=after alloc [82]=after discard
+// [83]=expected pages|expected pitch<<32
+// [84]=fbBackingNull|allocatedSlot<<8|poolState<<16
+// [85]=total duration us [86]=alloc|discard durations
+// [87..89]=DBUF state T0/alloc/discard [90]=owner reserve|
+// tile<<32 [91]=machine bits [92]=sysmem bits [93]=hooks
+// [94]=resources/stop/writers/mode bits
+// [95]=inherited allocation|plane ctl<<32
+// [96..122]=T0 snapshot [123..149]=after-alloc
+// [150..176]=after-discard [177..218]=T0 secondary
+// [219..260]=after-alloc sec [261..302]=after-discard sec
+// [303..366]=alloc window records [367..430]=discard records
+enum G23Verdict : uint32_t {
+    G23NotRun=0,G23IdentityFailed=1,G23T0Failed=2,
+    G23AllocFailedDiscarded=3,G23AllocFailedDiscardFailed=4,
+    G23ObserveFailedDiscarded=5,
+    G23ObserveFailedDiscardFailed=6,
+    G23DiscardFailed=7,G23Complete=8
+};
+enum G23Reason : uint32_t {
+    G23None=0,G23NotDualL2=1,G23Controller=2,
+    G23Framebuffer=3,G23BoundPipe=4,G23SinglePath=5,
+    G23Binding=6,G23StrictTarget=7,G23LockObject=8,
+    G23T0=9,G23Alloc=10,G23Validate=11,G23Pattern=12,
+    G23Discard=13,G23Window=14,G23Observe=15
+};
+// T0 bits: every admission condition of the alloc-only
+// prepare/validate/initialize/discard chain, all evaluated;
+// any missing bit is zero allocation.
+enum G23T0Check : uint32_t {
+    G23T0Identity=1U<<0,G23T0Powered=1U<<1,
+    G23T0MapValid=1U<<2,G23T0QueueEmpty=1U<<3,
+    G23T0NoFaults=1U<<4,G23T0SurfaceLive=1U<<5,
+    G23T0BackingHooks=1U<<6,G23T0ProfileRequest=1U<<7,
+    G23T0TileMode3=1U<<8,G23T0OwnerBinding=1U<<9,
+    G23T0Reserve=1U<<10,G23T0SysMemOwner=1U<<11,
+    G23T0AllocatedSlot0=1U<<12,G23T0InspectMemory=1U<<13,
+    G23T0PendingEmpty=1U<<14,G23T0NativeWritersZero=1U<<15,
+    G23T0ResourcesReady=1U<<16,G23T0StopNotAttempted=1U<<17,
+    G23T0ModeTarget=1U<<18,G23T0DBUFState=1U<<19,
+    G23T0InheritedLayout=1U<<20,G23T0PlaneObject=1U<<21,
+    G23T0WriterBound=1U<<22,G23T0FBBackingNull=1U<<23,
+    G23T0PoolState=1U<<24,G23T0DiscardAdmission=1U<<25,
+    G23T0RequestGeometry=1U<<26,G23T0CacheHooks=1U<<27,
+    G23T0EngineEnabled=1U<<28,G23T0DSBIdle=1U<<29,
+    G23T0UnderrunsZero=1U<<30,G23T0WindowReady=1U<<31
+};
+constexpr uint32_t G23T0RequiredMask=0xFFFFFFFFU;
+constexpr unsigned G23Words=432;
+constexpr unsigned G23SnapshotBase=96;
+constexpr unsigned G23SecondaryBase=177;
+constexpr unsigned G23WindowBase=303;
+static_assert(G23WindowBase+128<=G23Words,
+    "G23 receipt layout overflow");
 } } }
 #endif

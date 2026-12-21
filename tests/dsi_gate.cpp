@@ -336,5 +336,15 @@ int main() {
     assert(G22T0RequiredMask==0xFFFFFFFFU);
     assert(G22T0DBUFState==(1U<<24));
     assert(G22T0RestorePlan==(1U<<31));
+    // G23/stage63a receipt layout mirrors G22 at 432 words.
+    assert(G23Words==432);
+    assert(G23SnapshotBase==96 && G23SecondaryBase==177);
+    assert(G23WindowBase==303);
+    assert(G23WindowBase+128<=G23Words);
+    assert(G23Complete==8 && G23T0Failed==2 &&
+        G23Pattern==12 && G23Observe==15);
+    assert(G23T0RequiredMask==0xFFFFFFFFU);
+    assert(G23T0Identity==(1U<<0));
+    assert(G23T0WindowReady==(1U<<31));
     return 0;
 }

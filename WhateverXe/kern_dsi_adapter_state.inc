@@ -15,6 +15,14 @@ struct DSIPendingBackingOwner {
     uint32_t nativeResult {};
     Display13FBMemory::SurfaceReadout proof;
     bool initialized {};
+    // 63a alloc-only experiment: set by prepare only when the
+    // single-use backing permit was consumed; wrap allocate
+    // then stops after validate+pattern-initialize (no switch,
+    // no publish) and discard clears it with the owner.
+    bool allocOnly {},patternVerified {};
+    uint64_t patternChecksum {};
+    uint32_t patternMismatches {};
+    uint64_t descriptorLength {},mapLength {};
 };
 static DSIPendingBackingOwner dsiPendingBacking;
 static bool dsiPendingTarget(IOService *fb) {

@@ -47,6 +47,13 @@ uint32_t XE::wrapDSIBackingAllocate(OSObject *pipe,void *record,uint32_t flags) 
         o.pinnedMap=reinterpret_cast<OSObject *>(r.map);o.pinnedMemory=reinterpret_cast<OSObject *>(r.memory);
         o.pinnedMap->retain();o.pinnedMemory->retain();
     }
+    // 63a alloc-only: prove allocation, PTE proof and pattern
+    // initialize inside the same GPU lock, then stop. No
+    // surface switch, no publication; discard frees it.
+    if(o.allocOnly)
+        return o.allocated && callbackXE->validateDSINativeBacking() &&
+            callbackXE->initializeDSINativeBacking() &&
+            o.patternVerified ? result : kIOReturnNotReady;
     return o.allocated && callbackXE->validateDSINativeBacking() &&
         callbackXE->initializeDSINativeBacking() && callbackXE->switchDSINativeSurface() &&
         callbackXE->publishDSINativeBacking() ? result : kIOReturnNotReady;
@@ -73,7 +80,26 @@ uint32_t XE::wrapDSIBackingFree(OSObject *pipe,void *record,uint32_t flags) {
 }
 
 bool XE::prepareDSINativeBacking(IOService *fb) {
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+    // 63a backing permit narrow seam: window active + same
+    // thread + strict FB identity + single-use consume lets
+    // the alloc-only chain run below the L5 Backing gate.
+    // Only the gate record, the post-Accepted
+    // dsiNativeUpdateAllowed verdict and the geometry probe
+    // (publication preparation, not allocation) are bypassed;
+    // every other admission below is unchanged, and no L5
+    // gate record is forged.
+    const bool allocOnly=fb &&
+        __atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) &&
+        reinterpret_cast<uintptr_t>(current_thread())==
+            __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) &&
+        reinterpret_cast<uintptr_t>(fb)==g20Window.backingFb &&
+        fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,
+            Display13FBMemory::singlePath<OSObject *>(fb)) &&
+        __atomic_exchange_n(&g20Window.backingPermit,0U,
+            __ATOMIC_ACQ_REL);
+    if(allocOnly)++g20Window.backingPermitConsumed;
+    if(!allocOnly && !dsiGateEnter(XELP::DSI::Gate::Backing,
         fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
         dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
         return false;
@@ -81,7 +107,8 @@ bool XE::prepareDSINativeBacking(IOService *fb) {
     if(adlnOutputWiring.dsi!=1 || !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
        !dsiModeTarget(fb) || !dsiBackingHooksReady || !dsiProfile.valid())return false;
     dsiBackingStage=1;
-    DSIModeScope scope(fb);if(!scope.lock || !dsiNativeUpdateAllowed(fb))return false;
+    DSIModeScope scope(fb);
+    if(!scope.lock || (!allocOnly && !dsiNativeUpdateAllowed(fb)))return false;
     auto &o=dsiPendingBacking;auto &c=display13FBPower;
     if(__atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE))return false;
     dsiBackingStage=2;
@@ -103,11 +130,15 @@ bool XE::prepareDSINativeBacking(IOService *fb) {
     IOLockUnlock(c.lock);if(!ready)return false;
     // Prepare the real native dimensions before handing this allocation to
     // its later public mode owner. No mode-success or backing is published.
-    if(!probeDSIModeGeometry(fb)) {owner->release();fb->release();return false;}
+    // 63a alloc-only never publishes, so geometry is not prepared.
+    if(!allocOnly && !probeDSIModeGeometry(fb)) {owner->release();fb->release();return false;}
     dsiBackingStage=3;
     auto record=static_cast<XELP::DSI::NativeBacking::Record *>(IOMalloc(sizeof(request)));
     if(!record){owner->release();fb->release();return false;}
     memcpy(record,&request,sizeof(request));o.accelerator=owner;o.record=record;
+    o.allocOnly=allocOnly;o.patternVerified=false;
+    o.patternChecksum=0;o.patternMismatches=0;
+    o.descriptorLength=0;o.mapLength=0;
     __atomic_store_n(&o.thread,reinterpret_cast<uintptr_t>(current_thread()),__ATOMIC_RELEASE);o.allocating=true;
     __atomic_store_n(&o.framebuffer,fb,__ATOMIC_RELEASE);
     dsiBackingStage=4;
@@ -220,17 +251,47 @@ bool XE::initializeDSINativeBacking() {
     o.initialized=false;
     auto descriptor=OSDynamicCast(IOMemoryDescriptor,Display13FBMemory::field<OSObject *>(o.pinnedMemory,0xD0));
     if(!descriptor || descriptor->getLength()<o.proof.bytes)return false;
+    o.descriptorLength=descriptor->getLength();
     auto map=descriptor->createMappingInTask(kernel_task,0,kIOMapAnywhere,0,o.proof.bytes);
     if(!map)return false;
     const auto address=map->getVirtualAddress();
+    o.mapLength=map->getLength();
     if(address && map->getLength()==o.proof.bytes && !(address&4095)) {
-        // Clear the entire allocation, including tile padding, before it can
-        // become visible. Black is independent of the Y-tile pixel swizzle.
-        memset(reinterpret_cast<void *>(address),0,o.proof.bytes);
-        for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
-            asm volatile("clflush (%0)"::"r"(address+offset):"memory");
-        asm volatile("mfence":::"memory");
-        o.initialized=true;
+        if(o.allocOnly) {
+            // 63a: recognizable pattern over the whole
+            // allocation, flushed, then read back word by
+            // word. The surface is never switched to, so the
+            // pattern is never visible; it only proves the
+            // validated backing is fully CPU writable/readable.
+            auto words=reinterpret_cast<volatile uint64_t *>(address);
+            const uint64_t count=o.proof.bytes/8;
+            for(uint64_t i=0;i<count;++i)
+                words[i]=XELP::DSI::NativeBacking::patternWord(i*8);
+            for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
+                asm volatile("clflush (%0)"::"r"(address+offset):"memory");
+            asm volatile("mfence":::"memory");
+            uint64_t checksum=0;uint32_t mismatches=0;
+            for(uint64_t i=0;i<count;++i) {
+                const uint64_t value=words[i];
+                checksum+=value;
+                if(value!=XELP::DSI::NativeBacking::patternWord(i*8) &&
+                   mismatches<UINT32_MAX)++mismatches;
+            }
+            o.patternChecksum=checksum;
+            o.patternMismatches=mismatches;
+            o.patternVerified=!mismatches &&
+                checksum==XELP::DSI::NativeBacking::
+                    patternChecksum(o.proof.bytes);
+            o.initialized=o.patternVerified;
+        } else {
+            // Clear the entire allocation, including tile padding, before it can
+            // become visible. Black is independent of the Y-tile pixel swizzle.
+            memset(reinterpret_cast<void *>(address),0,o.proof.bytes);
+            for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
+                asm volatile("clflush (%0)"::"r"(address+offset):"memory");
+            asm volatile("mfence":::"memory");
+            o.initialized=true;
+        }
     }
     map->release();
     return o.initialized;
@@ -602,7 +663,7 @@ bool XE::discardDSINativeBacking(IOService *fb) {
         owner=o.accelerator;pipe=o.pipe;record=o.record;mapping=o.pinnedMap;memory=o.pinnedMemory;
         __atomic_store_n(&o.framebuffer,static_cast<IOService *>(nullptr),__ATOMIC_RELEASE);
         __atomic_store_n(&o.pipe,static_cast<OSObject *>(nullptr),__ATOMIC_RELEASE);
-        o.accelerator=nullptr;o.record=nullptr;o.pinnedMap=o.pinnedMemory=nullptr;__atomic_store_n(&o.thread,uintptr_t(0),__ATOMIC_RELEASE);o.allocated=o.freed=o.published=o.modeReady=false;o.nativeResult=0;o.proof={};o.initialized=false;
+        o.accelerator=nullptr;o.record=nullptr;o.pinnedMap=o.pinnedMemory=nullptr;__atomic_store_n(&o.thread,uintptr_t(0),__ATOMIC_RELEASE);o.allocated=o.freed=o.published=o.modeReady=false;o.proof={};o.initialized=false;o.allocOnly=o.patternVerified=false;o.patternChecksum=0;o.patternMismatches=0;o.descriptorLength=o.mapLength=0;
     }
     IOFree(record,sizeof(XELP::DSI::NativeBacking::Record));
     if(mapping)mapping->release();if(memory)memory->release();if(pipe)pipe->release();owner->release();fb->release();return true;
