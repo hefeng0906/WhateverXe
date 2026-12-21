@@ -692,7 +692,7 @@ int main() {
         t0.identity=t0.powered=t0.engine=t0.hooks=t0.mapValid=true;
         t0.writerBound=t0.armFunctions=true;
         t0.dsbIdle=t0.surfaceValid=t0.wm0Enabled=true;
-        t0.sagvEnabled=t0.markerDisabled=true;
+        t0.sagvEnabled=t0.markerDisabled=t0.planeEnabled=true;
         assert(t0Mask(t0)==T0RequiredMask);
         T0Inputs bad=t0;bad.queueCount=1;
         assert(!(t0Mask(bad)&T0QueueEmpty));
@@ -706,6 +706,17 @@ int main() {
         assert(t0Mask(bad)!=T0RequiredMask);
         bad=t0;bad.wmPending=true;
         assert(!(t0Mask(bad)&T0NoPending));
+        bad=t0;bad.planeEnabled=false;
+        assert(!(t0Mask(bad)&T0PlaneEnabled));
+        assert(t0Mask(bad)!=T0RequiredMask);
+        // Transient-only missing may retry; structural may not.
+        assert(t0OnlyTransientMissing(
+            T0RequiredMask&~T0QueueEmpty));
+        assert(t0OnlyTransientMissing(
+            T0RequiredMask&~(T0DBUFIdle|T0NoPending)));
+        assert(!t0OnlyTransientMissing(
+            T0RequiredMask&~T0Writer));
+        assert(!t0OnlyTransientMissing(T0RequiredMask));
         // Snapshot diff: DSB/IIR raw exempt, marker exempt only
         // when the caller asks.
         Writeback::Snapshot a,b;

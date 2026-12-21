@@ -708,9 +708,19 @@ enum T0Check : uint32_t {
     T0Hooks=1U<<3,T0Map=1U<<4,T0Writer=1U<<5,T0QueueEmpty=1U<<6,
     T0DBUFIdle=1U<<7,T0DSBIdle=1U<<8,T0NoFaults=1U<<9,
     T0NoPending=1U<<10,T0Surface=1U<<11,T0EnabledLevels=1U<<12,
-    T0MarkerDisabled=1U<<13,T0ArmFunctions=1U<<14
+    T0MarkerDisabled=1U<<13,T0ArmFunctions=1U<<14,
+    T0PlaneEnabled=1U<<15
 };
-constexpr uint32_t T0RequiredMask=(1U<<15)-1;
+constexpr uint32_t T0RequiredMask=(1U<<16)-1;
+// Transient T0 bits: donor may be mid-operation; the caller
+// may re-evaluate a bounded number of times in the same boot.
+// Every other missing bit is structural and stops at once.
+constexpr uint32_t T0TransientMask=
+    T0QueueEmpty|T0DBUFIdle|T0DSBIdle|T0NoPending;
+inline bool t0OnlyTransientMissing(uint32_t mask) {
+    const uint32_t missing=T0RequiredMask&~mask;
+    return missing && !(missing&~T0TransientMask);
+}
 struct T0Inputs {
     bool identity {},powered {},engine {},hooks {},mapValid {};
     bool writerBound {},armFunctions {};
@@ -719,6 +729,7 @@ struct T0Inputs {
     uint32_t dbufPendingRaw {};
     bool dsbIdle {},faults {},wmPending {},wmBusy {},fbByte {};
     bool surfaceValid {},wm0Enabled {},sagvEnabled {};
+    bool planeEnabled {};
     bool markerDisabled {};
 };
 inline uint32_t t0Mask(const T0Inputs &in) {
@@ -739,6 +750,7 @@ inline uint32_t t0Mask(const T0Inputs &in) {
     if(in.wm0Enabled && in.sagvEnabled)mask|=T0EnabledLevels;
     if(in.markerDisabled)mask|=T0MarkerDisabled;
     if(in.armFunctions)mask|=T0ArmFunctions;
+    if(in.planeEnabled)mask|=T0PlaneEnabled;
     return mask;
 }
 enum RoundFail : uint32_t {

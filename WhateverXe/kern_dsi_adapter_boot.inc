@@ -2006,9 +2006,15 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
     x.wmWrite32=adlnWMWrite32;
     x.wmPrepareTrigger=adlnWMPrepareTrigger;
     x.wmArmUpdate=adlnWMArmUpdate;
+    bool t0Ok=false;
+    uint32_t t0MaskSeen=0;
+    unsigned t0Attempts=0;
+    // Bounded same-boot retry only when every missing T0 bit
+    // is transient (queue/DBUF/DSB/WM-busy); structural
+    // failures stop at once. Each attempt mask is recorded.
+    for(unsigned attempt=0;attempt<5;++attempt) {
     IORecursiveLockLock(mutex);
     IOLockLock(c.lock);
-    bool t0Ok=false;
     do {
         if(Display13FBMemory::boundPipe(c.pipe,fb)!=0) {
             verdict=G20IdentityFailed;reason=G20BoundPipe;break;
@@ -2063,17 +2069,28 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
         x.sagv=x.t0.v[SAGVIndex];
         x.markerOriginal=x.t0.v[MarkerIndex];
         x.marker=markerValue(x.markerOriginal);
-        const bool writerBound=mapValid && c.access &&
+        // Stage60b: every T0 sub-condition is evaluated and
+        // recorded (receipt[308]); no early return hides the
+        // later checks. Writer binding is the physical BAR
+        // relation adlnWriterMappingBound proves; donor and
+        // fork use independent maps, so their virtual
+        // addresses legitimately differ (stage60 required VA
+        // equality and could never pass).
+        const bool wAccess=c.access!=nullptr;
+        const bool wSize=wAccess &&
             static_cast<OSObject *>(c.access)->
-                getMetaClass()->getClassSize()>=0x68 &&
-            Display13FBMemory::field<uintptr_t>(c.access,0x50)==
-                c.map->getVirtualAddress() &&
+                getMetaClass()->getClassSize()>=0x68;
+        const bool wLen=wSize &&
             Display13FBMemory::field<uint32_t>(c.access,0x60)==
-                0x1000000 &&
+                0x1000000;
+        const bool wSlot=wSize &&
+            Display13FBMemory::field<void *>(c.access,0) &&
             Display13FBMemory::field<uintptr_t>(
                 Display13FBMemory::field<void *>(c.access,0),0x130)==
-                adlnWMWrite32 &&
-            adlnWriterMappingBound();
+                adlnWMWrite32;
+        const bool wBound=adlnWriterMappingBound();
+        const bool writerBound=mapValid && wAccess && wSize &&
+            wLen && wSlot && wBound;
         T0Inputs in;
         in.identity=true;
         in.powered=powered;
@@ -2093,17 +2110,30 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
         in.wmPending=c.pipe[0].wmPending!=0;
         in.wmBusy=c.pipe[0].wmProgramming ||
             c.pipe[0].wmCommitting || c.pipe[0].destroyingPath;
-        in.surfaceValid=powered && x.surface &&
-            x.surface!=UINT32_MAX && !(x.surface&4095) &&
+        // Surface 0 is the firmware GOP base (GGTT offset 0,
+        // seen since G17); programmed==live is the safety
+        // substance (no pending flip), not non-zero.
+        const bool sNotMax=x.surface!=UINT32_MAX;
+        const bool sAligned=!(x.surface&4095);
+        const bool sLiveEq=
             x.t0.v[snapshotIndex(0x701AC)]==x.surface;
+        in.surfaceValid=powered && sNotMax && sAligned && sLiveEq;
+        in.planeEnabled=powered &&
+            (x.t0.v[snapshotIndex(0x70180)]&0x80000000)!=0;
+        r[308]=uint64_t(mapValid)|(uint64_t(wAccess)<<1) |
+            (uint64_t(wSize)<<2)|(uint64_t(wLen)<<3) |
+            (uint64_t(wSlot)<<4)|(uint64_t(wBound)<<5) |
+            (uint64_t(powered)<<8)|(uint64_t(sNotMax)<<9) |
+            (uint64_t(sAligned)<<10)|(uint64_t(sLiveEq)<<11) |
+            (uint64_t(in.planeEnabled)<<12);
         in.wm0Enabled=(x.wm0&Display13WM::Enabled)!=0;
         in.sagvEnabled=(x.sagv&Display13WM::Enabled)!=0;
         in.markerDisabled=!(x.markerOriginal&
             Display13WM::Enabled);
-        const uint32_t mask=t0Mask(in);
+        const uint32_t mask=t0Mask(in);t0MaskSeen=mask;
         r[2]=mask;
         uint32_t firstMissing=UINT32_MAX;
-        for(unsigned i=0;i<15;++i)
+        for(unsigned i=0;i<16;++i)
             if(!(mask&(1U<<i))) {firstMissing=i;break;}
         r[3]=firstMissing;
         r[8]=uint64_t(queueCount) |
@@ -2126,6 +2156,13 @@ __attribute__((noinline)) void XE::dsiGateG20Writeback(
     } while(false);
     IOLockUnlock(c.lock);
     IORecursiveLockUnlock(mutex);
+    ++t0Attempts;
+    r[309]|=uint64_t(t0MaskSeen)<<(16*attempt);
+    if(t0Ok || verdict==G20IdentityFailed ||
+       !t0OnlyTransientMissing(t0MaskSeen))break;
+    IOSleep(20);
+    }
+    r[310]=t0Attempts;
     if(t0Ok) {
         unsigned round=0;
         bool restoreAttempt=false;

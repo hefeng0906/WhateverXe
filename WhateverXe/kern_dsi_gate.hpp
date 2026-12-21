@@ -699,7 +699,9 @@ constexpr uint32_t FrameAdvanceWaitBudgetUs=50000;
 //          image-relative when inside the donor, else raw low32
 //     [+28..54]=T2 snapshot packed pairs (as T0)
 //     [+55]=T2 framecount | queueCount<<32
-//   [308..319]=reserved
+//   [308]=T0 sub-diagnostic bits (writer/surface/plane)
+//   [309]=T0 attempt masks, 16 bits each (stage60b retry)
+//   [310]=T0 attempts; [311..319]=reserved
 enum G20Verdict : uint32_t {
     G20NotRun=0,G20IdentityFailed=1,G20T0Failed=2,
     G20Round1Failed=3,G20Round2FailedRestored=4,
