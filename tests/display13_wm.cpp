@@ -821,6 +821,42 @@ int main() {
         assert(nextAfter(2,true,true)==Next::Done);
         assert(nextAfter(2,false,true)==Next::Stop);
         assert(WaitBudgetUs==100000);
+        // 61b window list claim: exact match, once per entry,
+        // identical writes need identical entries, PCODE
+        // classification unchanged, inactive passes.
+        const AllowedWrite list[3]={{0x45004,8},{0x70240,0x80004015},{0x7019C,0}};
+        assert(windowClaimIndex(list,3,0,0x45004,8)==0);
+        assert(windowClaimIndex(list,3,1,0x45004,8)==-1);
+        assert(windowClaimIndex(list,3,0,0x70240,0x80004016)==-1);
+        assert(windowActionList(true,0x7019C,0,list,3,0)==WindowAction::Allow);
+        assert(windowActionList(true,0x7019C,0,list,3,4)==WindowAction::Block);
+        assert(windowActionList(true,PcodeDataReg,0xA0010,list,3,0)==WindowAction::BlockPcode);
+        assert(windowActionList(true,PcodeMailboxReg,0x80000009,list,3,0)==WindowAction::Block);
+        assert(windowActionList(false,0x70240,1,list,3,0)==WindowAction::Pass);
+        const AllowedWrite dup[2]={{0x7019C,0},{0x7019C,0}};
+        assert(windowClaimIndex(dup,2,1,0x7019C,0)==1);
+        assert(windowClaimIndex(dup,2,3,0x7019C,0)==-1);
+        // Secondary snapshot register map: pipe0 plane2 ctl,
+        // pipe B conf, pipe C plane5 ctl; no frame counters.
+        assert(SecondaryCount==84);
+        assert(secondaryRegister(0)==0x70280);
+        assert(secondaryRegister(1)==0x7037C);
+        assert(secondaryRegister(44)==0x71008);
+        assert(secondaryRegister(83)==0x72680);
+        SecondarySnapshot secA,secB;
+        uint64_t secMask[2];
+        secondaryDiffMask(secA,secB,secMask);
+        assert(!secMask[0] && !secMask[1]);
+        secB.v[83]=1;secB.v[0]=1;
+        secondaryDiffMask(secA,secB,secMask);
+        assert(secMask[0]==1 && secMask[1]==(1ULL<<19));
+        // Restore-arm tolerance: only watermark may be
+        // tolerated, every other fault still refuses.
+        assert(armPermitFaultSound(false,false,false,false,false,false));
+        assert(!armPermitFaultSound(false,false,false,false,true,false));
+        assert(armPermitFaultSound(false,false,false,false,true,true));
+        assert(!armPermitFaultSound(true,false,false,false,true,true));
+        assert(!armPermitFaultSound(false,false,false,true,true,true));
     }
     puts("AlderLakeN WM fixtures passed: live PCODE protocol/errors, latency sanitization, Display13 RGB/cursor/SAGV equations, nine-register programming, frame/live-surface latch, bounded failures, and DDB/255-line bounds");
 }

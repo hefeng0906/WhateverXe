@@ -55,7 +55,7 @@ struct Power {
  void *access{};struct {uint64_t nativeHz(){return 800000000;}} clock;
  int *lock{};IOService *controller{};Map *map{};
  bool engineEnabled{},clockFaulted{},memoryFaulted{},watermarkFaulted{};
- struct {struct {bool faulted{};}state;}bridge;
+ struct {struct {bool faulted{},suspended{};}state;}bridge;
  Display13DBUF::State dbuf;Display13WM::Latency latency;Pipe pipe[3];
 }display13FBPower;
 struct IORegistryEntry {
@@ -70,6 +70,14 @@ void adlnFault(bool &f,unsigned,unsigned=0){f=true;}
 static bool lifecycleTarget=false;
 bool dsiLifecycleTarget(IOService*,OSObject*){return lifecycleTarget;}
 bool dsiGateStrictTarget(IOService*,OSObject*){return lifecycleTarget;}
+// 61b program-permit seam stubs: window never active here.
+void *current_thread(){return reinterpret_cast<void *>(1);}
+struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
+ volatile uint32_t programPermit=0;uint32_t programPermitConsumed=0;
+ uint32_t permitRejectMask=0;volatile uint32_t tolerateWatermarkFault=0;}
+ g20Window;
+struct {uintptr_t changingThread=0;bool presentationFault=false;}
+ dsiFixedMode;
 struct XE {
  // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.
@@ -100,7 +108,7 @@ struct XE {
   unsigned wmHtotal()const{return transport==1?4060U:0U;}
   unsigned wmShadowHtotal()const{return transport==1?2880U:0U;}}dsiProfile;
  uintptr_t adlnAdjustPixelClock{},adlnWMWrite32{},adlnWMPrepareTrigger{},adlnWMArmUpdate{};
- bool dsiFirstWakeLatch{};
+ bool dsiFirstWakeLatch{};bool dsiStopAttempted=false;
  uintptr_t orgDisplay13WMArmUpdate{};
  static void wrapDisplay13WMArmUpdate(IOService*);
  static void display13WMArmUpdate(IOService*);

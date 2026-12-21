@@ -8854,6 +8854,16 @@ struct G20ArmWindow {
     volatile uintptr_t thread {};
     volatile uint32_t active {};
     uint32_t allowedReg {},allowedValue {};
+    // 61b allowed-write list (G20 = count 1 trigger only).
+    // Entries are claimed once each by exact {reg,value} CAS;
+    // allowedSeen counts claims. allowedReg/allowedValue keep
+    // naming the queued trigger for the arm queue recheck.
+    struct Allowed {
+        uint32_t reg {},value {};
+        volatile uint32_t claimed {};
+    };
+    Allowed allowed[Display13WM::Writeback::WindowListMax] {};
+    uint32_t allowedCount {};
     volatile uint32_t allowedSeen {},blocked {},recorded {};
     // Stage60d PCODE accounting: shape+order-exact mailbox
     // writes are still dropped, but counted apart from
@@ -8872,8 +8882,14 @@ struct G20ArmWindow {
     uint32_t armPermitIssued {},armPermitConsumed {};
     uint32_t armPermitIssuedTotal {},permitRejectMask {};
     uint32_t nativeBypassed {};
+    // 61b program permit (WMProgram L3 narrow seam, same
+    // rules as the arm permit) and restore-arm tolerance for
+    // this experiment's own watermarkFaulted.
+    volatile uint32_t programPermit {};
+    uint32_t programPermitIssued {},programPermitConsumed {};
+    uint32_t tolerateWatermarkFault {};
     struct Record {uint32_t reg {},value {},caller {},blocked {};};
-    Record records[8] {};
+    Record records[16] {};
 };
 static G20ArmWindow g20Window;
 static void g20LedgerCount(uint64_t reg) {
@@ -9077,20 +9093,31 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
         // passes and any second identical write is blocked.
         bool blocked=true;
         uint32_t recordBlocked=1;
-        const auto action=reg<=UINT32_MAX ?
-            Display13WM::Writeback::windowAction(true,
-               static_cast<uint32_t>(reg),value,
-               g20Window.allowedReg,g20Window.allowedValue,
-               __atomic_load_n(&g20Window.allowedSeen,
-                   __ATOMIC_RELAXED)!=0) :
+        // 61b list claim: first unclaimed exact {reg,value}
+        // entry wins by CAS; identical writes need identical
+        // list entries. G20's single trigger is count==1.
+        if(reg<=UINT32_MAX) {
+            for(unsigned i=0;i<g20Window.allowedCount &&
+                    i<Display13WM::Writeback::WindowListMax;++i) {
+                auto &entry=g20Window.allowed[i];
+                if(entry.reg!=reg || entry.value!=value)continue;
+                uint32_t expected=0;
+                if(__atomic_compare_exchange_n(&entry.claimed,
+                        &expected,1U,false,__ATOMIC_ACQ_REL,
+                        __ATOMIC_RELAXED)) {
+                    blocked=false;recordBlocked=0;
+                    __atomic_fetch_add(&g20Window.allowedSeen,1U,
+                        __ATOMIC_RELAXED);
+                    break;
+                }
+            }
+        }
+        const auto action=blocked && reg<=UINT32_MAX &&
+                Display13WM::Writeback::pcodeShape(
+                    static_cast<uint32_t>(reg),value) ?
+            Display13WM::Writeback::WindowAction::BlockPcode :
             Display13WM::Writeback::WindowAction::Block;
-        if(action==
-               Display13WM::Writeback::WindowAction::Allow) {
-            uint32_t expected=0;
-            blocked=!__atomic_compare_exchange_n(
-                &g20Window.allowedSeen,&expected,1U,false,
-                __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
-            if(!blocked)recordBlocked=0;
+        if(!blocked) {
         } else if(action==
                Display13WM::Writeback::WindowAction::BlockPcode) {
             // Stage60d: dropped like any blocked write; only
@@ -11317,7 +11344,43 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	// above is the evidence; return benignly with no fault latch.
 	// G14 strict target; flush only after the FB mutex is dropped.
 	const bool gateTarget=dsiGateStrictTarget(fb,path);
-	if(callbackXE->dsiGateDual() &&
+	// 61b single-use program permit: window active, same
+	// thread, strict target, no-fault subset. Consumption
+	// skips only the L3 gate interception (no L3 record is
+	// forged, complete/fail below are suppressed); every
+	// other admission condition in this function still
+	// applies verbatim.
+	bool programPermitUsed=false;
+	if(gateTarget && !cursor &&
+	   __atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) &&
+	   reinterpret_cast<uintptr_t>(current_thread())==
+	       __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) &&
+	   __atomic_load_n(&g20Window.programPermit,
+	       __ATOMIC_RELAXED)) {
+		bool sound=false;
+		if(c.lock) {
+			IOLockLock(c.lock);
+			sound=!callbackXE->dsiStopAttempted &&
+			    !dsiFixedMode.changingThread &&
+			    !dsiFixedMode.presentationFault &&
+			    !c.bridge.state.suspended &&
+			    Display13WM::Writeback::armPermitFaultSound(
+			        c.memoryFaulted,c.clockFaulted,
+			        c.bridge.state.faulted,c.dbuf.faulted,
+			        c.watermarkFaulted,false) &&
+			    c.pipe[0].memoryFramebuffer==fb &&
+			    !c.pipe[0].destroyingPath &&
+			    c.transcoders.dsi0Pipe==0;
+			IOLockUnlock(c.lock);
+		}
+		if(sound) {
+			__atomic_store_n(&g20Window.programPermit,0U,
+			    __ATOMIC_RELAXED);
+			++g20Window.programPermitConsumed;
+			programPermitUsed=true;
+		} else g20Window.permitRejectMask|=4U;
+	}
+	if(!programPermitUsed && callbackXE->dsiGateDual() &&
 	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMProgram,gateTarget)) {
 		IORecursiveLockUnlock(mutex);
 		callbackXE->flushDSIGateReceipt();return;
@@ -11412,8 +11475,8 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	auto key=cursor ? "N97FBCursorWMEnableFirstInputs" : "N97FBPrimaryWMEnableFirstInputs";
 	inputs[21]=static_cast<uint32_t>(r.status);
 	if(!root->getProperty(key))root->setProperty(key,inputs,sizeof(inputs));
-	if(gateTarget && r.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMProgram,gateTarget);
-	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMProgram,static_cast<uint32_t>(r.status),gateTarget);
+	if(!programPermitUsed && gateTarget && r.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMProgram,gateTarget);
+	else if(!programPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMProgram,static_cast<uint32_t>(r.status),gateTarget);
 	callbackXE->flushDSIGateReceipt();
 }
 void XE::wrapAlderLakeNPlaneWMEnable(OSObject *plane,bool arm) {adlnWMEnable(plane,arm,false);}
@@ -11592,7 +11655,13 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
                         !c.memoryFaulted && !c.clockFaulted &&
                         !c.bridge.state.faulted &&
                         !c.bridge.state.suspended &&
-                        !c.dbuf.faulted && !c.watermarkFaulted &&
+                        Display13WM::Writeback::
+                            armPermitFaultSound(c.memoryFaulted,
+                                c.clockFaulted,
+                                c.bridge.state.faulted,
+                                c.dbuf.faulted,
+                                c.watermarkFaulted,
+                                g20Window.tolerateWatermarkFault) &&
                         c.pipe[0].memoryFramebuffer==fb &&
                         !c.pipe[0].destroyingPath &&
                         c.transcoders.dsi0Pipe==0 &&

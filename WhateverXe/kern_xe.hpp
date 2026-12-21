@@ -266,6 +266,14 @@ private:
     uint64_t dsiG20Receipt[352] {},dsiG20Staging[352] {};
     uint64_t dsiG20Context[72] {};
     volatile uint32_t dsiG20Done {},dsiG20Valid {};
+    // G21/stage61b WM program + donor latch + restore
+    // (WEXDSIG21WMProgramReceipt, 352 words; layout in
+    // kern_dsi_gate.hpp). One-shot pre-veto after the G16-G19
+    // capture, replacing the G20 rounds this round; member
+    // storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG21Receipt[352] {},dsiG21Staging[352] {};
+    uint64_t dsiG21Context[320] {};
+    volatile uint32_t dsiG21Done {},dsiG21Valid {};
     // Read-only WM dual-plan/CDCLK evaluation before the accepted
     // veto poisons state. Result cannot change the veto.
     void dsiGateCapturePreVetoWM(IOService *that);
@@ -274,6 +282,10 @@ private:
     // owner, released around trigger/arm exactly as
     // adlnWMEnable). Result cannot change the veto.
     void dsiGateG20Writeback(IOService *that);
+    // G21 WM program/latch/restore; own lock acquisition,
+    // permit windows around adlnWMEnable and the restore arm.
+    // Result cannot change the veto.
+    void dsiGateG21WMProgram(IOService *that);
     void flushDSIGateReceipt();
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
                     uint32_t ownershipAdd=0);

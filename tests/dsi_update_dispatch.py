@@ -55,7 +55,12 @@ struct {uint32_t clientMode=0x10000;uintptr_t changingThread=0;bool presentation
 void *current_thread(){return reinterpret_cast<void *>(1);}
 struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
  uint32_t allowedReg=0,allowedValue=0;volatile uint32_t armPermit=0;
- uint32_t armPermitConsumed=0,permitRejectMask=0,nativeBypassed=0;}g20Window;
+ uint32_t armPermitConsumed=0,permitRejectMask=0,nativeBypassed=0;
+ volatile uint32_t tolerateWatermarkFault=0;}g20Window;
+namespace Display13WM {namespace Writeback {
+ enum class WindowAction {Pass,Allow,Block,BlockPcode};
+ inline bool armPermitFaultSound(bool m,bool c,bool b,bool d,
+ bool w,bool t){return !m && !c && !b && !d && (t || !w);}}}
 const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode){
  static XELP::DSI::AppleAdapter::Timing t;
  return XELP::DSI::AppleAdapter::acceptsMode(mode,dsiFixedMode.clientMode)?&t:nullptr;

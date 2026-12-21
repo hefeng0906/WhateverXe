@@ -779,6 +779,87 @@ inline WindowAction windowAction(bool active,
     if(pcodeShape(reg,value))return WindowAction::BlockPcode;
     return WindowAction::Block;
 }
+// 61b/G21: the program/restore windows generalize the single
+// allowed write to an exact allowed-write list (<=12 entries:
+// IPC + WM 9 + trigger, or WM 9 + IPC + trigger). Each entry
+// is claimed at most once by exact {reg,value} match; a second
+// identical write needs its own list entry. The G20 single
+// trigger is the count==1 special case, behavior unchanged.
+// PCODE-shaped writes stay intercepted/classified as in 60d.
+constexpr unsigned WindowListMax=12;
+struct AllowedWrite {uint32_t reg {},value {};};
+// Index of the first unclaimed exact match, or -1. claimedMask
+// bit i marks entry i already claimed (adapter claims by CAS
+// per entry; this pure form is the testable contract).
+inline int windowClaimIndex(const AllowedWrite *list,
+        unsigned count,uint32_t claimedMask,
+        uint32_t reg,uint32_t value) {
+    if(!list || count>WindowListMax)return -1;
+    for(unsigned i=0;i<count;++i)
+        if(!(claimedMask&(1U<<i)) && list[i].reg==reg &&
+           list[i].value==value)return static_cast<int>(i);
+    return -1;
+}
+inline WindowAction windowActionList(bool active,
+        uint32_t reg,uint32_t value,const AllowedWrite *list,
+        unsigned count,uint32_t claimedMask) {
+    if(!active)return WindowAction::Pass;
+    if(windowClaimIndex(list,count,claimedMask,reg,value)>=0)
+        return WindowAction::Allow;
+    if(pcodeShape(reg,value))return WindowAction::BlockPcode;
+    return WindowAction::Block;
+}
+// 61b secondary snapshot: the dormant chains the restore diff
+// must also prove untouched (Kimi full-set criterion). Pipe0
+// planes 2..5 (ctl, DDB, WM 9 in program order) plus pipes
+// B/C primary/cursor/WM/linetime/plane ctls. Frame counters
+// are excluded (they legitimately advance); unpowered B/C
+// banks are recorded as 0 by the caller and never read.
+constexpr unsigned SecondaryCount=84;
+inline uint32_t secondaryRegister(unsigned index) {
+    const uint32_t wmOffs[9]={0,4,8,0xC,0x10,0x14,0x28,0x18,0x1C};
+    if(index<44) { // pipe0 planes 2..5, 11 each
+        const uint32_t ctl=0x70180+0x100*(1+index/11);
+        const unsigned slot=index%11;
+        if(slot==0)return ctl;
+        if(slot==1)return ctl+0xFC;
+        return ctl+0xC0+wmOffs[slot-2];
+    }
+    const unsigned rest=index-44; // pipes B/C, 20 each
+    const unsigned pipe=1+rest/20,slot=rest%20;
+    const uint32_t bank=0x1000*pipe;
+    if(slot==0)return 0x70008+bank;
+    if(slot==1)return 0x70180+bank;
+    if(slot==2)return 0x70080+bank;
+    if(slot==3)return 0x7027C+bank;
+    if(slot==4)return 0x7017C+bank;
+    if(slot<14)return hardwareWMRegister(slot-5,pipe);
+    if(slot==14)return 0x45270+4*pipe;
+    return 0x70180+bank+0x100*(slot-14);
+}
+struct SecondarySnapshot {
+    uint32_t v[SecondaryCount] {};
+};
+// Two-word diff mask (84 entries); no exemptions: every
+// secondary register must return to its T0 value.
+inline void secondaryDiffMask(const SecondarySnapshot &a,
+        const SecondarySnapshot &b,uint64_t mask[2]) {
+    mask[0]=mask[1]=0;
+    for(unsigned i=0;i<SecondaryCount;++i)
+        if(a.v[i]!=b.v[i])mask[i/64]|=1ULL<<(i%64);
+}
+// 61b restore-arm permit tolerance: the restore arm must run
+// even when this experiment's own latch failure latched
+// watermarkFaulted (otherwise the trigger queue is stranded
+// exactly when restore is most needed). Every other fault
+// still refuses. Pure form of the wrap's sound subset.
+inline bool armPermitFaultSound(bool memoryFaulted,
+        bool clockFaulted,bool bridgeFaulted,bool dbufFaulted,
+        bool watermarkFaulted,bool tolerateWatermark) {
+    return !memoryFaulted && !clockFaulted && !bridgeFaulted &&
+        !dbufFaulted &&
+        (!watermarkFaulted || tolerateWatermark);
+}
 // T0 hard conditions, evaluated before any write. Every bit is
 // required; a missing bit stops the experiment with zero
 // writes and the veto proceeds unchanged.

@@ -729,5 +729,119 @@ constexpr unsigned G20RoundWords=56;
 constexpr unsigned G20RoundBase=140;
 static_assert(G20RoundBase+3*G20RoundWords<=G20Words,
     "G20 receipt layout overflow");
+// G21/stage61b WM program + donor latch + restore
+// (WEXDSIG21WMProgramReceipt, 352x uint64). Pre-veto, L2 cap
+// unchanged: the canonical plan is programmed as a full
+// 9-register set through adlnWMEnable inside one interception
+// window (allowed list IPC?+WM9+trigger, PCODE intercepted),
+// armed once under the single-use permit so the donor latch
+// verifies for real, observed ~1.1s, then restored (inherited
+// 9 + IPC + trigger, second permit arm tolerating this
+// experiment's own watermarkFaulted) with a full primary +
+// secondary snapshot diff. G20 rounds do not run this round;
+// its receipt is absent. Layout (decoder decode_diag_g21.py):
+//   [0]=1 version
+//   [1]=verdict | reason<<8 | effective<<16 | configured<<24 |
+//       programAttempted<<32 | restoreAttempted<<40
+//   [2]=T0 mask (G21T0Check bits)  [3]=firstMissing |
+//       identity bitmap<<32
+//   [4..7]=ledger baseline A/B, final A/B
+//   [8]=queueT0 | fbByte<<32 | controllerIPC<<40 |
+//       wm0Only<<48 | fastPathCovered<<56 (0, as G20)
+//   [9]=surface | IPC original<<32
+//   [10]=wells | poweredMask<<32
+//   [11]=underruns before  [12]=underruns final
+//   [13]=fault bitmap before | after program<<32
+//   [14]=fault bitmap final
+//   [15]=binding status/pipe/ddi/plane/slot (as G16 [3])
+//   [16..20]=inherited WM 9 packed pairs (program order)
+//   [21..25]=canonical expected WM 9 packed pairs
+//   [26]=plan status | width<<32  [27]=height | htotal<<32
+//   [28]=pixelHz  [29]=allocation | planeCtl<<32
+//   [30]=program status | writes<<8 | readbacks<<16 |
+//       queued<<24 | queueAfter<<32
+//   [31]=program lastReg | expected<<32
+//   [32]=program observed | surface<<32
+//   [33]=latch status | check<<8 | clockDonor<<16 |
+//       clockInherited<<24 | clockPass<<32
+//   [34]=latch frameBefore | frameAfter<<32
+//   [35]=latch waitUs | budgetUs<<32
+//   [36]=latch lastReg | expected<<32
+//   [37]=latch observed | pipeControl<<32
+//   [38]=latch planeControl | cursorControl<<32
+//   [39]=latch clockHz
+//   [40]=observe frameDelta | underrunDelta<<32
+//   [41]=observe waitUs | PipeIIR before<<32
+//   [42]=observe PipeIIR after | frameAfter<<32
+//   [43]=program window allowed | blocked<<32
+//   [44]=program PCODE blocked | dataCount<<32
+//   [45..48]=program PCODE DATA values (8 packed)
+//   [49]=restore window allowed | blocked<<32
+//   [50]=restore PCODE blocked | dataCount<<32
+//   [51..54]=restore PCODE DATA values
+//   [55]=program ledger delta A | B<<32
+//   [56]=restore ledger delta A | B<<32
+//   [57]=program permits: programIssued | programConsumed<<8 |
+//       armIssued<<16 | armConsumed<<24 | rejectMask<<32
+//   [58]=restore permits (same packing; program fields 0)
+//   [59]=queue before program | after program<<32
+//   [60]=queue before restore | after restore<<32
+//   [61]=primary diff after program vs T0
+//   [62]=primary diff after restore vs T0
+//   [63..64]=secondary diff after program (84-bit mask)
+//   [65..66]=secondary diff after restore
+//   [67]=retire precheck: wanted | consumers<<8 |
+//       unretired<<16 | initialRequests<<24 | owned<<32 |
+//       requested<<40 | dbufPowered<<48
+//   [68]=slice Request bits before | after<<32
+//   [69]=plane pending DDB original | tracked raw<<32
+//   [70]=wmPending before | afterProgram<<8 | final<<16 |
+//       wmProgramming<<24 | wmCommitting<<32
+//   [71]=watermarkClockHz after program
+//   [72]=watermarkClockHz final
+//   [73]=T0 sub-diagnostic bits (as G20 [308] + G21 bits)
+//   [74]=T0 attempt masks  [75]=T0 attempts
+//   [76]=restore readback mask (WM9+IPC bits)
+//   [77]=program window list count | restore count<<32
+//   [78]=observe IRQ vblank delta (UINT64_MAX unavailable)
+//   [79]=reserved
+//   [80..106]=T0 primary snapshot (54 regs packed pairs)
+//   [107..133]=after-program primary snapshot
+//   [134..160]=after-restore primary snapshot
+//   [161..202]=T0 secondary snapshot (84 packed pairs)
+//   [203..244]=after-program secondary snapshot
+//   [245..286]=after-restore secondary snapshot
+//   [287..318]=program window records 16x {reg|value<<32,
+//       callerOffset|blocked<<32} (blocked 0 allow,1 block,
+//       2 PCODE-intercepted)
+//   [319..350]=restore window records (same)
+//   [351]=reserved
+enum G21Verdict : uint32_t {
+    G21NotRun=0,G21IdentityFailed=1,G21T0Failed=2,
+    G21ProgramFailedRestored=3,G21ProgramFailedRestoreFailed=4,
+    G21ObserveFailedRestored=5,G21ObserveFailedRestoreFailed=6,
+    G21RestoreFailed=7,G21Complete=8
+};
+enum G21Reason : uint32_t {
+    G21None=0,G21NotDualL2=1,G21Controller=2,G21Framebuffer=3,
+    G21BoundPipe=4,G21SinglePath=5,G21Binding=6,G21StrictTarget=7,
+    G21LockObject=8,G21T0=9,G21Program=10,G21Latch=11,
+    G21Observe=12,G21Restore=13,G21Window=14
+};
+// T0 bits 0..15 mirror Display13WM::Writeback::T0Check;
+// 16..23 are the 61b additions. All evaluated, none hidden.
+enum G21T0Check : uint32_t {
+    G21T0PlanInputs=1U<<16,G21T0RetireZeroWrite=1U<<17,
+    G21T0Secondary=1U<<18,G21T0PlaneObject=1U<<19,
+    G21T0Latency=1U<<20,G21T0Allocation=1U<<21,
+    G21T0Canonical=1U<<22,G21T0LatchInputs=1U<<23
+};
+constexpr uint32_t G21T0RequiredMask=(1U<<24)-1;
+constexpr unsigned G21Words=352;
+constexpr unsigned G21SnapshotBase=80;
+constexpr unsigned G21SecondaryBase=161;
+constexpr unsigned G21WindowBase=287;
+static_assert(G21WindowBase+64<=G21Words,
+    "G21 receipt layout overflow");
 } } }
 #endif

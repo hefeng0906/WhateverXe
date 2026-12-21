@@ -318,5 +318,13 @@ int main() {
     assert(G20RoundBase==140);
     assert(G20RoundBase+3*G20RoundWords<=G20Words);
     assert(G20Complete==7 && G20T0Failed==2);
+    // G21/stage61b receipt layout fits 352 with snapshots and
+    // both window record blocks.
+    assert(G21Words==352);
+    assert(G21SnapshotBase==80 && G21SecondaryBase==161);
+    assert(G21WindowBase==287);
+    assert(G21WindowBase+64<=G21Words);
+    assert(G21Complete==8 && G21T0Failed==2);
+    assert(G21T0RequiredMask==(1U<<24)-1);
     return 0;
 }
