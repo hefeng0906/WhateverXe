@@ -258,6 +258,12 @@ struct Snapshot {
     // (4060). 0 = register total must equal plan htotal (all legacy
     // callers). Nonzero also requires register active == plan width/2.
     uint32_t registerHtotal {};
+    // 61a inherited-clock inputs for the true latch/backing
+    // paths: firmware CDCLK snapshot (nativeHz units, 0 =
+    // unavailable) and pipe underruns since boot (UINT64_MAX =
+    // unavailable). Defaults keep legacy callers donor-only.
+    uint64_t firmwareNativeHz {};
+    uint64_t underruns {UINT64_MAX};
 };
 // FlushTriggerPackets writes these native packets in append order. A flip
 // queued after WM enable may supersede the surface sampled at enable time.
@@ -344,8 +350,8 @@ inline DualEvaluation evaluateDual(uint32_t width,uint32_t height,
     }
     return r;
 }
-// G19 inherited-clock ClockFits (adopt-preserve only, dry-run
-// verdict; the donor clockFits() above is unchanged). Firmware
+// G19 inherited-clock ClockFits (adopt-preserve; donor
+// clockFits() above is unchanged). Firmware
 // already scans this panel at the inherited CDCLK, and the donor
 // pixelHz<=CDCLK rule is a voltage-margin rule on this platform
 // class (2 pixels per pipe clock), not a functional floor. When
@@ -365,6 +371,31 @@ inline InheritedClock inheritedClockFits(bool donorFits,bool fitsValid,
     r.inherited=fitsValid && currentNativeHz && firmwareNativeHz &&
         currentNativeHz==firmwareNativeHz && !underruns;
     r.pass=donorFits || r.inherited;
+    return r;
+}
+// 61a: inherited criterion transplanted into the true latch
+// and backing-switch paths. Only the bandwidth comparison
+// (pixelHz<=nativeHz/2) may pass by inheritance; every
+// structural clockFits condition (Complete plans, linetime
+// identity, cursor completeness) still applies, so a wrong
+// plan can never ride the inherited clock. donorFits keeps
+// the verbatim donor result for receipts: a pass by
+// inheritance never claims the donor formula was validated.
+inline InheritedClock evaluateClockFits(const Snapshot &s,
+        uint64_t nativeHz) {
+    InheritedClock r;
+    r.donorFits=clockFits(s,nativeHz);
+    const bool structural=s.primary &&
+        s.primary->status==Status::Complete && nativeHz &&
+        s.primary->pixelHz && s.pipePixelHz && s.pipeLineTime &&
+        s.pipeLineTime==pipeLineTime(s.primary->htotal,
+            s.pipePixelHz) &&
+        (!s.cursorActive || (s.cursor &&
+            s.cursor->status==Status::Complete &&
+            s.cursor->pixelHz));
+    r.inherited=structural && s.firmwareNativeHz &&
+        nativeHz==s.firmwareNativeHz && !s.underruns;
+    r.pass=r.donorFits || r.inherited;
     return r;
 }
 // G17 read-only hardware WM comparison. Observed order mirrors
@@ -461,6 +492,11 @@ struct Latch {
     LatchCheck check {LatchCheck::None};
     uint32_t pipeControl {},planeControl {},cursorControl {},checkRegister {},checkValue {};
     uint64_t clockHz {};
+    // 61a clock criterion receipt: donor formula result,
+    // inheritance applied, overall pass (see
+    // evaluateClockFits). Filled before any early return
+    // that the criterion gates.
+    bool clockDonorFits {},clockInherited {},clockFitsPass {};
 };
 template<class IO> bool compare(IO &io,Latch &r,uint32_t reg,uint32_t expected) {
     if(!io.readable(reg)) {r.status=Status::Unavailable;return false;}
@@ -487,8 +523,12 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     if(s.pipeIndex>=3 || !s.transcoders.valid()) {r.status=Status::Input;return r;}
     const uint32_t bank=s.pipeIndex*0x1000;
     const auto timing=s.transcoders.timing(s.pipeIndex);
+    const auto clock=evaluateClockFits(s,s.nativeClockHz);
+    r.clockDonorFits=clock.donorFits;
+    r.clockInherited=clock.inherited;
+    r.clockFitsPass=clock.pass;
     if(!s.primary || s.primary->status!=Status::Complete || !s.primary->normal[0].enable ||
-       !s.primary->sagv.enable || !clockFits(s,s.nativeClockHz) || !s.pipeLineTime || s.pipeLineTime>511 ||
+       !s.primary->sagv.enable || !clock.pass || !s.pipeLineTime || s.pipeLineTime>511 ||
        (s.cursorActive && (!s.cursor || s.cursor->status!=Status::Complete || !s.cursor->sagv.enable)))return r;
     const uint32_t required[] {0x45404,0x70008+bank,0x70180+bank,0x70080+bank,0x70190+bank,timing,timing+0xC,0x70040+bank};
     for(auto reg:required)

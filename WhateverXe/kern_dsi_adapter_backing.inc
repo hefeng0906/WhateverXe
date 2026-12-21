@@ -245,7 +245,9 @@ bool XE::switchDSINativeSurface() {
     auto fb=o.framebuffer;
     if(!fb || !o.initialized || !o.allocating || !o.allocated || o.armed || !o.record || !c.lock ||
        o.thread!=reinterpret_cast<uintptr_t>(current_thread()) || dsiSession.state!=SessionState::Unbound)return false;
-    uint64_t receipt[18] {2,1};
+    // 61a: v3 adds [18]=clock donor|inherited<<1|pass<<2 and
+    // [19]=firmware snapshot nativeHz (0 if inheritance N/A).
+    uint64_t receipt[20] {3,1};
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISurface",receipt,sizeof(receipt));
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);
     IOLockLock(c.lock);
@@ -298,9 +300,22 @@ bool XE::switchDSINativeSurface() {
             Display13DBUF::valid(range)?range.end-range.start:0,c.latency,
             (ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),true,dsiProfile.mode.height);
         const auto hz=io.nativeClockHz();const auto pixel=uint64_t(dsiProfile.mode.clockKHz)*1000;
+        // 61a inherited-clock inputs (dual-link pipe0 only,
+        // same rule as adlnVerifyWMLatch): firmware snapshot
+        // applies only while current CDCLK still equals it;
+        // underruns under the IRQ lock, unavailable revokes.
+        uint64_t firmwareNativeHz=0,underruns=UINT64_MAX;
+        if(dsiProfile.transport==1 && (dsiG15Trace[79]&2ULL) &&
+                dsiG15Trace[53]==hz)
+            firmwareNativeHz=hz;
+        if(irq.lock) {
+            const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+            underruns=irq.state.underruns[0];
+            IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+        }
         const Display13WM::Snapshot snapshot{&wm,nullptr,ddb,cursorDDB,static_cast<uint32_t>(o.proof.gpu),0,ipc,hz,false,false,
             Display13WM::pipeLineTime(dsiProfile.wmHtotal(),pixel),pixel,0,c.transcoders,
-            dsiProfile.transport==1 ? 1440U : 0U};
+            dsiProfile.transport==1 ? 1440U : 0U,firmwareNativeHz,underruns};
         Surface::Plane current{dsiBoot.control,io.read(0x701CC),dsiBoot.stride,dsiBoot.size,dsiBoot.surface,0,0};
         auto next=current;next.size=((uint32_t(dsiProfile.mode.height)-1)<<16)|(dsiProfile.mode.width-1);
         next.control=Display13WM::arbitrationControl((current.control&~(7U<<10))|(4U<<10));
@@ -315,12 +330,16 @@ bool XE::switchDSINativeSurface() {
             if(!o.armed)dsiSession={};
         }
         receipt[3]=ddb;receipt[4]=cursorDDB;receipt[5]=hz;receipt[6]=wm.allocation;
+        receipt[19]=firmwareNativeHz;
         receipt[7]=next.control;receipt[8]=next.stride;receipt[9]=next.surface;
     }
     receipt[10]=static_cast<uint32_t>(result.status);receipt[11]=result.writes;
     receipt[12]=static_cast<uint32_t>(result.wm.status);receipt[13]=static_cast<uint32_t>(result.latch.status);
     receipt[14]=static_cast<uint32_t>(dsiSession.state);receipt[15]=o.armed;
     receipt[16]=result.latch.frameBefore;receipt[17]=result.latch.frameAfter;
+    receipt[18]=uint64_t(result.clockDonorFits)|
+        (uint64_t(result.clockInherited)<<1)|
+        (uint64_t(result.clockFitsPass)<<2);
     // Surface::change already proves frame progress, the live surface and
     // source/owner stability before completing the session transaction.
     const bool switched=result.status==Surface::Status::Complete;

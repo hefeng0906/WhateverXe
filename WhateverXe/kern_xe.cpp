@@ -11463,13 +11463,35 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
+	// 61a inherited-clock inputs, dual-link pipe0 only: the
+	// firmware CDCLK snapshot (G15 trace slot0, captured after
+	// allocate; no clock write admitted before it) applies
+	// only while the current clock still equals it, and pipe
+	// underruns since boot are read under the IRQ lock.
+	// Unavailable stays 0/UINT64_MAX and inheritance does not
+	// apply; a target clock different from the snapshot also
+	// cannot inherit (evaluateClockFits compares targetHz).
+	uint64_t firmwareNativeHz=0,underruns=UINT64_MAX;
+	if(dualWM && pipe==0 && callbackXE &&
+			(callbackXE->dsiG15Trace[79]&2ULL) &&
+			callbackXE->dsiG15Trace[53]==nativeHz)
+		firmwareNativeHz=nativeHz;
+	if(display13FBIRQ.lock) {
+		const auto saved=IOSimpleLockLockDisableInterrupt(display13FBIRQ.lock);
+		underruns=display13FBIRQ.state.underruns[pipe];
+		IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,saved);
+	}
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
 		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders,
-		dualWM ? 1440U : 0U
+		dualWM ? 1440U : 0U,firmwareNativeHz,underruns
 	};
-	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
+	const auto clock=Display13WM::evaluateClockFits(expected,targetHz);
+	result.clockDonorFits=clock.donorFits;
+	result.clockInherited=clock.inherited;
+	result.clockFitsPass=clock.pass;
+	if(!clock.pass) {result.status=Display13WM::Status::Input;return result;}
 	return Display13WM::latch(io,expected);
 }
 

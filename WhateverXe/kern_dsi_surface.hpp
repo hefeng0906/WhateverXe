@@ -16,6 +16,8 @@ enum class Status : uint32_t {Input,Source,Watermark,Plane,Completion,Complete};
 struct Result {
     Status status {Status::Input};uint32_t writes {};Ticket ticket;
     Display13WM::Program wm;Display13WM::Latch latch;
+    // 61a clock criterion receipt (donor/inherited/pass).
+    bool clockDonorFits {},clockInherited {},clockFitsPass {};
 };
 // Plane register layout verified against i915
 // skl_universal_plane_regs.h (skl+ universal, unchanged on
@@ -79,6 +81,15 @@ template<class IO> Result change(IO &io,Session &session,const Readout &link,con
                                 const Plane &current,const Plane &next,const Backing &backing,
                                 const Display13WM::Snapshot &wm,bool clippedBoot=false) {
     Result r;
+    // 61a: backing-switch fits may pass by inherited clock;
+    // structural conditions inside evaluateClockFits still
+    // apply. Recorded before the gate so a rejection receipt
+    // shows which criterion decided.
+    const auto clock=Display13WM::evaluateClockFits(wm,
+        wm.nativeClockHz);
+    r.clockDonorFits=clock.donorFits;
+    r.clockInherited=clock.inherited;
+    r.clockFitsPass=clock.pass;
     if(!io.ready() || !link.matches(profile) || !session.identity.same(link.identity) ||
        !shape(current,profile,clippedBoot) || !target(next,profile,backing) || next.surface==current.surface ||
        ((next.control^current.control)&~((7U<<28)|(7U<<10))) ||
@@ -88,7 +99,7 @@ template<class IO> Result change(IO &io,Session &session,const Readout &link,con
        wm.primary->htotal!=profile.wmHtotal() ||
        wm.primary->pixelHz!=uint64_t(profile.mode.clockKHz)*1000 || wm.pipePixelHz!=wm.primary->pixelHz ||
        wm.primary->yTiled!=(((next.control>>10)&7)==4) || wm.primarySurface!=next.surface ||
-       wm.nativeClockHz!=io.nativeClockHz() || !Display13WM::clockFits(wm,wm.nativeClockHz))return r;
+       wm.nativeClockHz!=io.nativeClockHz() || !clock.pass)return r;
     const auto ddb=Display13DBUF::decode(wm.primaryDDB);
     if(!Display13DBUF::valid(ddb) || Display13DBUF::encoded(ddb)!=wm.primaryDDB ||
        ddb.end-ddb.start!=wm.primary->allocation)return r;

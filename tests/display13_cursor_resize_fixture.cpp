@@ -94,6 +94,7 @@ struct XE {
  template<class T> bool dsiGateHeartbeat(T*){return true;}
 
  bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};
+ uint64_t dsiG15Trace[80]{}; // 61a firmware CDCLK snapshot stub
  struct {unsigned dsi{};operator unsigned()const{return dsi;}}adlnOutputWiring;
  struct {unsigned transport{};struct{unsigned clockKHz{};}mode;
   unsigned wmHtotal()const{return transport==1?4060U:0U;}
@@ -108,6 +109,12 @@ struct XE {
  static bool dsiSharedWriterStopped(void*,unsigned){return false;}
  static void adlnWMSetup(OSObject*,OSObject*,bool);
 }state,*callbackXE=&state;
+// 61a underrun source stub: no lock, underruns unavailable.
+struct IOSimpleLock;
+static int IOSimpleLockLockDisableInterrupt(IOSimpleLock*){return 0;}
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock*,int){}
+static struct {IOSimpleLock *lock{};struct{uint64_t underruns[3]{};}state;}
+    display13FBIRQ;
 static bool expectCursor=true;
 uint64_t adjust(void*,void*,void*,bool cursor,void*){
  assert(cursor==expectCursor);

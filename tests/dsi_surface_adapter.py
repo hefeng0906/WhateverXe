@@ -61,7 +61,7 @@ uint32_t logical(IOService*){assert(!gpuDepth && locks==std::vector<unsigned>{1}
 void initial(IOService *fb,uint32_t arg){assert(!gpuDepth && locks==std::vector<unsigned>{1} && !arg);++cpuInitial;
  put(fb,0x4000,0U);put(fb,0x4008,UINT32_MAX);put(fb,0x400C,UINT32_MAX);put(fb,0x4200,1U);}
 void caps(IOService *fb){assert(!gpuDepth && locks==std::vector<unsigned>{1});++cpuCaps;put(fb,0x402C,1U);}
-uint64_t receipt[18]{};
+uint64_t receipt[20]{};
 struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
  void setProperty(const char *name,const void *p,unsigned n){if(!strcmp(name,"WEXDSISurface")){assert(n==sizeof(receipt));memcpy(receipt,p,n);}else assert(n==96);}};
 bool dsiGateStrictTarget(IOService*,OSObject*){return true;}
@@ -91,6 +91,7 @@ struct XE {
  bool dsiNativeWriterHooksReady=true,dsiResourcesReady=true,dsiCacheHooksReady=true,dsiBackingHooksReady=true;
  bool dsiStopAttempted=false,dsiIRQParked=false,dsiDDIReleased=false;
  Profile dsiProfile;Boot dsiBoot;Quiesce::Result dsiStop;Clock::Result dsiClockStop;Session dsiSession;Session::Cleanup dsiCleanup;
+ uint64_t dsiG15Trace[80]{}; // 61a firmware CDCLK snapshot stub (zero = no inheritance)
  bool discardDSINativeBacking(IOService *fb){assert(locks==std::vector<unsigned>{1} && !gpuDepth && !dsiPendingBacking.armed && dsiPendingTarget(fb));
   ++discards;if(failDiscard)return false;dsiPendingBacking={};return true;}
  uintptr_t dsiComputeGeometry=reinterpret_cast<uintptr_t>(compute),orgAlderLakeNScanoutFree=reinterpret_cast<uintptr_t>(freeSlot);
@@ -147,8 +148,9 @@ code=prelude+functions+'\n'+case+r'''
 int main(){
  {Case c;dsiPendingBacking.initialized=false;const auto before=c.map.bar;assert(!c.run());
   assert(c.map.bar==before && !dsiPendingBacking.armed);}
- {Case c;assert(c.run());assert(receipt[0]==2 && receipt[10]==unsigned(Surface::Status::Complete) && receipt[11]==17);
+ {Case c;assert(c.run());assert(receipt[0]==3 && receipt[10]==unsigned(Surface::Status::Complete) && receipt[11]==17);
   assert(receipt[17]>receipt[16]);
+  assert((receipt[18]&4) && !receipt[19]); // 61a clock pass, no firmware snapshot in stub
   assert(c.map.reg(0x7019C)==c.record.gpu && c.map.reg(0x701AC)==c.record.gpu && c.map.reg(0x70188)==34);
   assert(c.xe.dsiSession.state==SessionState::Streaming && dsiPendingBacking.armed && c.xe.dsiArmedBackingOwned(&c.fb,&c.path));
   assert(!c.retire() && !discards);c.stopped();assert(c.retire() && discards==1 && !dsiPendingTarget(&c.fb));

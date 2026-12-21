@@ -441,6 +441,28 @@ int main() {
     dualSnap.transcoders.dsi0Pipe=0;dualSnap.registerHtotal=1440;
     assert(clockFits(dualSnap,795100000) && clockFits(dualSnap,960000000));
     assert(!clockFits(dualSnap,614400000)); // CDCLK 307.2MHz档不够
+    // 61a evaluateClockFits: legacy defaults never inherit;
+    // firmware snapshot + zero underruns passes by
+    // inheritance at 307.2MHz while donorFits stays false;
+    // underrun, clock change and structural (linetime)
+    // failure each revoke it.
+    assert(!evaluateClockFits(dualSnap,614400000).pass);
+    auto inheritSnap=dualSnap;
+    inheritSnap.firmwareNativeHz=614400000;
+    inheritSnap.underruns=0;
+    const auto inheritedEval=evaluateClockFits(inheritSnap,
+        614400000);
+    assert(!inheritedEval.donorFits && inheritedEval.inherited &&
+           inheritedEval.pass);
+    inheritSnap.underruns=1;
+    assert(!evaluateClockFits(inheritSnap,614400000).pass);
+    inheritSnap.underruns=0;
+    assert(!evaluateClockFits(inheritSnap,1113600000).inherited);
+    inheritSnap.pipeLineTime=58;
+    assert(!evaluateClockFits(inheritSnap,614400000).pass);
+    inheritSnap.pipeLineTime=82;
+    const auto donorEval=evaluateClockFits(inheritSnap,960000000);
+    assert(donorEval.donorFits && donorEval.pass);
     const auto dualProof=latch(dualIO,dualSnap);
     assert(dualProof.status==Status::Complete && dualProof.budgetUs==52045);
     auto legacySnap=dualSnap;legacySnap.registerHtotal=0;
