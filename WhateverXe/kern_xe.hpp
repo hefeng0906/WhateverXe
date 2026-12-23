@@ -332,7 +332,7 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 112 words; v5 stage64g):
+    // G64 receipt (WEXDSIG64Receipt, 120 words; v6 stage64h):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
@@ -374,6 +374,11 @@ private:
     // [109]=AGDC callback last event|result<<32
     // [110]=RegisterAGDCCallback calls|last result<<32
     // [111]=service sample count.
+    // Stage64h overlay (record-only phase pinning; 64g photo
+    // was the s=9 first pair, fb/agdc=0 could be not-yet):
+    // [112..117]=first-seen ms (publisher 1s sample, 0=never):
+    // fb, fbActive, agdc, agdcActive, boot, bootActive
+    // [118]=first setAttribute ms [119]=phase pair printed.
     // Entry ids: 0 newUserClient 1 getApertureRange
     // 2 getPixelInformation 3 getAttributeForConnection
     // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
@@ -384,7 +389,7 @@ private:
     // Member storage; flushDSIGateReceipt publishes, SYSLOG
     // lines at parse/release carry the same facts to the
     // OpenCore file log (receipt persistence before 64).
-    uint64_t dsiG64Receipt[112] {},dsiG64Staging[112] {};
+    uint64_t dsiG64Receipt[120] {},dsiG64Staging[120] {};
     volatile uint32_t dsiG64Valid {};
     volatile uint32_t dsiG64PcodeStage {};
     volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
@@ -401,7 +406,9 @@ private:
         dsiG64SetAttrFirst {},dsiG64SetAttrLast {},
         dsiG64SetAttrLastResult {},dsiG64SetAttrLastMs {},
         dsiG64AgdcCbCalls {},dsiG64AgdcCbLast {},
-        dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {};
+        dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {},
+        dsiG64SvcFirstMs[6] {},dsiG64SetAttrFirstMs {},
+        dsiG64PhasePrinted {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
