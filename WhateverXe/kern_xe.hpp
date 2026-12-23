@@ -332,7 +332,7 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 120 words; v6 stage64h):
+    // G64 receipt (WEXDSIG64Receipt, 128 words; v7 stage64i):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
@@ -379,6 +379,20 @@ private:
     // [112..117]=first-seen ms (publisher 1s sample, 0=never):
     // fb, fbActive, agdc, agdcActive, boot, bootActive
     // [118]=first setAttribute ms [119]=phase pair printed.
+    // Stage64i overlay (guarded FB publication fix): native
+    // controller start succeeded (started in conditions) yet
+    // no FB/AGDC service-plane child ever appeared (64h first
+    // all zero past setAttribute 40.2s); WEX never called
+    // attach/registerService. One-shot, >=15s after started
+    // first-seen, gate4 only: for each controller FB slot
+    // (0xD60+i) validated by class size + owner field 0x1D0,
+    // if not in service plane and provider is null attach to
+    // controller, then registerService. Never detach, never
+    // re-parent a FB that already has another provider.
+    // [120]=attach word: per-FB byte (present|provCode<<1|
+    // attachOk<<4|registerCalled<<5|inPlaneAfter<<6;
+    // provCode 0 null 1 controller 2 PCI provider 3 other)
+    // |attempted<<24 [121]=attach attempt ms [122..127]=0.
     // Entry ids: 0 newUserClient 1 getApertureRange
     // 2 getPixelInformation 3 getAttributeForConnection
     // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
@@ -389,7 +403,7 @@ private:
     // Member storage; flushDSIGateReceipt publishes, SYSLOG
     // lines at parse/release carry the same facts to the
     // OpenCore file log (receipt persistence before 64).
-    uint64_t dsiG64Receipt[120] {},dsiG64Staging[120] {};
+    uint64_t dsiG64Receipt[128] {},dsiG64Staging[128] {};
     volatile uint32_t dsiG64Valid {};
     volatile uint32_t dsiG64PcodeStage {};
     volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
@@ -408,7 +422,8 @@ private:
         dsiG64AgdcCbCalls {},dsiG64AgdcCbLast {},
         dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {},
         dsiG64SvcFirstMs[6] {},dsiG64SetAttrFirstMs {},
-        dsiG64PhasePrinted {};
+        dsiG64PhasePrinted {},dsiG64AttachWord {},
+        dsiG64AttachMs {},dsiG64AttachDone {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -474,6 +489,7 @@ private:
     void dsiG64AgdcRecord(bool isRegister,uint32_t event,
         uint32_t result);
     void dsiG64SampleServices();
+    void dsiG64PublishFB();
     struct G64EntryGuard {
         XE *xe;uint32_t id;
         G64EntryGuard(XE *x,uint32_t i):xe(x),id(i) {
