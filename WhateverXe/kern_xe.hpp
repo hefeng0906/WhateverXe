@@ -332,8 +332,8 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 112 words; v4 stage64e):
-    // [0]=4 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // G64 receipt (WEXDSIG64Receipt, 112 words; v5 stage64g):
+    // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
     // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
@@ -358,7 +358,22 @@ private:
     // [96]=client first ms [97]=client last ms
     // [98]=startedController first-seen ms (publisher sample)
     // [99]=registered 0x1BF8 first-seen ms [100]=started now
-    // [101]=registered now [102..111]=reserved.
+    // [101]=registered now.
+    // Stage64g overlay (record-only service publication):
+    // [102]=controller children: total|fb<<8|fbActive<<16|
+    // agdc<<24|agdcActive<<32|other<<40|ctlInactive<<48|
+    // ctlHasProvider<<56 (service plane, publisher sample)
+    // [103]=provider children: total|fb<<8|agdc<<16|boot<<24|
+    // bootActive<<32|fb0Inactive<<40|fb0InPlane<<48|
+    // agdcInPlane<<56
+    // [104]=last setAttribute attr|value32<<32
+    // [105]=last setAttribute result|src<<32 (0=DSI 1=TGL)
+    // [106]=last setAttribute ms
+    // [107]=first setAttribute attr|value32<<32
+    // [108]=AGDC callback calls (incl. refused)
+    // [109]=AGDC callback last event|result<<32
+    // [110]=RegisterAGDCCallback calls|last result<<32
+    // [111]=service sample count.
     // Entry ids: 0 newUserClient 1 getApertureRange
     // 2 getPixelInformation 3 getAttributeForConnection
     // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
@@ -381,7 +396,12 @@ private:
         dsiG64Publisher {},dsiG64AccelEver {},dsiG64AccelFirstMs {},
         dsiG64LastEntry {},dsiG64ClientCalls {},dsiG64ClientLast {},
         dsiG64ClientFirstMs {},dsiG64ClientLastMs {},
-        dsiG64StartedFirstMs {},dsiG64RegisteredFirstMs {};
+        dsiG64StartedFirstMs {},dsiG64RegisteredFirstMs {},
+        dsiG64SvcCtl {},dsiG64SvcProvider {},dsiG64SvcSamples {},
+        dsiG64SetAttrFirst {},dsiG64SetAttrLast {},
+        dsiG64SetAttrLastResult {},dsiG64SetAttrLastMs {},
+        dsiG64AgdcCbCalls {},dsiG64AgdcCbLast {},
+        dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -438,6 +458,15 @@ private:
     // Stage64e record-only: newUserClient admission evidence.
     void dsiG64ClientRecord(uint32_t type,bool bound,bool started,
         bool registered,uint32_t result);
+    // Stage64g record-only: which setAttribute calls arrived
+    // (64f: id4 x3 was the only entry ever entered), and
+    // whether AGDC ever registered/called back. Atomic stores
+    // only; never publishes, never writes hardware.
+    void dsiG64SetAttrRecord(uint32_t src,uint32_t attribute,
+        uint64_t value,uint32_t result);
+    void dsiG64AgdcRecord(bool isRegister,uint32_t event,
+        uint32_t result);
+    void dsiG64SampleServices();
     struct G64EntryGuard {
         XE *xe;uint32_t id;
         G64EntryGuard(XE *x,uint32_t i):xe(x),id(i) {

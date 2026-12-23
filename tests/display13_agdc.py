@@ -52,6 +52,7 @@ struct XE {
  static uint32_t wrapFramebufferUserClient(IOService *,void *,void *,uint32_t,void **);
  static uint32_t wrapFramebufferAGDCCallback(IOService *,uint32_t,unsigned long,uint32_t);
  void dsiG64ClientRecord(uint32_t,bool,bool,bool,uint32_t){}
+ void dsiG64AgdcRecord(bool,uint32_t,uint32_t){}
  static void observeFramebufferUserClient(IOService*,uint32_t,void**,uint32_t){};
  static void tglTrace(unsigned,unsigned,bool,unsigned,unsigned,unsigned,unsigned long){};
 };

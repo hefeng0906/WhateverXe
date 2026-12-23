@@ -9683,8 +9683,12 @@ uint32_t XE::wrapFramebufferAGDCCallback(IOService *controller,uint32_t event,un
     // Keep the native event filter, argument conversion and registered path.
     const bool notification=event==4 || event==0x80 || (event<=11 && (0x90FU&(1U<<event)));
     if(notification && (!controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-       !Display13FBMemory::field<uintptr_t>(controller,0x1BF8)))return kIOReturnNotReady;
+       !Display13FBMemory::field<uintptr_t>(controller,0x1BF8))) {
+        callbackXE->dsiG64AgdcRecord(false,event,kIOReturnNotReady);
+        return kIOReturnNotReady;
+    }
     const auto result=FunctionCast(wrapFramebufferAGDCCallback,callbackXE->orgFramebufferAGDCCallback)(controller,event,argument,value);
+    callbackXE->dsiG64AgdcRecord(false,event,result);
     if(!callbackXE->display13FramebufferRequested)tglTrace(7,event,true,event,value,result,argument);
     return result;
 }
@@ -20764,6 +20768,7 @@ uint32_t XE::wrapTGLAGDCRegister(void *controller, void *request) {
 	tglTrace(5, id, false, a, b, 0, 0);
 	const auto r = FunctionCast(wrapTGLAGDCRegister, callbackXE->orgTGLAGDCRegister)(controller, request);
 	tglTrace(5, id, true, a, b, r, 0);
+	callbackXE->dsiG64AgdcRecord(true,0,r);
 	return r;
 }
 
@@ -20853,6 +20858,7 @@ uint32_t XE::wrapTGLFBSetAttr(void *fb, uint32_t attribute, unsigned long value)
 	const auto r = FunctionCast(wrapTGLFBSetAttr, callbackXE->orgTGLFBSetAttr)(fb, attribute, value);
 	tglTrace(14, id, true, attribute, 0, r, value);
 	tglSnapshotFB(fb);
+	callbackXE->dsiG64SetAttrRecord(1,attribute,value,r);
 	return r;
 }
 

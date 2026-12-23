@@ -256,6 +256,7 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
     }();
     recordDSIClient(fb,7,attribute,result);
     recordDSIAttribute(fb,7,attribute,value,result);
+    callbackXE->dsiG64SetAttrRecord(0,attribute,value,result);
     return result;
 }
 
