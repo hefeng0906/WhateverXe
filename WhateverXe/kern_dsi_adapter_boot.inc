@@ -229,6 +229,15 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             __ATOMIC_RELAXED);
         dsiG64Staging[121]=__atomic_load_n(&dsiG64AttachMs,
             __ATOMIC_RELAXED);
+        // Stage64j overlay: phase-split publication.
+        dsiG64Staging[122]=__atomic_load_n(&dsiG64PubPhase,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[123]=__atomic_load_n(&dsiG64PubPhaseMs,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[124]=__atomic_load_n(&dsiG64SlotWord,
+            __ATOMIC_RELAXED);
+        dsiG64Staging[125]=__atomic_load_n(&dsiG64RegWord,
+            __ATOMIC_RELAXED);
     }
     __sync_lock_release(&dsiGateLock);
     dsiGateStaging[0]=1;dsiGateStagingExt[0]=1;
@@ -404,7 +413,7 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
         kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
             __ATOMIC_RELAXED) : 0;
     if(firstSeen || (total && total%60==0))
-        SYSLOG("igfx","WEX64i trace kind=%u code=%u ms=%llu "
+        SYSLOG("igfx","WEX64j trace kind=%u code=%u ms=%llu "
             "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
             "pcode8Blocked=%llu",kind,code,
             (unsigned long long)ms,
@@ -431,12 +440,12 @@ void XE::dsiG64Entry(uint32_t id,bool enter) {
             &expected,ms,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         // Stage64e: first enter per id is photo evidence; the
         // 64d alive line overflowed the screen before entryOut.
-        if(n==1)SYSLOG("igfx","WEX64i ent id=%u ms=%llu",id,
+        if(n==1)SYSLOG("igfx","WEX64j ent id=%u ms=%llu",id,
             (unsigned long long)ms);
     } else {
         const uint64_t n=__atomic_add_fetch(
             &dsiG64EntryExit[id],1,__ATOMIC_RELAXED);
-        if(n==1)SYSLOG("igfx","WEX64i exit id=%u ms=%llu in=%llu",
+        if(n==1)SYSLOG("igfx","WEX64j exit id=%u ms=%llu in=%llu",
             id,(unsigned long long)ms,
             (unsigned long long)__atomic_load_n(
                 &dsiG64EntryEnter[id],__ATOMIC_RELAXED));
@@ -464,7 +473,7 @@ void XE::dsiG64ClientRecord(uint32_t type,bool bound,bool started,
         (uint64_t(registered)<<24)|(uint64_t(result)<<32),
         __ATOMIC_RELAXED);
     if(n<=8 || n%60==0)
-        SYSLOG("igfx","WEX64i client n=%llu type=%u bound=%u "
+        SYSLOG("igfx","WEX64j client n=%llu type=%u bound=%u "
             "started=%u reg=%u result=0x%x ms=%llu accMs=%llu",
             (unsigned long long)n,type,bound,started,registered,
             result,(unsigned long long)ms,
@@ -693,39 +702,95 @@ void XE::dsiG64PublishFB() {
         &dsiG64StartedFirstMs,__ATOMIC_RELAXED);
     const uint64_t now=dsiG64NowMs();
     if(!startedMs || now<startedMs+15000)return;
-    uint64_t expected=0;
-    if(!__atomic_compare_exchange_n(&dsiG64AttachDone,
-           &expected,1,false,__ATOMIC_ACQ_REL,
-           __ATOMIC_RELAXED))return;
-    uint64_t word=1ULL<<24;
-    for(unsigned i=0;i<3;++i) {
+    const uint64_t phase=__atomic_load_n(&dsiG64PubPhase,
+        __ATOMIC_RELAXED);
+    const uint64_t phaseMs=__atomic_load_n(&dsiG64PubPhaseMs,
+        __ATOMIC_RELAXED);
+    auto slotByte=[&](unsigned i,IOService **out)->uint64_t {
         auto *fb=Display13FBMemory::field<IOService *>(
             ctl,0xD60+8*i);
+        *out=nullptr;
         if(!fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
            Display13FBMemory::field<IOService *>(fb,0x1D0)!=ctl)
-            continue;
-        uint64_t byte=1;
+            return 0;
+        *out=fb;
         auto *prov=fb->getProvider();
         const uint64_t provCode=!prov ? 0 :
             prov==ctl ? 1 :
             prov==ctl->getProvider() ? 2 : 3;
-        byte|=provCode<<1;
-        if(!fb->inPlane(gIOServicePlane)) {
-            bool attachOk=prov==ctl;
-            if(!prov)attachOk=fb->attach(ctl);
-            if(attachOk)byte|=1ULL<<4;
-            if(attachOk) {
+        uint64_t byte=1|(provCode<<1);
+        if(fb->inPlane(gIOServicePlane))byte|=1ULL<<6;
+        return byte;
+    };
+    if(phase==0) {
+        uint64_t word=0;bool any=false;
+        for(unsigned i=0;i<3;++i) {
+            IOService *fb;const uint64_t b=slotByte(i,&fb);
+            if(b)any=true;
+            word|=b<<(8*i);
+        }
+        __atomic_store_n(&dsiG64SlotWord,word,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhase,any?1:9,
+            __ATOMIC_RELAXED);
+        SYSLOG("igfx","WEX64j %s slots=0x%llx ms=%llu",
+            any?"pre-attach":"absent",
+            (unsigned long long)word,(unsigned long long)now);
+        return;
+    }
+    if(phase==1 && now>=phaseMs+10000) {
+        uint64_t word=1ULL<<24;
+        for(unsigned i=0;i<3;++i) {
+            IOService *fb;uint64_t byte=slotByte(i,&fb);
+            if(!byte)continue;
+            if(!fb->inPlane(gIOServicePlane)) {
+                auto *prov=fb->getProvider();
+                bool attachOk=prov==ctl;
+                if(!prov)attachOk=fb->attach(ctl);
+                if(attachOk)byte|=1ULL<<4;
+            }
+            if(fb->inPlane(gIOServicePlane))byte|=1ULL<<6;
+            word|=byte<<(8*i);
+        }
+        __atomic_store_n(&dsiG64AttachWord,word,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64AttachMs,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhase,2,__ATOMIC_RELAXED);
+        SYSLOG("igfx","WEX64j post-attach-pre-register "
+            "att=0x%llx ms=%llu",(unsigned long long)word,
+            (unsigned long long)now);
+        return;
+    }
+    if(phase==2 && now>=phaseMs+10000) {
+        uint64_t word=0;
+        for(unsigned i=0;i<3;++i) {
+            IOService *fb;word|=slotByte(i,&fb)<<(8*i);
+        }
+        __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhase,3,__ATOMIC_RELAXED);
+        SYSLOG("igfx","WEX64j pre-register slots=0x%llx ms=%llu",
+            (unsigned long long)word,(unsigned long long)now);
+        return;
+    }
+    if(phase==3 && now>=phaseMs+10000) {
+        uint64_t word=1ULL<<24;
+        for(unsigned i=0;i<3;++i) {
+            IOService *fb;uint64_t byte=slotByte(i,&fb);
+            if(!byte)continue;
+            if(!fb->inPlane(gIOServicePlane) &&
+               fb->getProvider()==ctl) {
                 fb->registerService();
                 byte|=1ULL<<5;
             }
+            if(fb->inPlane(gIOServicePlane))byte|=1ULL<<6;
+            word|=byte<<(8*i);
         }
-        if(fb->inPlane(gIOServicePlane))byte|=1ULL<<6;
-        word|=byte<<(8*i);
+        __atomic_store_n(&dsiG64RegWord,word,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&dsiG64PubPhase,4,__ATOMIC_RELAXED);
+        SYSLOG("igfx","WEX64j post-register reg=0x%llx ms=%llu",
+            (unsigned long long)word,(unsigned long long)now);
     }
-    __atomic_store_n(&dsiG64AttachWord,word,__ATOMIC_RELAXED);
-    __atomic_store_n(&dsiG64AttachMs,now,__ATOMIC_RELAXED);
-    SYSLOG("igfx","WEX64i publish att=0x%llx ms=%llu",
-        (unsigned long long)word,(unsigned long long)now);
 }
 void XE::dsiG64PublisherTick(void *,void *) {
     auto *xe=callbackXE;
@@ -752,7 +817,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
         if(__atomic_compare_exchange_n(&xe->dsiG64StartedFirstMs,
                &expected,dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX64i started seen ms=%llu",
+            SYSLOG("igfx","WEX64j started seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64StartedFirstMs,__ATOMIC_RELAXED));
     }
@@ -763,7 +828,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
                &xe->dsiG64RegisteredFirstMs,&expected,
                dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX64i registered seen ms=%llu",
+            SYSLOG("igfx","WEX64j registered seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64RegisteredFirstMs,
                     __ATOMIC_RELAXED));
@@ -814,10 +879,16 @@ void XE::dsiG64PublisherTick(void *,void *) {
         }
     }
     if(pub%10==0 || phasePair) {
-    SYSLOG("igfx","WEX64i alive s=%llu in=%llu out=%llu "
+    SYSLOG("igfx","WEX64j alive s=%llu ph=%llu irq=%llu "
+        "in=%llu out=%llu "
         "last=%llu/%llu em=%llx xm=%llx cli=%llu st=%llu "
         "reg=%llu acc=%llu pc=%llu noop=%llu",
         (unsigned long long)sec,
+        (unsigned long long)__atomic_load_n(
+            &xe->dsiG64PubPhase,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(
+            &xe->display13FBIRQ.state.interrupts,
+            __ATOMIC_RELAXED),
         (unsigned long long)enterTotal,
         (unsigned long long)exitTotal,
         (unsigned long long)((last>>8)&0xFF),
@@ -848,7 +919,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             &xe->dsiG64SetAttrLast,__ATOMIC_RELAXED);
         const uint64_t sar=__atomic_load_n(
             &xe->dsiG64SetAttrLastResult,__ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX64i svc ch=%llu fb=%llu/%llu "
+        SYSLOG("igfx","WEX64j svc ch=%llu fb=%llu/%llu "
             "agdc=%llu/%llu oth=%llu boot=%llu/%llu att=0x%llx "
             "pfb=%llu pagdc=%llu "
             "ctlInact=%llu attr=0x%llx val=%llu res=0x%llx "
@@ -874,7 +945,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             (unsigned long long)__atomic_load_n(
                 &xe->dsiG64AgdcRegCalls,__ATOMIC_RELAXED));
     }
-    SYSLOG("igfx","WEX64i first fb=%llu fbA=%llu agdc=%llu "
+    SYSLOG("igfx","WEX64j first fb=%llu fbA=%llu agdc=%llu "
         "agdcA=%llu boot=%llu bootA=%llu sa=%llu",
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64SvcFirstMs[0],__ATOMIC_RELAXED),
@@ -895,7 +966,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     if(cliN) {
         const uint64_t cli=__atomic_load_n(&xe->dsiG64ClientLast,
             __ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX64i client n=%llu type=%llu bound=%llu "
+        SYSLOG("igfx","WEX64j client n=%llu type=%llu bound=%llu "
             "started=%llu reg=%llu result=0x%llx ms=%llu accMs=%llu",
             (unsigned long long)cliN,
             (unsigned long long)(cli&0xFF),
@@ -924,13 +995,13 @@ void XE::dsiG64StartHeartbeat() {
         XE::dsiG64PublisherTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
         THREAD_CALL_OPTIONS_ONCE);
     if(!dsiG64HeartbeatCall || !dsiG64PublisherCall) {
-        SYSLOG("igfx","WEX64i heartbeat alloc failed");return;
+        SYSLOG("igfx","WEX64j heartbeat alloc failed");return;
     }
     uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
     thread_call_enter_delayed(dsiG64PublisherCall,deadline);
-    SYSLOG("igfx","WEX64i heartbeat started");
+    SYSLOG("igfx","WEX64j heartbeat started");
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -1100,13 +1171,13 @@ void XE::parseDSIGate() {
         __sync_lock_release(&dsiGateLock);
     }
     if(dsiGateAcceptedReleased()) {
-        dsiG64Receipt[0]=7;
+        dsiG64Receipt[0]=8;
         dsiG64Receipt[1]=dsiGateLevel|
             (uint64_t(dsiGateEffectiveLevel())<<8)|(1ULL<<16)|
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX64i gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX64j gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
@@ -6150,7 +6221,7 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX64i accepted release "
+            SYSLOG("igfx","WEX64j accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,

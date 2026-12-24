@@ -332,7 +332,7 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 128 words; v7 stage64i):
+    // G64 receipt (WEXDSIG64Receipt, 128 words; v8 stage64j):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
@@ -423,7 +423,9 @@ private:
         dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {},
         dsiG64SvcFirstMs[6] {},dsiG64SetAttrFirstMs {},
         dsiG64PhasePrinted {},dsiG64AttachWord {},
-        dsiG64AttachMs {},dsiG64AttachDone {};
+        dsiG64AttachMs {},dsiG64AttachDone {},
+        dsiG64PubPhase {},dsiG64PubPhaseMs {},
+        dsiG64SlotWord {},dsiG64RegWord {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
