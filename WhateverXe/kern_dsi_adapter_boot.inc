@@ -426,7 +426,7 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
         kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
             __ATOMIC_RELAXED) : 0;
     if(firstSeen || (total && total%60==0))
-        SYSLOG("igfx","WEX64k trace kind=%u code=%u ms=%llu "
+        SYSLOG("igfx","WEX64l trace kind=%u code=%u ms=%llu "
             "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
             "pcode8Blocked=%llu",kind,code,
             (unsigned long long)ms,
@@ -453,12 +453,12 @@ void XE::dsiG64Entry(uint32_t id,bool enter) {
             &expected,ms,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         // Stage64e: first enter per id is photo evidence; the
         // 64d alive line overflowed the screen before entryOut.
-        if(n==1)SYSLOG("igfx","WEX64k ent id=%u ms=%llu",id,
+        if(n==1)SYSLOG("igfx","WEX64l ent id=%u ms=%llu",id,
             (unsigned long long)ms);
     } else {
         const uint64_t n=__atomic_add_fetch(
             &dsiG64EntryExit[id],1,__ATOMIC_RELAXED);
-        if(n==1)SYSLOG("igfx","WEX64k exit id=%u ms=%llu in=%llu",
+        if(n==1)SYSLOG("igfx","WEX64l exit id=%u ms=%llu in=%llu",
             id,(unsigned long long)ms,
             (unsigned long long)__atomic_load_n(
                 &dsiG64EntryEnter[id],__ATOMIC_RELAXED));
@@ -486,7 +486,7 @@ void XE::dsiG64ClientRecord(uint32_t type,bool bound,bool started,
         (uint64_t(registered)<<24)|(uint64_t(result)<<32),
         __ATOMIC_RELAXED);
     if(n<=8 || n%60==0)
-        SYSLOG("igfx","WEX64k client n=%llu type=%u bound=%u "
+        SYSLOG("igfx","WEX64l client n=%llu type=%u bound=%u "
             "started=%u reg=%u result=0x%x ms=%llu accMs=%llu",
             (unsigned long long)n,type,bound,started,registered,
             result,(unsigned long long)ms,
@@ -589,7 +589,7 @@ void XE::dsiG64HeartbeatTick(void *,void *) {
             __ATOMIC_RELAXED);
         const uint64_t svc=__atomic_load_n(&xe->dsiG64SvcCtl,
             __ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX64k mark hb=%llu pub=%llu ph=%llu "
+        SYSLOG("igfx","WEX64l mark hb=%llu pub=%llu ph=%llu "
             "in=%llu stg=%llu cli=%llu fb=%llu/%llu irq=%llu",
             (unsigned long long)sec,
             (unsigned long long)__atomic_load_n(
@@ -788,7 +788,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhase,any?1:9,
             __ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX64k %s slots=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX64l %s slots=0x%llx ms=%llu",
             any?"pre-attach":"absent",
             (unsigned long long)word,(unsigned long long)now);
         return;
@@ -813,7 +813,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,2,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX64k post-attach-pre-register "
+        SYSLOG("igfx","WEX64l post-attach-pre-register "
             "att=0x%llx ms=%llu",(unsigned long long)word,
             (unsigned long long)now);
         return;
@@ -827,7 +827,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,3,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX64k pre-register slots=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX64l pre-register slots=0x%llx ms=%llu",
             (unsigned long long)word,(unsigned long long)now);
         return;
     }
@@ -849,7 +849,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,4,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX64k post-register reg=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX64l post-register reg=0x%llx ms=%llu",
             (unsigned long long)word,(unsigned long long)now);
     }
 }
@@ -882,7 +882,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
         if(__atomic_compare_exchange_n(&xe->dsiG64StartedFirstMs,
                &expected,dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX64k started seen ms=%llu",
+            SYSLOG("igfx","WEX64l started seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64StartedFirstMs,__ATOMIC_RELAXED));
     }
@@ -893,7 +893,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
                &xe->dsiG64RegisteredFirstMs,&expected,
                dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX64k registered seen ms=%llu",
+            SYSLOG("igfx","WEX64l registered seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64RegisteredFirstMs,
                     __ATOMIC_RELAXED));
@@ -902,10 +902,15 @@ void XE::dsiG64PublisherTick(void *,void *) {
     // the 10s print) so first-seen latches pin the phase.
     __atomic_store_n(&xe->dsiG64PubStage,2,__ATOMIC_RELAXED);
     xe->dsiG64SampleServices();
-    // Stage64i: one-shot guarded FB publication (see
-    // dsiG64PublishFB); no-op until its conditions hold.
+    // Stage64l control (single variable vs 64k): publishFB
+    // fully disabled -- no slot scan, no attach, no
+    // registerService. Mark/alive/sample/flush identical to
+    // 64k, so lines surviving past the 64k stall point prove
+    // attach/register triggered the console stall, while
+    // lines vanishing again prove a natural post-Accepted
+    // stall. Stage 3 checkpoint kept for comparability;
+    // ph/intent stay 0 by construction.
     __atomic_store_n(&xe->dsiG64PubStage,3,__ATOMIC_RELAXED);
-    xe->dsiG64PublishFB();
     // Flush first, print second: a stalled SYSLOG then leaves a
     // fresh registry receipt behind instead of a stale one.
     __atomic_store_n(&xe->dsiG64PubStage,4,__ATOMIC_RELAXED);
@@ -948,7 +953,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     }
     if(pub%10==0 || phasePair) {
     __atomic_store_n(&xe->dsiG64PubStage,5,__ATOMIC_RELAXED);
-    SYSLOG("igfx","WEX64k alive s=%llu ph=%llu irq=%llu "
+    SYSLOG("igfx","WEX64l alive s=%llu ph=%llu irq=%llu "
         "in=%llu out=%llu "
         "last=%llu/%llu em=%llx xm=%llx cli=%llu st=%llu "
         "reg=%llu acc=%llu pc=%llu noop=%llu",
@@ -988,7 +993,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             &xe->dsiG64SetAttrLast,__ATOMIC_RELAXED);
         const uint64_t sar=__atomic_load_n(
             &xe->dsiG64SetAttrLastResult,__ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX64k svc ch=%llu fb=%llu/%llu "
+        SYSLOG("igfx","WEX64l svc ch=%llu fb=%llu/%llu "
             "agdc=%llu/%llu oth=%llu boot=%llu/%llu att=0x%llx "
             "pfb=%llu pagdc=%llu "
             "ctlInact=%llu attr=0x%llx val=%llu res=0x%llx "
@@ -1014,7 +1019,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             (unsigned long long)__atomic_load_n(
                 &xe->dsiG64AgdcRegCalls,__ATOMIC_RELAXED));
     }
-    SYSLOG("igfx","WEX64k first fb=%llu fbA=%llu agdc=%llu "
+    SYSLOG("igfx","WEX64l first fb=%llu fbA=%llu agdc=%llu "
         "agdcA=%llu boot=%llu bootA=%llu sa=%llu",
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64SvcFirstMs[0],__ATOMIC_RELAXED),
@@ -1035,7 +1040,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     if(cliN) {
         const uint64_t cli=__atomic_load_n(&xe->dsiG64ClientLast,
             __ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX64k client n=%llu type=%llu bound=%llu "
+        SYSLOG("igfx","WEX64l client n=%llu type=%llu bound=%llu "
             "started=%llu reg=%llu result=0x%llx ms=%llu accMs=%llu",
             (unsigned long long)cliN,
             (unsigned long long)(cli&0xFF),
@@ -1065,13 +1070,13 @@ void XE::dsiG64StartHeartbeat() {
         XE::dsiG64PublisherTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
         THREAD_CALL_OPTIONS_ONCE);
     if(!dsiG64HeartbeatCall || !dsiG64PublisherCall) {
-        SYSLOG("igfx","WEX64k heartbeat alloc failed");return;
+        SYSLOG("igfx","WEX64l heartbeat alloc failed");return;
     }
     uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
     thread_call_enter_delayed(dsiG64PublisherCall,deadline);
-    SYSLOG("igfx","WEX64k heartbeat started");
+    SYSLOG("igfx","WEX64l heartbeat started");
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -1247,7 +1252,7 @@ void XE::parseDSIGate() {
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX64k gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX64l gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
@@ -6291,7 +6296,7 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX64k accepted release "
+            SYSLOG("igfx","WEX64l accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,
