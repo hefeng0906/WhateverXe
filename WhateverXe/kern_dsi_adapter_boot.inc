@@ -887,7 +887,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64PubPhase,__ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(
-            &xe->display13FBIRQ.state.interrupts,
+            &display13FBIRQ.state.interrupts,
             __ATOMIC_RELAXED),
         (unsigned long long)enterTotal,
         (unsigned long long)exitTotal,
