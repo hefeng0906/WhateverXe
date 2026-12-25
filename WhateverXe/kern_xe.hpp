@@ -332,7 +332,7 @@ private:
     bool dsiGateAcceptedReleased() const {
         return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
     }
-    // G64 receipt (WEXDSIG64Receipt, 128 words; v8 stage64j):
+    // G64 receipt (WEXDSIG64Receipt, 128 words; v9 stage64k):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
     // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
     // [4]=pcode cmd8 groups attempted [5]=pcode data count
@@ -389,6 +389,18 @@ private:
     // if not in service plane and provider is null attach to
     // controller, then registerService. Never detach, never
     // re-parent a FB that already has another provider.
+    // Stage64k overlay (capture only; 64j photos had no WEX
+    // line because attach/register run inside the publisher
+    // tick and a hang there stops the alive group while
+    // userspace flood buries the phase lines): heartbeat
+    // prints a short WEX64k mark line every 2s (hb/pub/ph/
+    // intent/stage/cli/fb/irq, atomics only, reschedule
+    // before print). [126]=intent|publisherStage<<8|
+    // markerPrints<<16 (intent 0 idle 1 slot-scan 2 attach
+    // 3 pre-register scan 4 register, latched before the
+    // action and cleared after it returns; stage 0 idle
+    // 1 sample-head 2 sampleServices 3 publishFB 4 flush
+    // 5 print) [127]=intent start ms (0 when idle).
     // [120]=attach word: per-FB byte (present|provCode<<1|
     // attachOk<<4|registerCalled<<5|inPlaneAfter<<6;
     // provCode 0 null 1 controller 2 PCI provider 3 other)
@@ -425,7 +437,9 @@ private:
         dsiG64PhasePrinted {},dsiG64AttachWord {},
         dsiG64AttachMs {},dsiG64AttachDone {},
         dsiG64PubPhase {},dsiG64PubPhaseMs {},
-        dsiG64SlotWord {},dsiG64RegWord {};
+        dsiG64SlotWord {},dsiG64RegWord {},
+        dsiG64PubIntent {},dsiG64PubIntentMs {},
+        dsiG64PubStage {},dsiG64MarkerPrints {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
