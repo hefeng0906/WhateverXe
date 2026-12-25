@@ -394,7 +394,7 @@ private:
     // line because attach/register run inside the publisher
     // tick and a hang there stops the alive group while
     // userspace flood buries the phase lines): heartbeat
-    // prints a short WEX64l mark line every 2s (hb/pub/ph/
+    // 64m: mark print removed, count only (hb/pub/ph/
     // intent/stage/cli/fb/irq, atomics only, reschedule
     // before print). [126]=intent|publisherStage<<8|
     // markerPrints<<16 (intent 0 idle 1 slot-scan 2 attach
