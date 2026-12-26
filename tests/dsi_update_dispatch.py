@@ -98,6 +98,7 @@ struct XE {
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
+ bool dsiGateBackingReleased()const{return XELP::DSI::Gate::backingReleased(dsiGateLevel);}
  bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
  void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
  void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
