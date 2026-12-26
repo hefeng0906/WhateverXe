@@ -6963,7 +6963,20 @@ void XE::wrapDisplay13FBInvokeVBL(IOService *controller,uint32_t pipe) {
 	FunctionCast(wrapDisplay13FBInvokeVBL,callbackXE->orgDisplay13FBInvoke[1])(controller,pipe);
 }
 IOReturn XE::wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (*handler)(OSObject *,void *),OSObject *target,void *refcon,void **handle) {
+	const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
 	const auto result=FunctionCast(wrapDisplay13FBRegisterInterrupt,callbackXE->orgDisplay13FBInvoke[2])(fb,type,handler,target,refcon,handle);
+	// Stage69 ring: type|fbIdx<<32, result|ms<<32,
+	// handlerLow|targetLow<<32, callerLow|seq<<32.
+	{
+		const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69RegSeq,1,__ATOMIC_RELAXED)-1;
+		const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
+			Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
+		uint64_t *e=&callbackXE->dsiG69RegHist[(seq%24)*4];
+		__atomic_store_n(&e[0],uint64_t(type)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[1],uint64_t(static_cast<uint32_t>(result))|((dsiG68NowMs()&0xFFFFFFFFULL)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(handler)))|(uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)))<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[3],uint64_t(static_cast<uint32_t>(caller))|(seq<<32),__ATOMIC_RELAXED);
+	}
 	__atomic_store_n(&callbackXE->dsiG68RegLastType,type,__ATOMIC_RELAXED);
 	if(type==0x76626C20) {
 		__atomic_add_fetch(&callbackXE->dsiG68RegVbl,1,__ATOMIC_RELAXED);
@@ -6976,6 +6989,20 @@ IOReturn XE::wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (
 }
 IOReturn XE::wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_t state) {
 	const auto result=FunctionCast(wrapDisplay13FBSetInterruptState,callbackXE->orgDisplay13FBInvoke[3])(fb,handle,state);
+	// Stage69 ring: handleOffset|fbIdx<<32, ms|state<<32, result.
+	{
+		const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69SetStateSeq,1,__ATOMIC_RELAXED)-1;
+		uint32_t fbIdx=0xFFFFFFFFU;uint64_t offset=0xFFFFFFFFFFFFFFFFULL;
+		if(fb && fb->getMetaClass()->getClassSize()>=0x1E0) {
+			fbIdx=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+			const auto ctl=Display13FBMemory::field<uintptr_t>(fb,0x1D0);
+			if(ctl && handle)offset=reinterpret_cast<uintptr_t>(handle)-ctl;
+		}
+		uint64_t *e=&callbackXE->dsiG69SetStateHist[(seq%8)*3];
+		__atomic_store_n(&e[0],(offset&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[1],(dsiG68NowMs()&0xFFFFFFFFULL)|(uint64_t(state)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(result))|(seq<<32),__ATOMIC_RELAXED);
+	}
 	__atomic_add_fetch(&callbackXE->dsiG68SetState,1,__ATOMIC_RELAXED);
 	__atomic_store_n(&callbackXE->dsiG68SetStateLast,
 		uint64_t(state)|(uint64_t(static_cast<uint32_t>(result))<<32),__ATOMIC_RELAXED);

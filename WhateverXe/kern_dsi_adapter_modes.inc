@@ -518,28 +518,44 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
     // G13: presentation (backing switch/publish) is L5.
     if(!dsiGateEnter(XELP::DSI::Gate::Backing,
         fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
-        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)))) {
+        __atomic_store_n(&dsiG69ModeBranch,10ULL,__ATOMIC_RELAXED);
         return kIOReturnNotReady;
+    }
     using Display13FBMemory::field;
     auto &o=dsiFixedMode;auto &c=display13FBPower;
-    if(!XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb) || !dsiModeCoherent(fb) || !dsiNativeUpdateAllowed(fb) || o.changingThread)return kIOReturnNotReady;
+    if(!XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb) || !dsiModeCoherent(fb) || !dsiNativeUpdateAllowed(fb) || o.changingThread) {
+        __atomic_store_n(&dsiG69ModeBranch,11ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);auto pipe=dsiPendingBacking.pipe;
-    if(!path || !pipe || !dsiArmedBackingOwned(fb,path))return kIOReturnNotReady;
+    if(!path || !pipe || !dsiArmedBackingOwned(fb,path)) {
+        __atomic_store_n(&dsiG69ModeBranch,12ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     const auto old=o.presentationReady ? o.presentation : o.timing;
     const uint32_t oldMode=o.presentationReady ? o.activeMode : o.clientMode;
     const auto oldDepth=field<uint32_t>(fb,0x4254);
-    if(!XELP::DSI::AppleAdapter::framebufferDepth(oldDepth))return kIOReturnNotReady;
+    if(!XELP::DSI::AppleAdapter::framebufferDepth(oldDepth)) {
+        __atomic_store_n(&dsiG69ModeBranch,13ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     if(depth==oldDepth && requested.scalerFlags==old.scalerFlags && requested.horizontalScaled==old.horizontalScaled &&
        requested.verticalScaled==old.verticalScaled && requested.horizontalInset==old.horizontalInset &&
        requested.verticalInset==old.verticalInset) {
         o.presentation=requested;o.activeMode=mode;o.presentationReady=true;
         *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4250)=mode;
+        __atomic_store_n(&dsiG69ModeBranch,14ULL,__ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
     IOLockLock(c.lock);
     const bool idle=!c.dsiNativeWriters && !c.pipe[0].wmPending && !c.pipe[0].wmCommitting &&
         !field<uint32_t>(path,0x35F0) && !c.dbuf.updating;
-    IOLockUnlock(c.lock);if(!idle)return kIOReturnNotReady;
+    IOLockUnlock(c.lock);
+    if(!idle) {
+        __atomic_store_n(&dsiG69ModeBranch,15ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     o.changingThread=reinterpret_cast<uintptr_t>(current_thread());
     uint64_t receipt[16] {1,mode,requested.scalerFlags,oldMode,old.scalerFlags};
     uint64_t gpuState[13] {1};
@@ -592,6 +608,8 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPresentationGPU",gpuState,sizeof(gpuState));
     o.changingThread=0;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPresentation",receipt,sizeof(receipt));
+    __atomic_store_n(&dsiG69ModeBranch,
+        changed?16ULL:(receipt[10]?17ULL:18ULL),__ATOMIC_RELAXED);
     return changed ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
@@ -604,9 +622,19 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(callbackXE->adlnOutputWiring.dsi) {
-            if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
-            if(callbackXE->dsiPanelOnly && Display13FBMemory::field<uint32_t>(fb,0x1DC))return kIOReturnNotReady;
-            DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;
+            if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,1ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
+            if(callbackXE->dsiPanelOnly && Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,2ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
+            DSIModeScope scope(fb);
+            if(!scope.lock) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,3ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
             if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
                 // A bounded receipt of the real request. Keep the donor's mode
                 // reallocation path closed until the DSI surface transaction owns it.
@@ -629,19 +657,40 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                     callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop,gateTarget);
                     callbackXE->dsiGateComplete(XELP::DSI::Gate::ModeNoop,gateTarget);
                     callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopMode);
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,4ULL,__ATOMIC_RELAXED);
                     return kIOReturnSuccess;
                 }
                 const auto selected=dsiPresentation(mode);
-                if(!selected || !XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb))return kIOReturnNotReady;
+                if(!selected || !XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb)) {
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,5ULL,__ATOMIC_RELAXED);
+                    return kIOReturnNotReady;
+                }
                 const auto presentation=*selected;
                 if(dsiNativeUpdateAllowed(fb) && !dsiPendingTarget(fb))callbackXE->probeDSINativeBacking(fb);
-                if(!callbackXE->publishDSINativeMode(fb))return kIOReturnNotReady;
+                if(!callbackXE->publishDSINativeMode(fb)) {
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,6ULL,__ATOMIC_RELAXED);
+                    return kIOReturnNotReady;
+                }
                 return callbackXE->setDSIPresentation(fb,mode,presentation,static_cast<uint32_t>(depth));
             }
         }
+        __atomic_store_n(&callbackXE->dsiG69ModeBranch,8ULL,__ATOMIC_RELAXED);
         callbackXE->dsiGateTxnOrg(1);
         return FunctionCast(wrapDSISetDisplayMode,callbackXE->orgDSIMode[5])(fb,mode,depth);
     }();
+    // Stage69 mode ring: mode|depth<<32, result|branch<<32,
+    // ms|fbIdx<<32 (branch codes: wrap 1..8, presentation 10..18).
+    {
+        const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69ModeSeq,1,__ATOMIC_RELAXED)-1;
+        uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks,&ns);
+        const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
+            Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
+        uint64_t *e=&callbackXE->dsiG69ModeHist[(seq%8)*3];
+        __atomic_store_n(&e[0],uint64_t(static_cast<uint32_t>(mode))|(uint64_t(static_cast<uint32_t>(depth))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&e[1],uint64_t(result)|(__atomic_load_n(&callbackXE->dsiG69ModeBranch,__ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&e[2],((ns/1000000)&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+    }
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),result);
     callbackXE->dsiGateTxnExit(1,result);
     // G14 flush point: DSIModeScope dropped with the lambda return.

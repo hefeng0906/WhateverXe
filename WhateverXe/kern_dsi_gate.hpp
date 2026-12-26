@@ -21,7 +21,7 @@
 //
 // accepted=true is the irreversible point: after it there is no 15MB
 // fallback. Levels are cumulative, selected by boolean boot flags
-// -wex-dsi-gate0..gate8 ("allow advancing to level N"; several flags
+// -wex-dsi-gate0..gate9 ("allow advancing to level N"; several flags
 // take the minimum; no flag defaults to level 2). The gate is
 // effective only for transport==1: single-link behavior is verbatim
 // unchanged and records nothing.
@@ -159,30 +159,38 @@ constexpr uint32_t requiredLevel(Action action) {
 // registerForInterruptType maps 'vbl '->controller+0xD8 and
 // 0x70666974->controller+0x1E0 (stride 0x210 per FB index,
 // enabled=1 at register); setInterruptState/hwSetInterruptState
-// only accepts the VBL service handle. LevelCap stays 2, so
+// only accepts the VBL service handle. Stage69 permit: configured
+// exactly L9 (-wex-dsi-gate9) releases the full L8 set and expands
+// record-only evidence (register ring with type/fbIdx/result/ms/
+// handler/target/caller, all-8-service snapshot, setInterruptState
+// handle offsets, setDisplayMode branch ring); no behavior change
+// vs L8. Audit 2026-12-26: 'pfit' registrant is in neither donor
+// (family side), regOther=9 composition unknown, so 69 records
+// before any registration-side fix. LevelCap stays 2, so
 // ClockSet/ScanoutSetup
 // remain intercepted exactly as at L2 at every permit;
 // CDCLK/select() are untouched. gate3 configures no release.
 constexpr uint32_t LevelCap=2;
 constexpr bool acceptedReleased(uint32_t configured) {
     return configured==4 || configured==5 || configured==6 ||
-        configured==7 || configured==8;
+        configured==7 || configured==8 || configured==9;
 }
 constexpr bool backingReleased(uint32_t configured) {
     return configured==5 || configured==6 || configured==7 ||
-        configured==8;
+        configured==8 || configured==9;
 }
 constexpr bool flipReleased(uint32_t configured) {
-    return configured==6 || configured==7 || configured==8;
+    return configured==6 || configured==7 || configured==8 ||
+        configured==9;
 }
 constexpr bool vblSyncReleased(uint32_t configured) {
-    return configured==7 || configured==8;
+    return configured==7 || configured==8 || configured==9;
 }
 constexpr bool permitAction(uint32_t configured,Action action) {
     if(configured==4)return action==Accepted || action==ModeNoop;
     if(configured==5)return action==Accepted || action==Backing ||
         action==DBUFWrite || action==WMProgram || action==ArmUpdate;
-    if(configured==6 || configured==7 || configured==8)
+    if(configured==6 || configured==7 || configured==8 || configured==9)
         return action==Accepted || action==Backing ||
         action==DBUFWrite || action==WMProgram || action==ArmUpdate ||
         action==FlipOrg;
@@ -194,13 +202,13 @@ constexpr uint32_t effectiveLevel(uint32_t configured) {
 constexpr bool capped(uint32_t configured) {return configured>LevelCap;}
 // present[N] = -wex-dsi-gateN was on the boot line. The minimum
 // present level wins; no flag defaults to level 2.
-constexpr uint32_t parseLevel(const bool present[9]) {
-    for(uint32_t level=0;level<9;++level)if(present[level])return level;
+constexpr uint32_t parseLevel(const bool present[10]) {
+    for(uint32_t level=0;level<10;++level)if(present[level])return level;
     return 2;
 }
-constexpr uint64_t flagBitmap(const bool present[9]) {
+constexpr uint64_t flagBitmap(const bool present[10]) {
     uint64_t bits=0;
-    for(uint32_t level=0;level<9;++level)if(present[level])bits|=1ULL<<level;
+    for(uint32_t level=0;level<10;++level)if(present[level])bits|=1ULL<<level;
     return bits;
 }
 // Admission for one caller. A Target action from a non-target caller
@@ -216,7 +224,7 @@ constexpr bool allows(uint32_t configured,bool dual,Action action,
 }
 constexpr unsigned ReceiptWords=16,ExtWords=80;
 inline void configure(uint64_t receipt[16],uint64_t ext[80],
-                      uint32_t configured,const bool present[9]) {
+                      uint32_t configured,const bool present[10]) {
     for(unsigned i=0;i<16;++i)receipt[i]=0;
     for(unsigned i=0;i<80;++i)ext[i]=0;
     receipt[0]=1;

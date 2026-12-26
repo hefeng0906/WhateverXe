@@ -470,7 +470,13 @@ private:
         dsiG68RegVblResult {},dsiG68RegFlipResult {},
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
-        dsiG68HookWord {};
+        dsiG68HookWord {},
+        // Stage69 record expansion (WEX69InvokeReceipt): register
+        // ring 24x4 words, setState ring 8x3, mode ring 8x3.
+        dsiG69RegSeq {},dsiG69RegHist[96] {},
+        dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
+        dsiG69ModeSeq {},dsiG69ModeHist[24] {},
+        dsiG69ModeBranch {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
