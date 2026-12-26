@@ -335,6 +335,9 @@ private:
     bool dsiGateBackingReleased() const {
         return XELP::DSI::Gate::backingReleased(dsiGateLevel);
     }
+    bool dsiGateFlipReleased() const {
+        return XELP::DSI::Gate::flipReleased(dsiGateLevel);
+    }
     // G64 receipt (WEXDSIG64Receipt, 128 words; v9, stage64l
     // control: layout identical to 64k, publishFB disabled):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24

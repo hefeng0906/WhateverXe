@@ -136,20 +136,30 @@ constexpr uint32_t requiredLevel(Action action) {
 // Backing+Mode true path (Backing and the DBUFWrite/WMProgram/
 // ArmUpdate steps publishMode's setupDBUFPipe performs inside it);
 // ModeNoop is NOT released at L5, so setDisplayMode runs for real.
-// LevelCap stays 2, so ClockSet/ScanoutSetup/FlipOrg remain
-// intercepted exactly as at L2 at both permits. gate3/6 configure
-// no release at all.
+// Stage66 permit: configured exactly L6 (-wex-dsi-gate6) releases
+// the full L5 set plus FlipOrg only, so flipTransaction runs the
+// org body; cursor/gamma/csc transactions stay no-op successes
+// (their wrappers return before the FlipOrg check) and are a
+// later rung. LevelCap stays 2, so ClockSet/ScanoutSetup remain
+// intercepted exactly as at L2 at every permit; CDCLK/select()
+// are untouched. gate3 configures no release at all.
 constexpr uint32_t LevelCap=2;
 constexpr bool acceptedReleased(uint32_t configured) {
-    return configured==4 || configured==5;
+    return configured==4 || configured==5 || configured==6;
 }
 constexpr bool backingReleased(uint32_t configured) {
-    return configured==5;
+    return configured==5 || configured==6;
+}
+constexpr bool flipReleased(uint32_t configured) {
+    return configured==6;
 }
 constexpr bool permitAction(uint32_t configured,Action action) {
     if(configured==4)return action==Accepted || action==ModeNoop;
     if(configured==5)return action==Accepted || action==Backing ||
         action==DBUFWrite || action==WMProgram || action==ArmUpdate;
+    if(configured==6)return action==Accepted || action==Backing ||
+        action==DBUFWrite || action==WMProgram || action==ArmUpdate ||
+        action==FlipOrg;
     return false;
 }
 constexpr uint32_t effectiveLevel(uint32_t configured) {

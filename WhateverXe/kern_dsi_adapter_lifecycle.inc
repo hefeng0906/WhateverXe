@@ -101,7 +101,10 @@ bool XE::dsiGateStrictTarget(IOService *fb,OSObject *path) {
 }
 // G13 L4/L5: flip/cursor/gamma org transactions are no-op successes
 // retaining the GOP surface (backing/mode/flip are the suspected
-// no-fallback waits). L6 admits the org calls (G12 behavior).
+// no-fallback waits). Stage66 (configured L6) admits the flip org
+// call only: wrapDSIFlipTransaction skips the noop branch when
+// flipReleased, while cursor/gamma/csc wrappers still return the
+// noop success before their FlipOrg check, so they stay held.
 // G14: the effective level is capped at L2, so the noop branch is
 // unreachable in this round; it is retained for the later unlock
 // and now requires the strict DSI identity (peers keep org and are
@@ -154,7 +157,7 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto finish=[&](uint32_t result) {
         callbackXE->dsiGateTxnExit(0,result);return result;
     };
-    if(dsiGateNoopTarget(fb)) {
+    if(dsiGateNoopTarget(fb) && !callbackXE->dsiGateFlipReleased()) {
         callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopFlip);
         recordDSIClient(fb,13,options,kIOReturnSuccess);
         return finish(kIOReturnSuccess);
