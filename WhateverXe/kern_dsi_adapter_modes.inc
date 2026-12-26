@@ -256,7 +256,8 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
     // G13 L4: online=1 on the retained GOP surface without a backing
     // probe or native-update admission; L5+ keep the full check.
     const bool gateOnline=callbackXE->dsiGateDual() &&
-        callbackXE->dsiGateEffectiveLevel()==4;
+        (callbackXE->dsiGateEffectiveLevel()==4 ||
+         callbackXE->dsiGateBackingReleased());
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
         path && path==Display13FBMemory::singlePath<OSObject *>(fb) &&
         (gateOnline || dsiNativeUpdateAllowed(fb));
@@ -277,7 +278,8 @@ uint32_t XE::wrapDSIGetCurrentMode(IOService *fb,int32_t *mode,int32_t *depth) {
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     DSIModeScope scope(fb);
     const bool gateOnline=callbackXE->dsiGateDual() &&
-        callbackXE->dsiGateEffectiveLevel()==4;
+        (callbackXE->dsiGateEffectiveLevel()==4 ||
+         callbackXE->dsiGateBackingReleased());
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
         Display13FBMemory::field<uint8_t>(fb,0x1E0) &&
         (gateOnline ||
@@ -616,9 +618,12 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                 // G13 L4: setDisplayMode is a no-op success that
                 // retains the GOP surface; no backing probe, no
                 // publishMode/presentation org transaction.
+                // Stage65 (backing released) falls through to the
+                // real probe/publishMode/presentation path below.
                 if(callbackXE->dsiGateDual() &&
                    (callbackXE->dsiGateEffectiveLevel()==4 ||
-                    callbackXE->dsiGateAcceptedReleased())) {
+                    (callbackXE->dsiGateAcceptedReleased() &&
+                     !callbackXE->dsiGateBackingReleased()))) {
                     const bool gateTarget=dsiGateStrictTarget(fb,
                         Display13FBMemory::singlePath<OSObject *>(fb));
                     callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop,gateTarget);

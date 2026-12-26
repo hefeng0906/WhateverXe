@@ -1,7 +1,6 @@
 #include "kern_display13_color.hpp"
 #include <mach/clock.h>
 #include <IOKit/IOMessage.h>
-#include <IOKit/IONVRAM.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -12928,7 +12927,8 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
         if(!Display13DBUF::valid(relativePrimary))layout.status=Display13DBUF::Status::Range;
     }
     if(layout.status==Display13DBUF::Status::Complete && gateLayout &&
-       callbackXE->dsiGateEffectiveLevel()<3) {
+       callbackXE->dsiGateEffectiveLevel()<3 &&
+       !callbackXE->dsiGateBackingReleased()) {
 		// G13 L2: the layout is the evidence. Stop before the primary/
 		// cursor DBUF true writes, WM program and armUpdate (all L3)
 		// without latching a DBUF fault on the unallocated state.

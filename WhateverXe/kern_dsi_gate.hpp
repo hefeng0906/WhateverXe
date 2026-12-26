@@ -130,18 +130,27 @@ constexpr uint32_t requiredLevel(Action action) {
     return 6;
 }
 // G14 hard cap: nothing above L2 executes, whatever was configured.
-// Stage64a permit (single variable): configured exactly L4
-// (-wex-dsi-gate4) releases Accepted and its ModeNoop companion
-// only; LevelCap stays 2, so every L3 true write (WMProgram/
-// ArmUpdate/DBUFWrite/ClockSet/ScanoutSetup), Backing (L5) and
-// FlipOrg (L6) remain intercepted exactly as at L2. gate3/5/6
-// configure no release at all.
+// Stage64a permit: configured exactly L4 (-wex-dsi-gate4) releases
+// Accepted and its ModeNoop companion only. Stage65 permit:
+// configured exactly L5 (-wex-dsi-gate5) releases Accepted plus the
+// Backing+Mode true path (Backing and the DBUFWrite/WMProgram/
+// ArmUpdate steps publishMode's setupDBUFPipe performs inside it);
+// ModeNoop is NOT released at L5, so setDisplayMode runs for real.
+// LevelCap stays 2, so ClockSet/ScanoutSetup/FlipOrg remain
+// intercepted exactly as at L2 at both permits. gate3/6 configure
+// no release at all.
 constexpr uint32_t LevelCap=2;
 constexpr bool acceptedReleased(uint32_t configured) {
-    return configured==4;
+    return configured==4 || configured==5;
 }
-constexpr bool permitAction(Action action) {
-    return action==Accepted || action==ModeNoop;
+constexpr bool backingReleased(uint32_t configured) {
+    return configured==5;
+}
+constexpr bool permitAction(uint32_t configured,Action action) {
+    if(configured==4)return action==Accepted || action==ModeNoop;
+    if(configured==5)return action==Accepted || action==Backing ||
+        action==DBUFWrite || action==WMProgram || action==ArmUpdate;
+    return false;
 }
 constexpr uint32_t effectiveLevel(uint32_t configured) {
     return configured>LevelCap ? LevelCap : configured;
@@ -165,7 +174,7 @@ constexpr bool allows(uint32_t configured,bool dual,Action action,
                       bool target=true) {
     if(!dual)return true;
     if(scope(action)==Scope::Target && !target)return true;
-    if(acceptedReleased(configured) && permitAction(action))
+    if(permitAction(configured,action))
         return true;
     return effectiveLevel(configured)>=requiredLevel(action);
 }
@@ -201,7 +210,7 @@ inline bool enter(uint64_t receipt[16],uint64_t ext[80],
     const uint32_t level=requiredLevel(action);
     if(scope(action)==Scope::Shared)ext[5]|=bit;
     if(effective<level &&
-       !(acceptedReleased(configured) && permitAction(action))) {
+       !permitAction(configured,action)) {
         blockedFlag=true;
         receipt[1]|=1ULL<<16;ext[1]|=1ULL<<32;
         receipt[4]=action;++receipt[5];receipt[9]|=bit;

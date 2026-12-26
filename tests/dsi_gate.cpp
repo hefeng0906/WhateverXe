@@ -60,23 +60,32 @@ int main() {
         DBUFLayout,ClockRecord,Mailbox,WMProgram,ArmUpdate,DBUFWrite,
         ClockSet,ScanoutSetup,Accepted,ModeNoop,Backing,FlipOrg,ScanoutAllocate};
     // Dual-link target admission follows the effective level, so
-    // gate3/5/6 admit exactly the L2 set and nothing above it.
+    // gate3/6 admit exactly the L2 set and nothing above it.
     // Stage64a: configured exactly L4 additionally admits the
     // Accepted+ModeNoop permit pair and nothing else above L2.
+    // Stage65: configured exactly L5 admits Accepted plus the
+    // Backing+Mode path (Backing/DBUFWrite/WMProgram/ArmUpdate);
+    // ModeNoop, ClockSet, ScanoutSetup and FlipOrg stay held.
     for(uint32_t level=0;level<7;++level)
         for(auto action:all)
             assert(allows(level,true,action)==
                    (effectiveLevel(level)>=requiredLevel(action) ||
-                    (acceptedReleased(level) && permitAction(action))));
-    for(uint32_t level:{3U,5U,6U})
+                    permitAction(level,action)));
+    for(uint32_t level:{3U,6U})
         for(auto action:all)
             assert(allows(level,true,action)==allows(2,true,action));
-    assert(acceptedReleased(4) && !acceptedReleased(3) &&
-           !acceptedReleased(5) && !acceptedReleased(6));
+    assert(acceptedReleased(4) && acceptedReleased(5) &&
+           !acceptedReleased(3) && !acceptedReleased(6));
+    assert(backingReleased(5) && !backingReleased(4) &&
+           !backingReleased(6));
     for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,
                      ScanoutSetup,Backing,FlipOrg})
         assert(!allows(4,true,action));
     assert(allows(4,true,Accepted) && allows(4,true,ModeNoop));
+    for(auto action:{Accepted,Backing,DBUFWrite,WMProgram,ArmUpdate})
+        assert(allows(5,true,action));
+    for(auto action:{ModeNoop,ClockSet,ScanoutSetup,FlipOrg})
+        assert(!allows(5,true,action));
     // Peer Target actions are always admitted; shared actions are
     // gated regardless of the target verdict.
     for(uint32_t level=0;level<7;++level)
@@ -114,6 +123,17 @@ int main() {
         complete(receipt,true,action);
     }
     assert(receipt[2]==2 && receipt[3]==2);
+
+    // Stage65 enter: gate5 admits the Backing+Mode path, ModeNoop/
+    // ClockSet/ScanoutSetup/FlipOrg still blocked and recorded.
+    present(flags,5);configure(receipt,ext,5,flags);blocked=false;
+    for(auto action:{Accepted,Backing,DBUFWrite,WMProgram,ArmUpdate}) {
+        assert(enter(receipt,ext,5,true,action,blocked));
+        complete(receipt,true,action);
+    }
+    for(auto action:{ModeNoop,ClockSet,ScanoutSetup,FlipOrg})
+        assert(!enter(receipt,ext,5,true,action,blocked));
+    assert(blocked);
 
     // Stage64a enter: gate4 admits Accepted+ModeNoop, L3/L5/L6
     // still blocked and recorded.
