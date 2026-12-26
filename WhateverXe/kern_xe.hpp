@@ -460,7 +460,17 @@ private:
         dsiG64PubIntent {},dsiG64PubIntentMs {},
         dsiG64PubStage {},dsiG64MarkerPrints {},
         dsiG67VblSyncCount {},dsiG67VblLast {},
-        dsiG67VblHist[4] {};
+        dsiG67VblHist[4] {},
+        // Stage68 invoke/register/setState record-only evidence
+        // (WEX68InvokeReceipt, assembled at flush; see boot.inc).
+        dsiG68FlipInvoke {},dsiG68VblInvoke {},
+        dsiG68FlipLastPipe {},dsiG68FlipLastMs {},
+        dsiG68VblLastPipe {},dsiG68VblLastMs {},
+        dsiG68RegVbl {},dsiG68RegFlip {},dsiG68RegOther {},
+        dsiG68RegVblResult {},dsiG68RegFlipResult {},
+        dsiG68RegLastType {},dsiG68SetState {},
+        dsiG68SetStateLast {},dsiG68SetStateLastMs {},
+        dsiG68HookWord {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -943,6 +953,7 @@ private:
 	static void wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop);
 	mach_vm_address_t orgDisplay13FBIRQ[5] {};
 	mach_vm_address_t orgDisplay13FBSWIRQ {};
+	mach_vm_address_t orgDisplay13FBInvoke[4] {};
 	mach_vm_address_t adlnWorkLoopInGate {},adlnWorkLoopOnThread {};
 	mach_vm_address_t adlnWorkLoopTryClose {},adlnWorkLoopOpen {};
 	__attribute__((noinline)) bool processDisplay13FramebufferIRQ(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
@@ -952,6 +963,10 @@ private:
 	static void wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t *aux,uint32_t *hotplug);
 	static bool wrapDisplay13FBProcessIRQ(IOService *controller);
 	static void wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *source,int count);
+	static void wrapDisplay13FBInvokeFlip(IOService *controller,uint32_t pipe);
+	static void wrapDisplay13FBInvokeVBL(IOService *controller,uint32_t pipe);
+	static IOReturn wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (*handler)(OSObject *,void *),OSObject *target,void *refcon,void **handle);
+	static IOReturn wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_t state);
     void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
     void captureDSIBoot(volatile uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool,bool);
 	void adlnBootstrap(IOPCIDevice *pci);

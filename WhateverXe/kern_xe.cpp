@@ -6694,7 +6694,44 @@ bool XE::processDisplay13FramebufferIRQ(KernelPatcher &patcher,size_t index,mach
 	patcher.clearError();
 	KernelPatcher::RouteRequest swRoute {swSymbol,wrapDisplay13FBSWIRQ,orgDisplay13FBSWIRQ};
 	const bool swRouted=routed && patcher.routeMultipleShort(index,&swRoute,1,address,size);
-	patcher.clearError();return swRouted;
+	patcher.clearError();
+	// Stage68 record-only invoke/register/setState hooks. Optional:
+	// a routing failure only clears its hookWord bit, it never
+	// changes IRQ admission or the native callback chain.
+	if(swRouted) {
+		static const char *invSymbols[] {
+			"__ZN31AppleIntelFramebufferController33invokePrimaryFlipInterruptHandlerEj",
+			"__ZN31AppleIntelFramebufferController25invokeVBLInterruptHandlerEj",
+			"__ZN21AppleIntelFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
+			"__ZN21AppleIntelFramebuffer17setInterruptStateEPvj",
+		};
+		static const uintptr_t invOffsets[] {0x73D32,0x73DF2,0x32D3E,0x32F40};
+		static const uint8_t invEntries[4][16] {
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0xFF,0x05,0xBD,0x2D,0x07},
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x41,0x89},
+			{0x55,0x48,0x89,0xE5,0x48,0xFF,0x05,0xBF,0x79,0x0A,0x00,0xB8,0xC7,0x02,0x00,0xE0},
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xD6,0x49,0x89},
+		};
+		bool invKnown=true;
+		for(unsigned i=0;i<4;++i) {
+			const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,invSymbols[i],address,size);
+			invKnown=invKnown && fn==address+invOffsets[i] &&
+				!memcmp(reinterpret_cast<void *>(fn),invEntries[i],16);
+			patcher.clearError();
+		}
+		if(invKnown) {
+			KernelPatcher::RouteRequest invRoutes[] {
+				{invSymbols[0],wrapDisplay13FBInvokeFlip,orgDisplay13FBInvoke[0]},
+				{invSymbols[1],wrapDisplay13FBInvokeVBL,orgDisplay13FBInvoke[1]},
+				{invSymbols[2],wrapDisplay13FBRegisterInterrupt,orgDisplay13FBInvoke[2]},
+				{invSymbols[3],wrapDisplay13FBSetInterruptState,orgDisplay13FBInvoke[3]},
+			};
+			if(patcher.routeMultiple(index,invRoutes,arrsize(invRoutes),address,size))
+				__atomic_store_n(&dsiG68HookWord,0xF,__ATOMIC_RELAXED);
+			patcher.clearError();
+		}
+	}
+	return swRouted;
 }
 
 IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
@@ -6904,6 +6941,46 @@ void XE::wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *sour
 		if(!irq.softwareHandlers)irq.softwareThread=0;
 		IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 	}
+}
+
+// Stage68 record-only wrappers: count, then call org verbatim.
+// Types: 'vbl ' 0x76626C20 -> VBL service, 0x70666974 -> flip
+// service (donor registerForInterruptType mapping).
+static uint64_t dsiG68NowMs() {
+	uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+	absolutetime_to_nanoseconds(ticks,&ns);return ns/1000000;
+}
+void XE::wrapDisplay13FBInvokeFlip(IOService *controller,uint32_t pipe) {
+	__atomic_add_fetch(&callbackXE->dsiG68FlipInvoke,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68FlipLastPipe,pipe,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68FlipLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	FunctionCast(wrapDisplay13FBInvokeFlip,callbackXE->orgDisplay13FBInvoke[0])(controller,pipe);
+}
+void XE::wrapDisplay13FBInvokeVBL(IOService *controller,uint32_t pipe) {
+	__atomic_add_fetch(&callbackXE->dsiG68VblInvoke,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68VblLastPipe,pipe,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68VblLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	FunctionCast(wrapDisplay13FBInvokeVBL,callbackXE->orgDisplay13FBInvoke[1])(controller,pipe);
+}
+IOReturn XE::wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (*handler)(OSObject *,void *),OSObject *target,void *refcon,void **handle) {
+	const auto result=FunctionCast(wrapDisplay13FBRegisterInterrupt,callbackXE->orgDisplay13FBInvoke[2])(fb,type,handler,target,refcon,handle);
+	__atomic_store_n(&callbackXE->dsiG68RegLastType,type,__ATOMIC_RELAXED);
+	if(type==0x76626C20) {
+		__atomic_add_fetch(&callbackXE->dsiG68RegVbl,1,__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG68RegVblResult,static_cast<uint32_t>(result),__ATOMIC_RELAXED);
+	} else if(type==0x70666974) {
+		__atomic_add_fetch(&callbackXE->dsiG68RegFlip,1,__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG68RegFlipResult,static_cast<uint32_t>(result),__ATOMIC_RELAXED);
+	} else __atomic_add_fetch(&callbackXE->dsiG68RegOther,1,__ATOMIC_RELAXED);
+	return result;
+}
+IOReturn XE::wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_t state) {
+	const auto result=FunctionCast(wrapDisplay13FBSetInterruptState,callbackXE->orgDisplay13FBInvoke[3])(fb,handle,state);
+	__atomic_add_fetch(&callbackXE->dsiG68SetState,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68SetStateLast,
+		uint64_t(state)|(uint64_t(static_cast<uint32_t>(result))<<32),__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68SetStateLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	return result;
 }
 
 void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t *aux,uint32_t *hotplug) {
