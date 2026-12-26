@@ -24,6 +24,8 @@ struct IORegistryEntry:OSObject {static IORegistryEntry*getRegistryRoot(){static
 constexpr unsigned kIOReturnNotReady=1,kIOReturnSuccess=0;
 bool locked=false;unsigned IOSimpleLockLockDisableInterrupt(void*){assert(!locked);locked=true;return 0;}
 void IOSimpleLockUnlockEnableInterrupt(void*,unsigned){assert(locked);locked=false;}
+void clock_get_uptime(uint64_t *v){*v=60000000000ULL;}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *v){*v=t;}
 struct {IO *base;State state;void *lock=nullptr;bool quiescing=false,powerLost=false,rearmPending=false;
  uint32_t admittedPipes=7,blockedPipes=0;Status status=Status::Unavailable;
  unsigned handlers=0,softwareHandlers=0;
@@ -63,6 +65,11 @@ struct XE {
  void dsiGateCaptureRegs(uintptr_t){}
  template<class T> void dsiGateWMShadow(const T&,const T&){}
  template<class T> bool dsiGateHeartbeat(T*){return true;}
+ // Stage67 VBL state sync: gate level 6 keeps it unreleased here, so
+ // this contract still exercises the pre-67 ConfigureVBL behavior;
+ // the recording words/clock below only satisfy the extracted body.
+ bool dsiGateVblSyncReleased()const{return XELP::DSI::Gate::vblSyncReleased(dsiGateLevel);}
+ uint64_t dsiG67VblSyncCount{},dsiG67VblLast{},dsiG67VblHist[4]{};
 
  bool display13FBIRQReady=true;IOService *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};Display13OutputWiring adlnOutputWiring;
