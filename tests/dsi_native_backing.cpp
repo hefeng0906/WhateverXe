@@ -60,5 +60,23 @@ int main(){
     assert(NativeBacking::request(f.profile,3,request) && request.columns==34 && request.rows==60 && !request.bytes);
     const auto previous=request;assert(!NativeBacking::request(f.profile,2,request) && !memcmp(&request,&previous,sizeof(request)));
     f.profile.mode.height=0;assert(!NativeBacking::request(f.profile,3,request));
+    // 63a pattern: per-word recognizable, checksum exact,
+    // 2560x1600 Y request geometry is 80x50 tiles.
+    assert(NativeBacking::patternWord(0)==
+        NativeBacking::PatternBase);
+    assert(NativeBacking::patternWord(8)==
+        (NativeBacking::PatternBase^1));
+    assert(NativeBacking::patternChecksum(0)==0);
+    assert(NativeBacking::patternChecksum(16)==
+        NativeBacking::patternWord(0)+
+        NativeBacking::patternWord(8));
+    assert(NativeBacking::patternChecksum(16384000)!=0);
+    Profile matebook;matebook.status=ProfileStatus::Valid;
+    matebook.mode={397550,2560,1500,1000,12,1600,32,20,4,271,170};
+    NativeBacking::Record mb;
+    assert(NativeBacking::request(matebook,3,mb) &&
+        mb.columns==80 && mb.rows==50 &&
+        uint64_t(mb.columns)*mb.rows*4096==16384000 &&
+        mb.columns*128==10240);
     puts("PASS pending native DSI backing: GOP slot preserved, exact Y request, PTE proof and publication/ownership drift");
 }

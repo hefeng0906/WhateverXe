@@ -133,6 +133,19 @@ inline uint64_t select(uint32_t reference,uint64_t minimumHz,bool external,Varia
     }
     return selected;
 }
+// G17 read-only target lookup: smallest available table entry
+// strictly above the current CDCLK for this reference/variant
+// (38.4MHz ADLP: 307200 -> 556800, skipping RPLU-only 480000).
+// Returns 0 when no higher entry exists. Lookup only; selecting
+// or writing that frequency remains a separate reviewed step.
+inline uint32_t nextFrequency(uint32_t reference,uint32_t currentKHz,
+                              Variant variant=Variant::ADLP) {
+    uint32_t next=0;
+    for(const auto &e:table)
+        if(e.available(reference,variant) && e.frequency>currentKHz &&
+           (!next || e.frequency<next))next=e.frequency;
+    return next;
+}
 template<class IO> bool value(IO &io,uint32_t reg,uint32_t &v) {
     if(!io.readable(reg))return false;
     v=io.read(reg);return v!=UINT32_MAX;

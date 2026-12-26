@@ -34,6 +34,14 @@ bool XE::dsiSharedWriterStopped(IOService *fb,unsigned pipe) {
 // native FB-lock intervals. Count admitted DSI calls instead. Stop takes the
 // same FB mutex before testing the count and cannot start until it is zero.
 int XE::beginDSINativeWriter(IOService *controller,IOService *fb) {
+    return beginDSINativeWriterKind(controller,fb,3,0);
+}
+// G23b: kind/caller recorded for the writer-source receipt
+// (0 cursor image, 1 cursor state, 2 transaction, 3 other).
+// Token encodes the kind so end() decrements the same bucket;
+// admission semantics are unchanged.
+int XE::beginDSINativeWriterKind(IOService *controller,
+        IOService *fb,uint32_t kind,uintptr_t caller) {
     if(!callbackXE->adlnOutputWiring.dsi)return 0;
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return -1;
     DSIModeScope scope(fb);if(!scope.lock)return -1;
@@ -41,26 +49,94 @@ int XE::beginDSINativeWriter(IOService *controller,IOService *fb) {
     if(!callbackXE->dsiNativeWriterHooksReady || !dsiNativeUpdateAllowed(fb))return -1;
     auto &c=display13FBPower;IOLockLock(c.lock);
     const bool admitted=controller==c.controller && c.dsiNativeWriters!=UINT32_MAX;
-    if(admitted)++c.dsiNativeWriters;
-    IOLockUnlock(c.lock);return admitted ? 1 : -1;
+    if(admitted) {
+        ++c.dsiNativeWriters;
+        dsiWriterEnterLocked(kind,caller);
+    }
+    IOLockUnlock(c.lock);
+    return admitted ? int(10+(kind>3?3:kind)) : -1;
 }
 
 void XE::endDSINativeWriter(int token) {
-    if(token!=1)return;
+    if(token<10 || token>13)return;
     auto &c=display13FBPower;IOLockLock(c.lock);
-    if(c.dsiNativeWriters)--c.dsiNativeWriters;
-    else adlnFault(c.memoryFaulted,__LINE__);
+    if(c.dsiNativeWriters) {
+        --c.dsiNativeWriters;
+        dsiWriterExitLocked(uint32_t(token-10));
+    } else adlnFault(c.memoryFaulted,__LINE__);
     IOLockUnlock(c.lock);
 }
 
+// G14 strict gate target identity. Unlike dsiLifecycleTarget (a
+// fail-closed safety predicate that treats damaged/ambiguous objects
+// as DSI so they cannot escape into native writers), the graded gate
+// must never intercept or record a peer. Bound identity is decisive
+// on its own: the fixed-mode/pending-backing FB or the retained
+// pipe0 memory FB is the DSI owner even if its path fields are
+// damaged (damage does not turn the panel into a peer). Early
+// actions (adopt/fixed-mode/scanout before binding completes) fall
+// back to boot identity: FB index 0, unless the path positively
+// identifies another pipe/port (pipe != 0, port != retained dsiPort,
+// or port DDI != 0 before binding), which proves a peer. An FB with
+// index > 0 that is not bound is always a peer for gate purposes.
+bool XE::dsiGateStrictTarget(IOService *fb,OSObject *path) {
+    auto &c=display13FBPower;
+    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
+    if(callbackXE->adlnOutputWiring.dsi!=1)return false;
+    if(dsiModeTarget(fb) || dsiPendingTarget(fb) ||
+       __atomic_load_n(&c.pipe[0].memoryFramebuffer,__ATOMIC_ACQUIRE)==fb)
+        return true;
+    if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return false;
+    if(path && path->getMetaClass()->getClassSize()>=0x3730) {
+        if(Display13FBMemory::field<uint32_t>(path,0x3640))return false;
+        auto port=Display13FBMemory::field<OSObject *>(path,0x3648);
+        if(port && port->getMetaClass()->getClassSize()>=0x580) {
+            if(c.dsiPort) {
+                if(port!=c.dsiPort)return false;
+            } else if(Display13FBMemory::field<uint32_t>(port,0x120))
+                return false;
+        }
+    }
+    return true;
+}
+// G13 L4/L5: flip/cursor/gamma org transactions are no-op successes
+// retaining the GOP surface (backing/mode/flip are the suspected
+// no-fallback waits). Stage66 (configured L6) admits the flip org
+// call only: wrapDSIFlipTransaction skips the noop branch when
+// flipReleased, while cursor/gamma/csc wrappers still return the
+// noop success before their FlipOrg check, so they stay held.
+// G14: the effective level is capped at L2, so the noop branch is
+// unreachable in this round; it is retained for the later unlock
+// and now requires the strict DSI identity (peers keep org and are
+// never recorded as gate targets).
+bool XE::dsiGateNoopTarget(IOService *fb) {
+    return callbackXE->dsiGateDual() && callbackXE->adlnOutputWiring.dsi &&
+        ((callbackXE->dsiGateEffectiveLevel()>=4 &&
+          callbackXE->dsiGateEffectiveLevel()<6) ||
+         callbackXE->dsiGateAcceptedReleased()) &&
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+}
+bool XE::dsiGateFlipOrg(IOService *fb) {
+    if(!callbackXE->dsiGateDual() || !callbackXE->adlnOutputWiring.dsi ||
+       !fb || fb->getMetaClass()->getClassSize()<0x4B90)
+        return true;
+    return callbackXE->dsiGateEnter(XELP::DSI::Gate::FlipOrg,
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)));
+}
+
 uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) {
-    const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorImage);return kIOReturnSuccess;}
+    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
+    const int token=beginDSINativeWriterKind(controller,fb,0,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorImage,callbackXE->orgDSICursor[0])(controller,fb,info);
     endDSINativeWriter(token);return result;
 }
 
 uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,int32_t y,bool visible,bool commit) {
-    const int token=beginDSINativeWriter(controller,fb);if(token<0)return kIOReturnNotReady;
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCursorState);return kIOReturnSuccess;}
+    if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
+    const int token=beginDSINativeWriterKind(controller,fb,1,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));if(token<0)return kIOReturnNotReady;
     const auto result=FunctionCast(wrapDSICursorState,callbackXE->orgDSICursor[1])(controller,fb,x,y,visible,commit);
     endDSINativeWriter(token);return result;
 }
@@ -70,45 +146,88 @@ uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,in
 int XE::beginDSIFramebufferWriter(IOService *fb) {
     if(!callbackXE->adlnOutputWiring.dsi)return 0;
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return -1;
-    return beginDSINativeWriter(Display13FBMemory::field<IOService *>(fb,0x1D0),fb);
+    return beginDSINativeWriterKind(Display13FBMemory::field<IOService *>(fb,0x1D0),fb,2,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 }
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;}
+    G64EntryGuard g64Entry(callbackXE,14);
+    // G14 entry evidence before dispatch (incl. FB0): an org call
+    // that never returns leaves entry without exit.
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb) && !callbackXE->dsiGateFlipReleased()) {
+        callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopFlip);
+        recordDSIClient(fb,13,options,kIOReturnSuccess);
+        return finish(kIOReturnSuccess);
+    }
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return finish(kIOReturnNotReady);}
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     endDSINativeWriter(token);
     const uint64_t flags=params ? Display13FBMemory::field<uint32_t>(params,0x34) : 0;
-    recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return result;
+    recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return finish(result);
 }
 
 uint32_t XE::wrapDSIGammaTransaction(IOService *fb,void *transaction,void *params) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopGamma);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIGammaTransaction,callbackXE->orgDSITransaction[1])(fb,transaction,params);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSICscTransaction(IOService *fb,void *transaction,void *matrix,uint64_t options,bool final) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopCsc);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSICscTransaction,callbackXE->orgDSITransaction[2])(fb,transaction,matrix,options,final);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSIPlaneGammaTransaction(IOService *fb,void *transaction,bool post) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopPlaneGamma);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSIPlaneGammaTransaction,callbackXE->orgDSITransaction[3])(fb,transaction,post);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 uint32_t XE::wrapDSISetGammaTable(IOService *fb,uint32_t channels,uint32_t count,uint32_t bits,void *data,bool sync) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;
+    callbackXE->dsiGateTxnEntry(0,fb);
+    const auto finish=[&](uint32_t result) {
+        callbackXE->dsiGateTxnExit(0,result);return result;
+    };
+    if(dsiGateNoopTarget(fb)) {callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopGammaTable);return finish(kIOReturnSuccess);}
+    if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
+    const int token=beginDSIFramebufferWriter(fb);if(token<0)return finish(kIOReturnNotReady);
+    callbackXE->dsiGateTxnOrg(0);
     const auto result=FunctionCast(wrapDSISetGammaTable,callbackXE->orgDSITransaction[4])(fb,channels,count,bits,data,sync);
-    endDSINativeWriter(token);return result;
+    endDSINativeWriter(token);return finish(result);
 }
 
 // Power/backlight use DSI owners. Block only the donor branches that enter
 // unsupported native transport controls; let ordinary OS attributes reach
 // their native implementations under the existing writer lifetime.
 uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t value) {
+    G64EntryGuard g64Entry(callbackXE,4);
     recordDSIClient(fb,7,attribute,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         int token=0;
@@ -140,6 +259,7 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
     }();
     recordDSIClient(fb,7,attribute,result);
     recordDSIAttribute(fb,7,attribute,value,result);
+    callbackXE->dsiG64SetAttrRecord(0,attribute,value,result);
     return result;
 }
 
@@ -218,6 +338,7 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
 }
 
 uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint32_t attribute,uintptr_t value) {
+    G64EntryGuard g64Entry(callbackXE,5);
     recordDSIClient(fb,8,attribute,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         int token=0;

@@ -70,11 +70,23 @@ struct ClockAllocation {
         for(auto &slot:binding)slot=0;
         return true;
     }
-    bool retain(unsigned phy,unsigned pll,uintptr_t owner,const ClockSnapshot &s) {
+    // dualPeer: a certified dual-link DSI panel whose second link (PHY1)
+    // is the same consumer as PHY0 and legitimately shares its boot PLL.
+    // The peer gate then admits exactly that shape -- Display13 layout,
+    // PHY0 retained, PHY1 active and selecting the same PLL, no separate
+    // PHY1 owner/binding -- and ownership is still recorded only in
+    // external[0]/binding[0]; PHY1 must never get its own binding or the
+    // retire/restart exclusive-peer gates would reject our own link.
+    bool retain(unsigned phy,unsigned pll,uintptr_t owner,const ClockSnapshot &s,bool dualPeer=false) {
         if(!owner || phy>=s.slots() || pll>=s.pllCount() || !s.valid() ||
            s.selected(Port(phy))!=pll || (s.enable[pll]&0xCC000000U)!=0xCC000000U)return false;
         if(external[phy])return external[phy]==owner && binding[phy]==pll+1;
-        if(binding[phy] || (s.peers(Port(phy))&(1U<<pll)))return false;
+        if(binding[phy])return false;
+        if(dualPeer) {
+            if(phy!=0 || s.layout!=Layout::Display13 || external[1] ||
+               !s.active(Port(0)) || !s.active(Port(1)) ||
+               s.selected(Port(1))!=pll)return false;
+        } else if(s.peers(Port(phy))&(1U<<pll))return false;
         for(unsigned p=0;p<3;++p)if(p!=phy && binding[p]==pll+1)return false;
         external[phy]=owner;binding[phy]=static_cast<uint8_t>(pll+1);return true;
     }

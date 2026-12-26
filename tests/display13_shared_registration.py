@@ -9,6 +9,7 @@ f='\n'.join(re.search(re.escape(sig)+r'.*?\n\}',s,re.S).group() for sig in [
 code=r'''
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_fb_topology.hpp"
+#include "kern_dsi_own_backing.hpp"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -21,7 +22,12 @@ using Call=IOReturn(*)(IOService*,const OSSymbol*,bool,void*,void*,void*,void*);
 #define FunctionCast(name,addr) reinterpret_cast<Call>(addr)
 template<class T> void put(void *p,unsigned off,T value){memcpy(static_cast<unsigned char*>(p)+off,&value,sizeof(value));}
 struct {IOService *controller{};bool initialized=true,faulted=false;uint32_t sharedNativePrefix{},sharedPoolPrefix{};}display13FBGTT;
-struct {bool memoryFaulted=false;}display13FBPower;
+using IOLock=int;unsigned powerLockDepth=0;
+void IOLockLock(IOLock *p){assert(p && !powerLockDepth);++powerLockDepth;}
+void IOLockUnlock(IOLock *p){assert(p && powerLockDepth==1);--powerLockDepth;}
+static IOLock powerLock;
+struct {IOLock *lock=&powerLock;bool memoryFaulted=false;}display13FBPower;
+static XELP::DSI::OwnBacking::AllocTable dsiOwnGGTTTable;
 IOService *adlnSharedOwner;uintptr_t adlnSharedCallback=0x12345678;
 bool adlnFixedSysMemEnabled=false;unsigned calls=0;int originalResult=0;bool badBinding=false,badInfo=false;
 IOReturn original(IOService *c,const OSSymbol*,bool,void *owner,void*,void *info,void*) {
@@ -86,7 +92,18 @@ int main() {
   if(fits)assert(info[0]==stolen+0x8195000U && XE::adlnRequestedSharedReservation(&c)==info[0]);
   else assert(!display13FBGTT.sharedPoolPrefix);
  }
- assert(cases==2280);printf("PASS %u production shared registration cases: Combo/TC, native prefix, owner, callback, stale layout and failure propagation\n",cases);
+ // A registered fork-owned GGTT segment at/above the reserved
+ // prefix blocks publication (fail closed, original not called).
+ {initialize(c,0x04000000U);put(&c,0x1560,&symbol);display13FBGTT={&c,true,false,0,0};
+  adlnSharedOwner=&owner;adlnFixedSysMemEnabled=false;originalResult=0;badBinding=badInfo=false;
+  display13FBPower.memoryFaulted=false;
+  const auto prefix=0x04000000U+0x195000U;
+  const auto generation=dsiOwnGGTTTable.registerSegment(prefix,4096,1);assert(generation);
+  uint32_t info[3]{};const auto before=calls;
+  assert(XE::wrapDisplay13FramebufferPlatformCall(&c,&symbol,false,&owner,&symbol,info,nullptr)==kIOReturnNotReady);
+  assert(calls==before && !display13FBGTT.sharedPoolPrefix && !powerLockDepth);
+  assert(dsiOwnGGTTTable.unregisterSegment(generation,prefix,4096));}
+ assert(cases==2280);printf("PASS %u production shared registration cases: Combo/TC, native prefix, owner, callback, stale layout, own-segment overlap and failure propagation\n",cases);
 }
 '''.replace('FUNCTIONS',f)
 with tempfile.TemporaryDirectory(prefix='wex-shared-registration-') as d:

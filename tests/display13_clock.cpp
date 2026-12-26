@@ -43,5 +43,13 @@ int main() {
     assert(read(io).status==Status::Complete);
     io.changed=true;assert(read(io).status==Status::Changed);
     io.regs.erase(Squash);assert(read(io).status==Status::NotReady);
+    // G17 next-tier lookup: 38.4MHz ADLP skips RPLU-only
+    // 480000 (307200 -> 556800, never 552000); RPLU sees it.
+    assert(nextFrequency(38400,307200)==556800);
+    assert(nextFrequency(38400,307200,Variant::RPLU)==480000);
+    assert(nextFrequency(38400,556800)==652800);
+    assert(nextFrequency(38400,652800)==0);
+    assert(nextFrequency(24000,312000)==552000);
+    assert(nextFrequency(99999,307200)==0);
     puts("PASS Display13 CDCLK readout: ADLP D0 table, PLL/divider/decimal agreement, native Hz ABI, transition rejection. No clock writes or live qualification.");
 }

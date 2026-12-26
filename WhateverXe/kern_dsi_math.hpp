@@ -13,8 +13,19 @@ inline uint32_t cappedCeil(uint32_t numerator,uint32_t denominator,uint32_t cap)
 }
 inline LinkPlan linkPlan(const Profile &p) {
     LinkPlan r;
-    if(!p.valid() || p.lanes!=4 || p.byteClock!=0 || !p.mode.valid() ||
+    if(!p.valid() || p.transport>1 || p.lanes!=4 || p.byteClock!=0 || !p.mode.valid() ||
        p.clockPrepareZero<p.clockPrepare || p.hsPrepareZero<p.hsPrepare)return r;
+    if(p.transport==1) {
+        // G2 adopt-preserve certificate: exact G1 firmware snapshot for
+        // DRR-WXX. AFE is clock*1; escape/PHY fields stay zero so any
+        // reprogramming consumer (restart plan) remains invalid.
+        const auto &m=p.mode;
+        if(m.clockKHz!=397550 || m.width!=2560 || m.height!=1600)return r;
+        r.afeKHz=m.clockKHz;r.portKHz=r.afeKHz/5;
+        r.htotal=0x059F04FF;r.hsync=0x02530251;
+        r.vtotal=0x0681063F;r.vsync=0x06570653;
+        r.valid=true;return r;
+    }
     const auto &m=p.mode;
     const uint64_t afe=uint64_t(m.clockKHz)*6;
     if(afe>UINT32_MAX)return r;

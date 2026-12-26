@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sys/mman.h>
 #include "kern_display13_boot.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_firmware.hpp"
 #include "kern_xelp_probe.hpp"
 #include "kern_alderlake_s.hpp"
@@ -109,6 +110,8 @@ bool adlnFixedSysMemEnabled=false,display13Offline=false;
 struct {void *lock=&simple,*retireLock=&simple;} display13FBSysMem;
 // IRQ_MODEL
 struct {IOService *controller;IOSimpleLock *lock;uintptr_t base;unsigned admittedPipes;
+ unsigned handlers {},blockedPipes {};
+ Display13FBIRQ::Status status {Display13FBIRQ::Status::Unavailable};
  Display13FBIRQ::State state;} display13FBIRQ;
 bool adlnIRQOwner(IOService *ctl){return display13FBIRQ.controller==ctl;}
 bool adlnWriterMappingBound(){return true;}
@@ -220,6 +223,30 @@ unsigned bootRead(unsigned r,unsigned value){
 uint8_t *image=nullptr;
 Display13OutputWiring board;
 struct XE {
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+ void parseDSIGate(){}
+ void applyDSIGateAccepted(IOService*,bool,bool,bool&,uint64_t*){}
+
  bool display13FramebufferRequested=true,display13BootReady=false,tglActive=true,adlpDisplaySelected=true;
  bool dsiFreePlane=false,dsiFreeScaler=false,dsiDetachPath=false,dsiRemovePath=false,dsiPipeMap=false;
  bool display13DSIModeHooksReady=false,dsiNativeWriterHooksReady=false,dsiBootProbeReady=false,dsiCacheHooksReady=false;
@@ -239,6 +266,8 @@ struct XE {
  bool adlnNativeReady=false;
  XELP::Profile xeProfile=XELP::identify(0x46A68086,1);
  XELP::DSI::Boot dsiBoot;
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
+ XELP::DSI::PrefixReceipt dsiPrefixReceipt;
  unsigned display13AltDDI=UINT32_MAX,display13PreparedDDI=UINT32_MAX;
  void *tglObservationController=nullptr,*adlnTopologyController=nullptr,*adlnPlatform=nullptr,*tglPlatformCopy=nullptr,*currentFramebuffer=nullptr;
  Display13BootSelection display13Selection;

@@ -8,6 +8,7 @@ source=read_source(root/'WhateverXe/kern_xe.cpp')
 functions='\n'.join(re.search(r'(?:bool|uint32_t) XE::'+name+r'\(.*?\n\}',source,re.S)[0] for name in ['releaseDSILogical','setDSIPresentation','wrapDSISetDisplayMode','wrapDSIGetCurrentMode','wrapDSIPixelInfo','wrapDSIValidateDetailed'])
 code=r'''
 #include "kern_dsi_native_mode.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_dsi_native_backing.hpp"
 #include <cassert>
 #include <cstdio>
@@ -39,10 +40,36 @@ struct {IOLock *lock=nullptr;unsigned dsiNativeWriters=0;struct {unsigned wmPend
 bool dsiModeTarget(IOService *f){return f==dsiFixedMode.framebuffer;}
 bool dsiModeCoherent(IOService *){return true;}
 bool dsiLifecycleTarget(IOService *f,OSObject *){return dsiModeTarget(f);}
+bool dsiGateStrictTarget(IOService *f,OSObject *){return dsiModeTarget(f);}
 bool dsiPendingTarget(IOService *){return true;}
 const Timing *dsiPresentation(uint32_t mode){return mode==2 ? &dsiFixedMode.requested : &dsiFixedMode.timing;}
 bool dsiPublishedTarget(IOService *f){return field<uintptr_t>(f,0x4348)==0x100000;}
 struct XE {
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
+ bool dsiGateBackingReleased()const{return XELP::DSI::Gate::backingReleased(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+
  XELP::DSI::Profile dsiProfile;uintptr_t dsiModeCPU[4]{},dsiComputeGeometry=0;
  bool dsiArmedBackingOwned(IOService *f,OSObject *){return dsiPublishedTarget(f);}
  static bool dsiNativeUpdateAllowed(IOService *){return !dsiFixedMode.changingThread && !dsiFixedMode.presentationFault;}

@@ -11,6 +11,8 @@
 #include "kern_dsi_sleep_image.hpp"
 #include "kern_tgl_tc_boot.hpp"
 #include "kern_dsi_boot.hpp"
+#include "kern_dsi_gate.hpp"
+#include "kern_dsi_native_cache.hpp"
 #include "kern_dsi_apple_timing.hpp"
 #include "kern_dsi_ggtt.hpp"
 #include "kern_dsi_surface.hpp"
@@ -45,7 +47,7 @@
 class IOPCIDevice;
 class IOInterruptEventSource;
 namespace Display13Clock { struct Readout; }
-namespace Display13WM { struct Latch; }
+namespace Display13WM { struct Latch; struct Plan; }
 namespace XELP { namespace DSI { struct Profile; } }
 namespace EDPTrainingRate { struct WriteOutcome; }
 
@@ -186,6 +188,405 @@ private:
     XELP::DSI::Profile dsiProfile;
     uint32_t dsi60HzClockKHz {};
     XELP::DSI::Boot dsiBoot;
+    // G3 live-gate receipt (WEXDSILiveGate, 24x uint64, root property).
+    // Diagnostic only: recording a gate never changes its decision.
+    // Field map lives in diag-g3 decode notes; keep indices stable.
+    uint64_t dsiLiveGate[24] {};
+    // G4 prefix-proof receipt; member storage keeps the bootstrap frame
+    // inside its stack budget (published as WEXDSIPrefixReceipt/Handoff).
+    XELP::DSI::PrefixReceipt dsiPrefixReceipt;
+    void publishDSILiveGate();
+    // G8 bind receipt (WEXDSIBindReceipt, 48x uint64, root property).
+    // Diagnostic only: recording a bind gate never changes its decision.
+    // Field map lives in kern_dsi_adapter_boot.inc; keep indices stable.
+    uint64_t dsiBindReceipt[48] {};
+    void publishDSIBindReceipt();
+    // G13 graded gate (kern_dsi_gate.hpp): configured level from
+    // -wex-dsi-gate0..gate7, default 2, effective only when
+    // dsiProfile.transport==1. G14 hard-caps the effective level at
+    // L2. Receipts are member storage (16 + 80 words, no stack
+    // growth) published as WEXDSIGateReceipt/WEXDSIGateReceipt2.
+    // G14 publication is deferred: enter/complete/fail/noop only
+    // update member state under a trylock and mark dirty; they never
+    // call setProperty, so they are safe under any caller lock.
+    // flushDSIGateReceipt() runs only at known lock-free points,
+    // copies into member staging under trylocks and publishes after
+    // releasing the receipt lock. A contended flush keeps dirty.
+    uint32_t dsiGateLevel {2};
+    bool dsiGateBlocked {};
+    uint64_t dsiGateReceipt[16] {};
+    uint64_t dsiGateReceiptExt[80] {};
+    uint64_t dsiGateStaging[16] {},dsiGateStagingExt[80] {};
+    volatile uint32_t dsiGateLock {},dsiGatePublishLock {};
+    volatile uint32_t dsiGateDirty {};
+    // Evidence overlay for ext[8..79] (counters overlay ext[50..71]) (heartbeat, read-only register
+    // snapshot, WM dual-canonical shadow plans, veto IRQ snapshot).
+    // Written only at their one-shot capture points, assembled into
+    // staging at flush; never read back for a decision.
+    uint64_t dsiGateEvidence[72] {};
+    volatile uint32_t dsiGateEvidenceValid {};
+    // Atomic hot-path counters for ext[50..71] plus the receipt
+    // totals they overlay ([13] noop total, [5] block count,
+    // ext[2] sharedBlocked count). Saturating; see kern_dsi_gate.hpp.
+    uint64_t dsiGateCounters[22] {};
+    uint64_t dsiGateNoopTotal {},dsiGateBlockTotal {},
+        dsiGateSharedBlockTotal {};
+    volatile uint32_t dsiGateHeartbeatDone {},dsiGateHeartbeatStopped {};
+    // G15r stage trace (WEXDSIG15Trace, 80 words; layout in
+    // kern_dsi_gate.hpp). Member storage only; mark never publishes,
+    // flushDSIGateReceipt publishes it at the same lock-free points.
+    uint64_t dsiG15Trace[80] {},dsiG15TraceStaging[80] {};
+    // G16 pre-veto WM observation (WEXDSIG16WMReceipt, 64 words;
+    // layout in kern_dsi_gate.hpp). One-shot, member storage only:
+    // the helper fills the receipt under FB mutex + owner lock,
+    // release-stores dsiG16Valid, and flushDSIGateReceipt copies
+    // to staging and publishes at its lock-free points. Valid is
+    // never cleared, so a concurrent flush cannot tear the copy.
+    uint64_t dsiG16Receipt[64] {},dsiG16Staging[64] {};
+    volatile uint32_t dsiG16Done {},dsiG16Valid {};
+    // G17 read-only hardware WM/latch verification
+    // (WEXDSIG17WMHardwareReceipt, 80 words; layout in
+    // kern_dsi_gate.hpp). Filled by the same one-shot pre-veto
+    // helper as G16, published the same way; never read back
+    // for a decision and never fills program/latch state.
+    uint64_t dsiG17Receipt[80] {},dsiG17Staging[80] {};
+    volatile uint32_t dsiG17Valid {};
+    // G19 read-only latch dry run
+    // (WEXDSIG18LatchDryRunReceipt v2, 96 words; layout in
+    // kern_dsi_gate.hpp). Same one-shot pre-veto helper and
+    // publication path as G16/G17; zero register writes.
+    uint64_t dsiG18Receipt[96] {},dsiG18Staging[96] {};
+    uint64_t dsiG18Context[48] {};
+    volatile uint32_t dsiG18Valid {};
+    // G20/stage60 first true write (WEXDSIG20WritebackReceipt,
+    // 352 words; layout in kern_dsi_gate.hpp). One-shot
+    // pre-veto identity writeback rounds after the G16-G19
+    // capture and before the veto poisons state; member
+    // storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG20Receipt[352] {},dsiG20Staging[352] {};
+    uint64_t dsiG20Context[72] {};
+    volatile uint32_t dsiG20Done {},dsiG20Valid {};
+    // G21/stage61b WM program + donor latch + restore
+    // (WEXDSIG21WMProgramReceipt, 352 words; layout in
+    // kern_dsi_gate.hpp). One-shot pre-veto after the G16-G19
+    // capture, replacing the G20 rounds this round; member
+    // storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG21Receipt[352] {},dsiG21Staging[352] {};
+    uint64_t dsiG21Context[640] {};
+    volatile uint32_t dsiG21Done {},dsiG21Valid {};
+    // G22/stage62 DBUF layout true write + WM reprogram +
+    // latch + restore (WEXDSIG22DBUFReceipt, 432 words; layout
+    // in kern_dsi_gate.hpp). One-shot pre-veto after the
+    // G16-G19 capture, replacing the G21 program this round;
+    // member storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG22Receipt[432] {},dsiG22Staging[432] {};
+    uint64_t dsiG22Context[640] {};
+    volatile uint32_t dsiG22Done {},dsiG22Valid {};
+    // G23/stage63a2 fork-owned backing allocate/pattern/
+    // discard (WEXDSIG23BackingReceipt v2, 512 words; layout
+    // in kern_dsi_gate.hpp). One-shot pre-veto after the
+    // G16-G19 capture, replacing the G22 program this round;
+    // member storage only, published by flushDSIGateReceipt.
+    uint64_t dsiG23Receipt[512] {},dsiG23Staging[512] {};
+    uint64_t dsiG23Context[640] {};
+    volatile uint32_t dsiG23Done {},dsiG23Valid {};
+    // Read-only WM dual-plan/CDCLK evaluation before the accepted
+    // veto poisons state. Result cannot change the veto.
+    void dsiGateCapturePreVetoWM(IOService *that);
+    void dsiGateG18DryRun(const void *context);
+    // G20 identity writeback; own lock acquisition (FB mutex ->
+    // owner, released around trigger/arm exactly as
+    // adlnWMEnable). Result cannot change the veto.
+    void dsiGateG20Writeback(IOService *that);
+    // G21 WM program/latch/restore; own lock acquisition,
+    // permit windows around adlnWMEnable and the restore arm.
+    // Result cannot change the veto.
+    void dsiGateG21WMProgram(IOService *that);
+    // G22 DBUF relayout/WM reprogram/latch/restore; own lock
+    // acquisition, permit windows around the DBUF wraps,
+    // adlnWMEnable and the restore arm. Result cannot change
+    // the veto.
+    void dsiGateG22DBUF(IOService *that);
+    // G23b fork-owned backing alloc/pattern/discard; own
+    // lock acquisition, empty-list windows around the PTE
+    // install and scratch discard. Result cannot change
+    // the veto.
+    void dsiGateG23Backing(IOService *that);
+    void flushDSIGateReceipt();
+    void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
+                    uint32_t ownershipAdd=0);
+    void dsiG15Own(uint32_t ownershipAdd);
+    void dsiG15Word(unsigned index,uint64_t value);
+    // Read-only CDCLK snapshot into trace slot 0 (allocate) or 1
+    // (heartbeat). Pure MMIO read + decode: deliberately not
+    // adlnClockReadout, whose failure path latches clockFaulted and
+    // overwrites c.clock -- a diagnostic must not fault the chain
+    // it observes. Caller holds no c.lock/native mutex.
+    void dsiG15CaptureClock(unsigned slot,
+                            XELP::DSI::Gate::Stage sampleStage);
+    bool dsiGateDual() const {return dsiProfile.transport==1;}
+    uint32_t dsiGateEffectiveLevel() const {
+        return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);
+    }
+    // Stage64a: configured L4 releases Accepted+ModeNoop only.
+    bool dsiGateAcceptedReleased() const {
+        return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);
+    }
+    bool dsiGateBackingReleased() const {
+        return XELP::DSI::Gate::backingReleased(dsiGateLevel);
+    }
+    bool dsiGateFlipReleased() const {
+        return XELP::DSI::Gate::flipReleased(dsiGateLevel);
+    }
+    // Stage67: direct ConfigureVBL calls also sync the native
+    // controller VBL state word (see kern_dsi_gate.hpp).
+    bool dsiGateVblSyncReleased() const {
+        return XELP::DSI::Gate::vblSyncReleased(dsiGateLevel);
+    }
+    // G64 receipt (WEXDSIG64Receipt, 128 words; v9, stage64l
+    // control: layout identical to 64k, publishFB disabled):
+    // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
+    // [2]=accepted conditions [3]=pre|vetoed<<8|final<<16
+    // [4]=pcode cmd8 groups attempted [5]=pcode data count
+    // [6..9]=first 8 pcode DATA packed [10]=pcode deviant writes
+    // [11]=window pcode passed writes (64c: must stay 0)
+    // [12]=pcode cmd8 mailbox writes blocked (64c interception)
+    // [13]=heartbeat seconds [14]=last action kind|code<<8|ms<<16
+    // [15]=blocked gate total [16]=noop total
+    // [17]=mode noop [18]=flip noop [19]=cursor noop (img+state)
+    // [20]=gamma-family noop [21..24]=first ms: accepted release,
+    // mode noop, flip noop, pcode cmd8 blocked
+    // [25]=publisher ticks [26]=accel field 0xC0 nonzero now
+    // [27]=accel field ever nonzero [28]=accel first ms
+    // [29]=shared owner nonzero [30]=last entry kind|id<<8|ms<<16
+    // [31]=entry enter total [32..47]=entry enter[16]
+    // [48..63]=entry exit[16] [64..79]=entry first ms[16]
+    // [80..91]=IRQ delta since accepted: interrupts vblanks0
+    // flips0 underruns0 dsbErrors0 collectFailures foreign rawOr0
+    // processIRQ processDE configureVBLReq configureVBLSuppressed
+    // [92]=irq enabled|faulted<<8|active<<16|configured<<24
+    // [93]=heartbeat-publisher lag [94]=newUserClient calls
+    // [95]=last client type|bound<<8|started<<16|reg<<24|result<<32
+    // [96]=client first ms [97]=client last ms
+    // [98]=startedController first-seen ms (publisher sample)
+    // [99]=registered 0x1BF8 first-seen ms [100]=started now
+    // [101]=registered now.
+    // Stage64g overlay (record-only service publication):
+    // [102]=controller children: total|fb<<8|fbActive<<16|
+    // agdc<<24|agdcActive<<32|other<<40|ctlInactive<<48|
+    // ctlHasProvider<<56 (service plane, publisher sample)
+    // [103]=provider children: total|fb<<8|agdc<<16|boot<<24|
+    // bootActive<<32|fb0Inactive<<40|fb0InPlane<<48|
+    // agdcInPlane<<56
+    // [104]=last setAttribute attr|value32<<32
+    // [105]=last setAttribute result|src<<32 (0=DSI 1=TGL)
+    // [106]=last setAttribute ms
+    // [107]=first setAttribute attr|value32<<32
+    // [108]=AGDC callback calls (incl. refused)
+    // [109]=AGDC callback last event|result<<32
+    // [110]=RegisterAGDCCallback calls|last result<<32
+    // [111]=service sample count.
+    // Stage64h overlay (record-only phase pinning; 64g photo
+    // was the s=9 first pair, fb/agdc=0 could be not-yet):
+    // [112..117]=first-seen ms (publisher 1s sample, 0=never):
+    // fb, fbActive, agdc, agdcActive, boot, bootActive
+    // [118]=first setAttribute ms [119]=phase pair printed.
+    // Stage64i overlay (guarded FB publication fix): native
+    // controller start succeeded (started in conditions) yet
+    // no FB/AGDC service-plane child ever appeared (64h first
+    // all zero past setAttribute 40.2s); WEX never called
+    // attach/registerService. One-shot, >=15s after started
+    // first-seen, gate4 only: for each controller FB slot
+    // (0xD60+i) validated by class size + owner field 0x1D0,
+    // if not in service plane and provider is null attach to
+    // controller, then registerService. Never detach, never
+    // re-parent a FB that already has another provider.
+    // Stage67 overlay (VBL state sync; reuses the dead 64j/64k
+    // publishFB words [122..127], publishFB has been off since
+    // 64l and intent stayed 0): [122]=sync applied count
+    // [123]=last ConfigureVBL packed (enabled|getLock<<1|
+    // pipe<<2|valid<<4|sync<<5|stateBefore<<8|stateAfter<<16|
+    // status<<24|ms32<<32) [124..127]=last 4 packed, oldest
+    // first. State = controller+0xE14+4*pipe low byte.
+    // Stage64k overlay (capture only; 64j photos had no WEX
+    // line because attach/register run inside the publisher
+    // tick and a hang there stops the alive group while
+    // userspace flood buries the phase lines): heartbeat
+    // 64m: mark print removed, count only (hb/pub/ph/
+    // intent/stage/cli/fb/irq, atomics only, reschedule
+    // before print). [126]=intent|publisherStage<<8|
+    // markerPrints<<16 (intent 0 idle 1 slot-scan 2 attach
+    // 3 pre-register scan 4 register, latched before the
+    // action and cleared after it returns; stage 0 idle
+    // 1 sample-head 2 sampleServices 3 publishFB 4 flush
+    // 5 print) [127]=intent start ms (0 when idle).
+    // [120]=attach word: per-FB byte (present|provCode<<1|
+    // attachOk<<4|registerCalled<<5|inPlaneAfter<<6;
+    // provCode 0 null 1 controller 2 PCI provider 3 other)
+    // |attempted<<24 [121]=attach attempt ms [122..127]=0.
+    // Entry ids: 0 newUserClient 1 getApertureRange
+    // 2 getPixelInformation 3 getAttributeForConnection
+    // 4 setAttribute 5 setAttributeForConnection 6 getAttribute
+    // 7 configureVBL 8 getDisplayModes 9 getDisplayModeCount
+    // 10 getInformationForDisplayMode 11 getCurrentDisplayMode
+    // 12 getOnlineInfo 13 setDisplayMode 14 flipTransaction
+    // 15 enableController. Enter without exit = stuck inside.
+    // Member storage; flushDSIGateReceipt publishes, SYSLOG
+    // lines at parse/release carry the same facts to the
+    // OpenCore file log (receipt persistence before 64).
+    uint64_t dsiG64Receipt[128] {},dsiG64Staging[128] {};
+    volatile uint32_t dsiG64Valid {};
+    volatile uint32_t dsiG64PcodeStage {};
+    volatile uint64_t dsiG64PcodeGroups {},dsiG64PcodeDataCount {},
+        dsiG64PcodeDeviant {},dsiG64PcodeWindowPassed {},
+        dsiG64PcodeCmd8Blocked {},dsiG64Heartbeat {},
+        dsiG64LastAction {},dsiG64FirstMs[4] {},
+        dsiG64EntryEnter[16] {},dsiG64EntryExit[16] {},
+        dsiG64EntryFirstMs[16] {},dsiG64IrqBase[12] {},
+        dsiG64Publisher {},dsiG64AccelEver {},dsiG64AccelFirstMs {},
+        dsiG64LastEntry {},dsiG64ClientCalls {},dsiG64ClientLast {},
+        dsiG64ClientFirstMs {},dsiG64ClientLastMs {},
+        dsiG64StartedFirstMs {},dsiG64RegisteredFirstMs {},
+        dsiG64SvcCtl {},dsiG64SvcProvider {},dsiG64SvcSamples {},
+        dsiG64SetAttrFirst {},dsiG64SetAttrLast {},
+        dsiG64SetAttrLastResult {},dsiG64SetAttrLastMs {},
+        dsiG64AgdcCbCalls {},dsiG64AgdcCbLast {},
+        dsiG64AgdcRegCalls {},dsiG64AgdcRegLast {},
+        dsiG64SvcFirstMs[6] {},dsiG64SetAttrFirstMs {},
+        dsiG64PhasePrinted {},dsiG64AttachWord {},
+        dsiG64AttachMs {},dsiG64AttachDone {},
+        dsiG64PubPhase {},dsiG64PubPhaseMs {},
+        dsiG64SlotWord {},dsiG64RegWord {},
+        dsiG64PubIntent {},dsiG64PubIntentMs {},
+        dsiG64PubStage {},dsiG64MarkerPrints {},
+        dsiG67VblSyncCount {},dsiG67VblLast {},
+        dsiG67VblHist[4] {},
+        // Stage68 invoke/register/setState record-only evidence
+        // (WEX68InvokeReceipt, assembled at flush; see boot.inc).
+        dsiG68FlipInvoke {},dsiG68VblInvoke {},
+        dsiG68FlipLastPipe {},dsiG68FlipLastMs {},
+        dsiG68VblLastPipe {},dsiG68VblLastMs {},
+        dsiG68RegVbl {},dsiG68RegFlip {},dsiG68RegOther {},
+        dsiG68RegVblResult {},dsiG68RegFlipResult {},
+        dsiG68RegLastType {},dsiG68SetState {},
+        dsiG68SetStateLast {},dsiG68SetStateLastMs {},
+        dsiG68HookWord {},
+        // Stage69 record expansion (WEX69InvokeReceipt): register
+        // ring 24x4 words, setState ring 8x3, mode ring 8x3.
+        dsiG69RegSeq {},dsiG69RegHist[96] {},
+        dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
+        dsiG69ModeSeq {},dsiG69ModeHist[24] {},
+        dsiG69ModeBranch {};
+    uint32_t dsiG64PcodeData[8] {};
+    // Record + admit/intercept one gated action. target is the
+    // caller's strict DSI identity verdict for Target actions; a
+    // non-target Target action is admitted and records nothing.
+    // Intercepted callers return benignly and latch no fault
+    // (accepted veto excepted).
+    bool dsiGateEnter(XELP::DSI::Gate::Action action,bool target=true);
+    void dsiGateComplete(XELP::DSI::Gate::Action action,bool target=true);
+    void dsiGateFail(XELP::DSI::Gate::Action action,uint64_t code,
+                     bool target=true);
+    void dsiGateNoop(uint32_t kind=0);
+    // Transaction evidence (dual-link only): flip/mode entry+exit,
+    // org call counts, last result and entry time, FB0 vs peer.
+    // kind: 0=flip transaction family, 1=setDisplayMode.
+    void dsiGateTxnEntry(uint32_t kind,IOService *fb);
+    void dsiGateTxnExit(uint32_t kind,uint32_t result);
+    void dsiGateTxnOrg(uint32_t kind);
+    // G14 vblank heartbeat window: first IRQ enable -> adopt, no
+    // locks held, 1100ms (G19). Returns false when the level
+    // must stop
+    // (no delivered vblank): IRQ is disabled and adopt is skipped.
+    bool dsiGateHeartbeat(IOService *controller);
+    // Read-only evidence capture (0x45270/0x4438C/DDB) from a caller
+    // that already proved pipe0 powered; first capture wins.
+    void dsiGateCaptureRegs(uintptr_t base);
+    // WM dual-canonical shadow plans (4060 adopted vs 2880 shadow):
+    // levels/minimum/allocation margin recorded only, never used.
+    void dsiGateWMShadow(const Display13WM::Plan &canonical,
+                         const Display13WM::Plan &shadow);
+    // Out-of-line so the parse/veto locals never grow the
+    // display13BoardWiring / framebufferStart stack frames.
+    void parseDSIGate();
+    // Strict gate target identity; static member (not a free helper)
+    // because it reads callbackXE/adlnOutputWiring. Defined in
+    // kern_dsi_adapter_lifecycle.inc (state.inc is anonymous-namespace).
+    static bool dsiGateStrictTarget(IOService *fb,OSObject *path);
+    // 62/G22 DBUFWrite permit consumption; static member (not a
+    // free helper) because it reads callbackXE private fields.
+    static bool g22DbufPermitConsume(bool cursor,OSObject *plane,
+        IOService *fb,uint32_t start,uint32_t end,bool wait,
+        bool gateTarget);
+    // 64a PCODE command 8 narrow pass/observe; static members
+    // (not free helpers) because they read callbackXE privates.
+    static bool g64PcodeCallerOk(uintptr_t caller);
+    // Stage64c trace: kind 1=gate admitted 2=gate blocked
+    // 3=noop(code=NoopKind) 4=pcode cmd8 blocked
+    // 5=accepted release. Gate4 only; updates last action +
+    // first-times, throttled SYSLOG. Never writes hardware.
+    void dsiG64Trace(uint32_t kind,uint32_t code);
+    // Stage64d record-only entry evidence: enter/exit counts +
+    // first ms + last entry. Atomic stores only; never prints,
+    // never publishes, never writes hardware (gate4 only).
+    void dsiG64Entry(uint32_t id,bool enter);
+    // Stage64e record-only: newUserClient admission evidence.
+    void dsiG64ClientRecord(uint32_t type,bool bound,bool started,
+        bool registered,uint32_t result);
+    // Stage64g record-only: which setAttribute calls arrived
+    // (64f: id4 x3 was the only entry ever entered), and
+    // whether AGDC ever registered/called back. Atomic stores
+    // only; never publishes, never writes hardware.
+    void dsiG64SetAttrRecord(uint32_t src,uint32_t attribute,
+        uint64_t value,uint32_t result);
+    void dsiG64AgdcRecord(bool isRegister,uint32_t event,
+        uint32_t result);
+    void dsiG64SampleServices();
+    void dsiG64PublishFB();
+    struct G64EntryGuard {
+        XE *xe;uint32_t id;
+        G64EntryGuard(XE *x,uint32_t i):xe(x),id(i) {
+            if(xe)xe->dsiG64Entry(id,true);
+        }
+        ~G64EntryGuard() {if(xe)xe->dsiG64Entry(id,false);}
+    };
+    void dsiG64CaptureIrqBase();
+    void dsiG64StartHeartbeat();
+    static void dsiG64HeartbeatTick(void *,void *);
+    static void dsiG64PublisherTick(void *,void *);
+    static void g64PcodeObserve(uint64_t reg,uint32_t value,
+        uintptr_t caller);
+    static bool dsiGateNoopTarget(IOService *fb);
+    static bool dsiGateFlipOrg(IOService *fb);
+    void applyDSIGateAccepted(IOService *that,bool started,
+                              bool irqEnabled,bool &accepted,
+                              uint64_t *acceptedReceipt);
+    // G11 updateCache receipt (WEXDSIUpdateCacheReceipt + FirstFailure +
+    // HardFailure, 112x uint64 each, root properties). Last call plus
+    // frozen first/hard failures: after a latch every later call fails
+    // on !memoryFaulted, so the root cause must be frozen. Field map in
+    // kern_dsi_adapter_boot.inc; keep indices stable.
+    uint64_t dsiUpdateCacheReceipt[112] {},dsiUpdateCacheFirstFail[112] {},
+        dsiUpdateCacheHardFail[112] {};
+    uint64_t dsiUpdateCacheCalls {},dsiUpdateCacheFailures {},
+        dsiUpdateCacheSuccesses {},dsiUpdateCacheSoft {},dsiUpdateCacheHard {},
+        dsiUpdateCacheFirstFailCall {},dsiUpdateCacheFirstHardCall {},
+        dsiUpdateCacheFirstSuccessCall {};
+    bool dsiUpdateCacheEverSucceeded {};
+    uint32_t dsiUpdateCacheClass {}; // 0 ok 1 soft 2 hard 3 already-faulted
+    volatile uint32_t dsiUpdateCacheReceiptLock {};
+    // Publish staging and capture scratch live in members, not on the
+    // stack: three 112-word copies alone exceed the 2048-byte kernel
+    // frame budget checked by tools/check_boot_stack.py. Staging is
+    // serialized by its own lock; scratch is only touched under c.lock.
+    uint64_t dsiUpdateCachePublish[3][112] {};
+    volatile uint32_t dsiUpdateCachePublishLock {};
+    // Receipt being filled; only touched under c.lock (entry paths
+    // that cannot take c.lock never touch it).
+    uint64_t dsiUpdateCacheScratch[112] {};
+    XELP::DSI::NativeCache::Detail dsiUpdateCacheDetail;
+    XELP::DSI::NativeCache::View dsiUpdateCacheView;
+    void publishDSIUpdateCacheReceipt(unsigned mask);
     XELP::DSI::GGTTMode dsiGGTT;
     bool prepareDSIFirmware(IOService *);
     bool dsiResourcesReady {};
@@ -364,12 +765,13 @@ private:
     bool discardDSINativeBacking(IOService *);
     void probeDSINativeBacking(IOService *);
     bool dsiBackingAttempted {};
-    uint32_t dsiBackingStage {};
+    uint32_t dsiBackingStage {},dsiBackingAttempts {};
     static uint32_t wrapDSIBackingAllocate(OSObject *,void *,uint32_t);
     static uint32_t wrapDSIBackingFree(OSObject *,void *,uint32_t);
 
     mach_vm_address_t orgDSICursor[2] {};
     static int beginDSINativeWriter(IOService *,IOService *);
+    static int beginDSINativeWriterKind(IOService *,IOService *,uint32_t,uintptr_t);
     static void endDSINativeWriter(int);
     static uint32_t wrapDSICursorImage(IOService *,IOService *,void *);
     static uint32_t wrapDSICursorState(IOService *,IOService *,int32_t,int32_t,bool,bool);
@@ -557,6 +959,7 @@ private:
 	static void wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop);
 	mach_vm_address_t orgDisplay13FBIRQ[5] {};
 	mach_vm_address_t orgDisplay13FBSWIRQ {};
+	mach_vm_address_t orgDisplay13FBInvoke[4] {};
 	mach_vm_address_t adlnWorkLoopInGate {},adlnWorkLoopOnThread {};
 	mach_vm_address_t adlnWorkLoopTryClose {},adlnWorkLoopOpen {};
 	__attribute__((noinline)) bool processDisplay13FramebufferIRQ(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
@@ -566,7 +969,12 @@ private:
 	static void wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t *aux,uint32_t *hotplug);
 	static bool wrapDisplay13FBProcessIRQ(IOService *controller);
 	static void wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *source,int count);
+	static void wrapDisplay13FBInvokeFlip(IOService *controller,uint32_t pipe);
+	static void wrapDisplay13FBInvokeVBL(IOService *controller,uint32_t pipe);
+	static IOReturn wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (*handler)(OSObject *,void *),OSObject *target,void *refcon,void **handle);
+	static IOReturn wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_t state);
     void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
+    void captureDSIBoot(volatile uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool,bool);
 	void adlnBootstrap(IOPCIDevice *pci);
 	uint16_t tglDeviceId {0}; // Physical PCI ID, not a DeviceProperties override.
 	mach_vm_address_t orgTGLEnableCombo {}, orgTGLEngineEnable {}, orgTGLEngineDisable {};

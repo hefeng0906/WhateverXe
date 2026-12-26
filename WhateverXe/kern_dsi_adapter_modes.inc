@@ -151,6 +151,11 @@ void XE::recordDSIClient(IOService *fb,unsigned event,uint64_t argument,uint32_t
 }
 
 bool XE::bindDSIFixedMode(IOService *fb,const XELP::DSI::Profile &profile) {
+    // G13: bindFixedMode rides with adopt at L1. G14 strict target.
+    const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+    if(profile.transport==1 &&
+       !dsiGateEnter(XELP::DSI::Gate::FixedMode,gateTarget))return false;
     auto &c=display13FBPower;auto &o=dsiFixedMode;
     if(!display13DSIModeHooksReady || adlnOutputWiring.dsi!=1 || !c.lock || !fb ||
        fb->getMetaClass()->getClassSize()<0x4B90 || !profile.valid())return false;
@@ -181,6 +186,8 @@ bool XE::bindDSIFixedMode(IOService *fb,const XELP::DSI::Profile &profile) {
     o.ready=dsiModeCoherent(fb);
     fb->setProperty("WEXDSIFixedModeReady",o.ready);
     recordDSIClient(fb,0,XELP::DSI::AppleAdapter::FixedModeID,o.ready);
+    if(o.ready)dsiGateComplete(XELP::DSI::Gate::FixedMode,gateTarget);
+    else dsiGateFail(XELP::DSI::Gate::FixedMode,result,gateTarget);
     return o.ready;
 }
 
@@ -231,6 +238,7 @@ uint32_t XE::wrapDSIDDC(IOService *fb,uint32_t block,uint8_t *data,uint64_t *len
 // sink. Answer only for the real adopted path and its immutable fixed mode;
 // its synthetic profile descriptor is supplied without touching AUX power.
 uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,uint8_t *edid) {
+    G64EntryGuard g64Entry(callbackXE,12);
     if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
@@ -245,8 +253,14 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
     if(!online || !edid)return kIOReturnBadArgument;
     *online=0;bzero(edid,128);
     DSIModeScope scope(fb);
+    // G13 L4: online=1 on the retained GOP surface without a backing
+    // probe or native-update admission; L5+ keep the full check.
+    const bool gateOnline=callbackXE->dsiGateDual() &&
+        (callbackXE->dsiGateEffectiveLevel()==4 ||
+         callbackXE->dsiGateBackingReleased());
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
-        path && path==Display13FBMemory::singlePath<OSObject *>(fb) && dsiNativeUpdateAllowed(fb);
+        path && path==Display13FBMemory::singlePath<OSObject *>(fb) &&
+        (gateOnline || dsiNativeUpdateAllowed(fb));
     uint8_t descriptor[128];
     const bool described=ready && XELP::DSI::AppleAdapter::makePanelEDID(dsiFixedMode.mode,descriptor);
     if(described){*online=1;memcpy(edid,descriptor,sizeof(descriptor));dsiAdvertisePresentation(fb);}
@@ -258,13 +272,18 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
 // normal-transcoder timing conversion. DSI already has a qualified GOP and
 // fixed timing. Publish that same current mode under the native FB mutex.
 uint32_t XE::wrapDSIGetCurrentMode(IOService *fb,int32_t *mode,int32_t *depth) {
+    G64EntryGuard g64Entry(callbackXE,11);
     if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     DSIModeScope scope(fb);
+    const bool gateOnline=callbackXE->dsiGateDual() &&
+        (callbackXE->dsiGateEffectiveLevel()==4 ||
+         callbackXE->dsiGateBackingReleased());
     const bool ready=scope.lock && dsiModeTarget(fb) && dsiModeCoherent(fb) &&
         Display13FBMemory::field<uint8_t>(fb,0x1E0) &&
-        ((dsiFixedMode.changingThread && dsiFixedMode.changingThread==reinterpret_cast<uintptr_t>(current_thread())) || dsiNativeUpdateAllowed(fb));
+        (gateOnline ||
+         (dsiFixedMode.changingThread && dsiFixedMode.changingThread==reinterpret_cast<uintptr_t>(current_thread())) || dsiNativeUpdateAllowed(fb));
     if(ready) {
         const uint32_t fixed=dsiFixedMode.presentationReady ? dsiFixedMode.activeMode : dsiFixedMode.clientMode;
         memcpy(reinterpret_cast<uint8_t *>(fb)+0x4250,&fixed,sizeof(fixed));
@@ -374,6 +393,7 @@ uint32_t XE::wrapDSIValidateMode(IOService *fb,int32_t mode,const void **descrip
 }
 
 uint32_t XE::wrapDSIGetModes(IOService *fb,int32_t *modes) {
+    G64EntryGuard g64Entry(callbackXE,8);
     recordDSIClient(fb,3,modes!=nullptr,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModes,callbackXE->orgDSIMode[2])(fb,modes);
@@ -387,6 +407,7 @@ uint32_t XE::wrapDSIGetModes(IOService *fb,int32_t *modes) {
 }
 
 uint32_t XE::wrapDSIGetModeCount(IOService *fb) {
+    G64EntryGuard g64Entry(callbackXE,9);
     recordDSIClient(fb,4,0,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModeCount,callbackXE->orgDSIMode[3])(fb);
@@ -397,6 +418,7 @@ uint32_t XE::wrapDSIGetModeCount(IOService *fb) {
 }
 
 uint32_t XE::wrapDSIPixelInfo(IOService *fb,int32_t mode,int32_t depth,int32_t aperture,void *info) {
+    G64EntryGuard g64Entry(callbackXE,2);
     if(dsiModeTarget(fb) && !aperture && !XELP::DSI::AppleAdapter::framebufferDepth(depth))return kIOReturnBadArgument;
     const auto result=FunctionCast(wrapDSIPixelInfo,callbackXE->orgDSIPixelInfo)(fb,mode,depth,aperture,info);
     if(dsiModeTarget(fb)) {
@@ -452,6 +474,7 @@ bool XE::wrapDSIScalerSupport(void *scaler,uint32_t outputW,uint32_t outputH,
 }
 
 uint32_t XE::wrapDSIGetModeInformation(IOService *fb,int32_t mode,void *raw) {
+    G64EntryGuard g64Entry(callbackXE,10);
     recordDSIClient(fb,5,static_cast<uint32_t>(mode),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModeInformation,callbackXE->orgDSIMode[4])(fb,mode,raw);
@@ -492,26 +515,47 @@ bool XE::releaseDSILogical(IOService *fb) {
 }
 
 uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::AppleAdapter::Timing &requested,uint32_t depth) {
+    // G13: presentation (backing switch/publish) is L5.
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)))) {
+        __atomic_store_n(&dsiG69ModeBranch,10ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     using Display13FBMemory::field;
     auto &o=dsiFixedMode;auto &c=display13FBPower;
-    if(!XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb) || !dsiModeCoherent(fb) || !dsiNativeUpdateAllowed(fb) || o.changingThread)return kIOReturnNotReady;
+    if(!XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb) || !dsiModeCoherent(fb) || !dsiNativeUpdateAllowed(fb) || o.changingThread) {
+        __atomic_store_n(&dsiG69ModeBranch,11ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);auto pipe=dsiPendingBacking.pipe;
-    if(!path || !pipe || !dsiArmedBackingOwned(fb,path))return kIOReturnNotReady;
+    if(!path || !pipe || !dsiArmedBackingOwned(fb,path)) {
+        __atomic_store_n(&dsiG69ModeBranch,12ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     const auto old=o.presentationReady ? o.presentation : o.timing;
     const uint32_t oldMode=o.presentationReady ? o.activeMode : o.clientMode;
     const auto oldDepth=field<uint32_t>(fb,0x4254);
-    if(!XELP::DSI::AppleAdapter::framebufferDepth(oldDepth))return kIOReturnNotReady;
+    if(!XELP::DSI::AppleAdapter::framebufferDepth(oldDepth)) {
+        __atomic_store_n(&dsiG69ModeBranch,13ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     if(depth==oldDepth && requested.scalerFlags==old.scalerFlags && requested.horizontalScaled==old.horizontalScaled &&
        requested.verticalScaled==old.verticalScaled && requested.horizontalInset==old.horizontalInset &&
        requested.verticalInset==old.verticalInset) {
         o.presentation=requested;o.activeMode=mode;o.presentationReady=true;
         *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4250)=mode;
+        __atomic_store_n(&dsiG69ModeBranch,14ULL,__ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
     IOLockLock(c.lock);
     const bool idle=!c.dsiNativeWriters && !c.pipe[0].wmPending && !c.pipe[0].wmCommitting &&
         !field<uint32_t>(path,0x35F0) && !c.dbuf.updating;
-    IOLockUnlock(c.lock);if(!idle)return kIOReturnNotReady;
+    IOLockUnlock(c.lock);
+    if(!idle) {
+        __atomic_store_n(&dsiG69ModeBranch,15ULL,__ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
     o.changingThread=reinterpret_cast<uintptr_t>(current_thread());
     uint64_t receipt[16] {1,mode,requested.scalerFlags,oldMode,old.scalerFlags};
     uint64_t gpuState[13] {1};
@@ -564,18 +608,33 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPresentationGPU",gpuState,sizeof(gpuState));
     o.changingThread=0;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPresentation",receipt,sizeof(receipt));
+    __atomic_store_n(&dsiG69ModeBranch,
+        changed?16ULL:(receipt[10]?17ULL:18ULL),__ATOMIC_RELAXED);
     return changed ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
 // Native timing/resource setup can disable or reallocate before hwSetMode.
 // DSI uses its own fixed-mode transaction to retain the adopted host link.
 uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
+    G64EntryGuard g64Entry(callbackXE,13);
+    // G14 entry evidence before dispatch (incl. FB0).
+    callbackXE->dsiGateTxnEntry(1,fb);
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(callbackXE->adlnOutputWiring.dsi) {
-            if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
-            if(callbackXE->dsiPanelOnly && Display13FBMemory::field<uint32_t>(fb,0x1DC))return kIOReturnNotReady;
-            DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;
+            if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,1ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
+            if(callbackXE->dsiPanelOnly && Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,2ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
+            DSIModeScope scope(fb);
+            if(!scope.lock) {
+                __atomic_store_n(&callbackXE->dsiG69ModeBranch,3ULL,__ATOMIC_RELAXED);
+                return kIOReturnNotReady;
+            }
             if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
                 // A bounded receipt of the real request. Keep the donor's mode
                 // reallocation path closed until the DSI surface transaction owns it.
@@ -584,16 +643,57 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
                     static_cast<uint32_t>(depth),dsiModeTarget(fb),callbackXE->dsiResourcesReady,
                     Display13FBMemory::field<uint32_t>(fb,0x420C)};
                 IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIModeRequest",record,sizeof(record));
+                // G13 L4: setDisplayMode is a no-op success that
+                // retains the GOP surface; no backing probe, no
+                // publishMode/presentation org transaction.
+                // Stage65 (backing released) falls through to the
+                // real probe/publishMode/presentation path below.
+                if(callbackXE->dsiGateDual() &&
+                   (callbackXE->dsiGateEffectiveLevel()==4 ||
+                    (callbackXE->dsiGateAcceptedReleased() &&
+                     !callbackXE->dsiGateBackingReleased()))) {
+                    const bool gateTarget=dsiGateStrictTarget(fb,
+                        Display13FBMemory::singlePath<OSObject *>(fb));
+                    callbackXE->dsiGateEnter(XELP::DSI::Gate::ModeNoop,gateTarget);
+                    callbackXE->dsiGateComplete(XELP::DSI::Gate::ModeNoop,gateTarget);
+                    callbackXE->dsiGateNoop(XELP::DSI::Gate::NoopMode);
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,4ULL,__ATOMIC_RELAXED);
+                    return kIOReturnSuccess;
+                }
                 const auto selected=dsiPresentation(mode);
-                if(!selected || !XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb))return kIOReturnNotReady;
+                if(!selected || !XELP::DSI::AppleAdapter::framebufferDepth(depth) || !dsiModeTarget(fb)) {
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,5ULL,__ATOMIC_RELAXED);
+                    return kIOReturnNotReady;
+                }
                 const auto presentation=*selected;
                 if(dsiNativeUpdateAllowed(fb) && !dsiPendingTarget(fb))callbackXE->probeDSINativeBacking(fb);
-                if(!callbackXE->publishDSINativeMode(fb))return kIOReturnNotReady;
+                if(!callbackXE->publishDSINativeMode(fb)) {
+                    __atomic_store_n(&callbackXE->dsiG69ModeBranch,6ULL,__ATOMIC_RELAXED);
+                    return kIOReturnNotReady;
+                }
                 return callbackXE->setDSIPresentation(fb,mode,presentation,static_cast<uint32_t>(depth));
             }
         }
+        __atomic_store_n(&callbackXE->dsiG69ModeBranch,8ULL,__ATOMIC_RELAXED);
+        callbackXE->dsiGateTxnOrg(1);
         return FunctionCast(wrapDSISetDisplayMode,callbackXE->orgDSIMode[5])(fb,mode,depth);
     }();
+    // Stage69 mode ring: mode|depth<<32, result|branch<<32,
+    // ms|fbIdx<<32 (branch codes: wrap 1..8, presentation 10..18).
+    {
+        const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69ModeSeq,1,__ATOMIC_RELAXED)-1;
+        uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks,&ns);
+        const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
+            Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
+        uint64_t *e=&callbackXE->dsiG69ModeHist[(seq%8)*3];
+        __atomic_store_n(&e[0],uint64_t(static_cast<uint32_t>(mode))|(uint64_t(static_cast<uint32_t>(depth))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&e[1],uint64_t(result)|(__atomic_load_n(&callbackXE->dsiG69ModeBranch,__ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&e[2],((ns/1000000)&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+    }
     recordDSIClient(fb,6,(uint64_t(static_cast<uint32_t>(mode))<<32)|static_cast<uint32_t>(depth),result);
+    callbackXE->dsiGateTxnExit(1,result);
+    // G14 flush point: DSIModeScope dropped with the lambda return.
+    callbackXE->flushDSIGateReceipt();
     return result;
 }

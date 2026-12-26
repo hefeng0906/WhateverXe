@@ -5,7 +5,20 @@ from pathlib import Path
 from check_compat_version import check as check_compat_version, check_exports as check_compat_exports
 from check_boot_stack import check_objects as check_boot_stack
 ROOT=Path(__file__).resolve().parents[1]
-def run(cmd): subprocess.run([str(x) for x in cmd],check=True,cwd=ROOT)
+def run(cmd):
+ try:
+  subprocess.run([str(x) for x in cmd],check=True,cwd=ROOT,
+                 stderr=subprocess.PIPE,text=True)
+ except subprocess.CalledProcessError as e:
+  # Surface the failing command output as a CI annotation; the
+  # job log is not always reachable from every client.
+  import os,sys
+  tail=(e.stderr or '')[-3500:]
+  if tail:print(tail,file=sys.stderr)
+  if os.environ.get('GITHUB_ACTIONS') and tail:
+   print('::error::'+tail.replace('%','%25').
+         replace('\r','%0D').replace('\n','%0A'))
+  raise
 
 
 def compile_targets(sdk, lilu, out, release):
@@ -44,7 +57,15 @@ def main():
    obj.with_suffix('.su').unlink(missing_ok=True)
    run(command);sources.append(source);objects.append(obj)
   if name=='WhateverXe':
-   (out/'boot-stack.json').write_text(json.dumps(check_boot_stack(objects),indent=2)+'\n')
+   try:
+    stack=check_boot_stack(objects)
+   except Exception as e:
+    import os
+    if os.environ.get('GITHUB_ACTIONS'):
+     print('::error::boot stack: '+str(e).replace('%','%25').
+           replace('\r','%0D').replace('\n','%0A'))
+    raise
+   (out/'boot-stack.json').write_text(json.dumps(stack,indent=2)+'\n')
   exe=bundle/'MacOS'/name
   run(['xcrun','ld','-arch','x86_64','-kext','-undefined','dynamic_lookup','-no_fixup_chains','-macos_version_min',('10.6' if name=='WhateverXe' else '10.15'),'-o',exe,*objects,sdk/'Library/x86_64/libkmod.a'])
   libs={x:'10.0.0' for x in ['com.apple.kpi.bsd','com.apple.kpi.dsep','com.apple.kpi.iokit','com.apple.kpi.libkern','com.apple.kpi.mach','com.apple.kpi.unsupported']};libs['com.apple.iokit.IOPCIFamily']='1.1'
@@ -79,4 +100,13 @@ def main():
  manifest['headers']={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for d in ['WhateverXe','AppleIntelTGLCompat'] for p in sorted((ROOT/d).iterdir()) if p.suffix in {'.hpp','.inc'}}
  (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
  print(json.dumps({n:v['sha256'] for n,v in manifest.items() if n!='headers'},indent=2))
-if __name__=='__main__':main()
+if __name__=='__main__':
+ try:
+  main()
+ except Exception as e:
+  import os,traceback
+  tail=traceback.format_exc()[-3500:]
+  if os.environ.get('GITHUB_ACTIONS'):
+   print('::error::'+tail.replace('%','%25').
+         replace('\r','%0D').replace('\n','%0A'))
+  raise

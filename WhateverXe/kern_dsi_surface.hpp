@@ -16,7 +16,17 @@ enum class Status : uint32_t {Input,Source,Watermark,Plane,Completion,Complete};
 struct Result {
     Status status {Status::Input};uint32_t writes {};Ticket ticket;
     Display13WM::Program wm;Display13WM::Latch latch;
+    // 61a clock criterion receipt (donor/inherited/pass).
+    bool clockDonorFits {},clockInherited {},clockFitsPass {};
 };
+// Plane register layout verified against i915
+// skl_universal_plane_regs.h (skl+ universal, unchanged on
+// ICL+): STRIDE 0x70188, POS 0x7018C, SIZE 0x70190, KEYVAL
+// 0x70194, KEYMSK 0x70198, SURF 0x7019C, KEYMAX 0x701A0,
+// OFFSET 0x701A4, SURFLIVE 0x701AC, AUX_DIST 0x701C0,
+// AUX_OFFSET 0x701C4, CUS_CTL 0x701C8, COLOR_CTL 0x701CC.
+// This table's stride/position/size/offset mapping already
+// matches that layout; no pre-ICL renaming is needed.
 constexpr uint32_t Registers[]={0x70188,0x7018C,0x70190,0x701A4,0x701CC,0x70180,0x7019C};
 inline void values(const Plane &p,uint32_t (&v)[7]) {
     v[0]=p.stride;v[1]=p.position;v[2]=p.size;v[3]=p.offset;v[4]=p.color;v[5]=p.control;v[6]=p.surface;
@@ -53,7 +63,7 @@ template<class IO> bool matches(IO &io,const Plane &p,bool live) {
 }
 template<class IO> bool source(IO &io,const Readout &link,bool stoppingCursor=false) {
     if(link.identity.pipe!=0 || !sourceUnchanged(io,link) || !word(io,0x42084,1U<<30,1U<<30) ||
-       !word(io,0x6001C,UINT32_MAX,((link.htotal&65535)<<16)|(link.vtotal&65535)) ||
+       !word(io,0x6001C,UINT32_MAX,((effectiveHtotal(link)&65535)<<16)|(link.vtotal&65535)) ||
        !word(io,0x6B010,UINT32_MAX,link.vtotal) || !word(io,0x6B028,UINT32_MAX,0) ||
        !word(io,0x60400,1U<<31,0) || !word(io,0x7B808,0xC0000000U,0) ||
        (!stoppingCursor && !word(io,0x70080,63,0)) ||
@@ -71,16 +81,25 @@ template<class IO> Result change(IO &io,Session &session,const Readout &link,con
                                 const Plane &current,const Plane &next,const Backing &backing,
                                 const Display13WM::Snapshot &wm,bool clippedBoot=false) {
     Result r;
+    // 61a: backing-switch fits may pass by inherited clock;
+    // structural conditions inside evaluateClockFits still
+    // apply. Recorded before the gate so a rejection receipt
+    // shows which criterion decided.
+    const auto clock=Display13WM::evaluateClockFits(wm,
+        wm.nativeClockHz);
+    r.clockDonorFits=clock.donorFits;
+    r.clockInherited=clock.inherited;
+    r.clockFitsPass=clock.pass;
     if(!io.ready() || !link.matches(profile) || !session.identity.same(link.identity) ||
        !shape(current,profile,clippedBoot) || !target(next,profile,backing) || next.surface==current.surface ||
        ((next.control^current.control)&~((7U<<28)|(7U<<10))) ||
        (next.color!=current.color && next.color!=(current.color|(1U<<13))) ||
        wm.pipeIndex!=0 || wm.transcoders.dsi0Pipe!=0 || wm.cursorActive || !wm.primary ||
        wm.primary->width!=profile.mode.width || wm.primary->height!=profile.mode.height ||
-       wm.primary->htotal!=profile.mode.width+profile.mode.hblank ||
+       wm.primary->htotal!=profile.wmHtotal() ||
        wm.primary->pixelHz!=uint64_t(profile.mode.clockKHz)*1000 || wm.pipePixelHz!=wm.primary->pixelHz ||
        wm.primary->yTiled!=(((next.control>>10)&7)==4) || wm.primarySurface!=next.surface ||
-       wm.nativeClockHz!=io.nativeClockHz() || !Display13WM::clockFits(wm,wm.nativeClockHz))return r;
+       wm.nativeClockHz!=io.nativeClockHz() || !clock.pass)return r;
     const auto ddb=Display13DBUF::decode(wm.primaryDDB);
     if(!Display13DBUF::valid(ddb) || Display13DBUF::encoded(ddb)!=wm.primaryDDB ||
        ddb.end-ddb.start!=wm.primary->allocation)return r;

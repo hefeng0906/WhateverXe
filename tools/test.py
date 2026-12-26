@@ -5,6 +5,7 @@ import concurrent.futures
 from dataclasses import dataclass
 import fnmatch
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -255,6 +256,21 @@ def main(argv=None):
     report = {'schema':2,'summary':summary,'jobs':dict(sorted(results.items()))}
     (output/'results.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(dict(summary,output=str(output)),indent=2))
+    if failed and os.environ.get('GITHUB_ACTIONS'):
+        # Surface failing job names and log tails as a CI
+        # annotation; the job log is not always reachable.
+        detail = []
+        for name in failed[:5]:
+            log = output/name/'test.log'
+            raw = log.read_text(errors='replace') \
+                if log.is_file() else ''
+            errs = [line for line in raw.splitlines()
+                    if 'error:' in line or 'FAIL' in line]
+            tail = '\n'.join(errs[-20:]) or raw[-1200:]
+            detail.append(name+': '+tail)
+        text = '\n'.join(detail)[-3500:]
+        print('::error::'+text.replace('%','%25').
+              replace('\r','%0D').replace('\n','%0A'))
     return int(bool(failed or required_skips))
 
 

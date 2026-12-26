@@ -1,4 +1,5 @@
 #include "kern_display13_fb_memory.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_dbuf.hpp"
 #include "kern_display13_wm.hpp"
 #include <cassert>
@@ -54,7 +55,7 @@ struct Power {
  void *access{};struct {uint64_t nativeHz(){return 800000000;}} clock;
  int *lock{};IOService *controller{};Map *map{};
  bool engineEnabled{},clockFaulted{},memoryFaulted{},watermarkFaulted{};
- struct {struct {bool faulted{};}state;}bridge;
+ struct {struct {bool faulted{},suspended{};}state;}bridge;
  Display13DBUF::State dbuf;Display13WM::Latency latency;Pipe pipe[3];
 }display13FBPower;
 struct IORegistryEntry {
@@ -66,10 +67,48 @@ struct IORegistryEntry {
 unsigned display13FBExpectedOwner(void*){return 0;}
 bool dsiLogicalSurface(void*){return true;}
 void adlnFault(bool &f,unsigned,unsigned=0){f=true;}
+static bool lifecycleTarget=false;
+bool dsiLifecycleTarget(IOService*,OSObject*){return lifecycleTarget;}
+bool dsiGateStrictTarget(IOService*,OSObject*){return lifecycleTarget;}
+// 61b program-permit seam stubs: window never active here.
+void *current_thread(){return reinterpret_cast<void *>(1);}
+struct {volatile uintptr_t thread=0;volatile uint32_t active=0;
+ volatile uint32_t programPermit=0;uint32_t programPermitConsumed=0;
+ uint32_t permitRejectMask=0;volatile uint32_t tolerateWatermarkFault=0;}
+ g20Window;
+struct {uintptr_t changingThread=0;bool presentationFault=false;}
+ dsiFixedMode;
 struct XE {
- bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};unsigned adlnOutputWiring=0;
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+
+ bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};
+ uint64_t dsiG15Trace[80]{}; // 61a firmware CDCLK snapshot stub
+ struct {unsigned dsi{};operator unsigned()const{return dsi;}}adlnOutputWiring;
+ struct {unsigned transport{};struct{unsigned clockKHz{};}mode;
+  unsigned wmHtotal()const{return transport==1?4060U:0U;}
+  unsigned wmShadowHtotal()const{return transport==1?2880U:0U;}}dsiProfile;
  uintptr_t adlnAdjustPixelClock{},adlnWMWrite32{},adlnWMPrepareTrigger{},adlnWMArmUpdate{};
- bool dsiFirstWakeLatch{};
+ bool dsiFirstWakeLatch{};bool dsiStopAttempted=false;
  uintptr_t orgDisplay13WMArmUpdate{};
  static void wrapDisplay13WMArmUpdate(IOService*);
  static void display13WMArmUpdate(IOService*);
@@ -78,6 +117,12 @@ struct XE {
  static bool dsiSharedWriterStopped(void*,unsigned){return false;}
  static void adlnWMSetup(OSObject*,OSObject*,bool);
 }state,*callbackXE=&state;
+// 61a underrun source stub: no lock, underruns unavailable.
+struct IOSimpleLock;
+static int IOSimpleLockLockDisableInterrupt(IOSimpleLock*){return 0;}
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock*,int){}
+static struct {IOSimpleLock *lock{};struct{uint64_t underruns[3]{};}state;}
+    display13FBIRQ;
 static bool expectCursor=true;
 uint64_t adjust(void*,void*,void*,bool cursor,void*){
  assert(cursor==expectCursor);
@@ -256,6 +301,27 @@ int main(){
  }
  Map map;setup(map,0,0x10000027,256);display13FBPower.dbuf.pipe[0].cursor={0,0};
  XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,true);assert(display13FBPower.watermarkFaulted);
+ // G19 dual-link canonical WM: donor raw htotal 1440 in path+0x13A must
+ // not fork the plan; canonical (4060, 397.55MHz) and adjust is bypassed
+ // (expectCursor=false makes the adjust stub assert if called).
+ {Map dual;setup(dual,0,0x10000027,64);
+  state.dsiProfile.transport=1;state.dsiProfile.mode.clockKHz=397550;
+  state.adlnOutputWiring.dsi=1;lifecycleTarget=true;
+  display13FBPower.transcoders.dsi0Pipe=0;
+  put(path,0x13A,uint16_t(1439));expectCursor=false;
+  XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,true);
+  const auto &cp=display13FBPower.pipe[0].wm[1];
+  assert(!display13FBPower.watermarkFaulted && cp.status==Display13WM::Status::Complete);
+  assert(cp.htotal==4060 && cp.pixelHz==397550000);
+  // Primary: yTiled 2560x1600, DDB raw 40..2048.
+  put(plane,0x100,0x94001008U);put(plane,0x10C,0x07FF0028U);
+  put(plane,0x11C,(1599U<<16)|2559);
+  XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,false);
+  const auto &pp=display13FBPower.pipe[0].wm[0];
+  assert(!display13FBPower.watermarkFaulted && pp.status==Display13WM::Status::Complete);
+  assert(pp.width==2560 && pp.htotal==4060 && pp.pixelHz==397550000 && pp.yTiled);
+  state.dsiProfile.transport=0;state.adlnOutputWiring.dsi=0;lifecycleTarget=false;
+  expectCursor=true;}
  assert(!locks);puts("production WM concurrent programming and frame retirement passed");
  puts("production cursor WM: 27 size transitions, post-apply mismatch and invalid input checks passed");
 }

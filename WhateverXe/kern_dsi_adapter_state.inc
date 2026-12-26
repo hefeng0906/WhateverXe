@@ -15,6 +15,14 @@ struct DSIPendingBackingOwner {
     uint32_t nativeResult {};
     Display13FBMemory::SurfaceReadout proof;
     bool initialized {};
+    // 63a alloc-only experiment: set by prepare only when the
+    // single-use backing permit was consumed; wrap allocate
+    // then stops after validate+pattern-initialize (no switch,
+    // no publish) and discard clears it with the owner.
+    bool allocOnly {},patternVerified {};
+    uint64_t patternChecksum {};
+    uint32_t patternMismatches {};
+    uint64_t descriptorLength {},mapLength {};
 };
 static DSIPendingBackingOwner dsiPendingBacking;
 static bool dsiPendingTarget(IOService *fb) {
@@ -50,6 +58,10 @@ static DSIFixedModeOwner dsiFixedMode;
 static bool dsiModeTarget(IOService *fb) {
     return fb && __atomic_load_n(&dsiFixedMode.framebuffer,__ATOMIC_ACQUIRE)==fb;
 }
+// XE::dsiGateStrictTarget (G14 strict gate target identity) is
+// defined in kern_dsi_adapter_lifecycle.inc: it reads the private
+// callbackXE/adlnOutputWiring, so it cannot be a free helper in
+// this anonymous-namespace include. It consumes the owners above.
 static uintptr_t dsiLogicalSurface(const void *fb) {
     const auto &o=dsiFixedMode;
     return fb && __atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE)==fb ?
@@ -81,7 +93,10 @@ struct DSIModeScope {
     explicit DSIModeScope(IOService *fb):lock(Display13FBMemory::field<IORecursiveLock *>(fb,0x4220)) {
         if(lock)IORecursiveLockLock(lock);
     }
-    ~DSIModeScope(){if(lock)IORecursiveLockUnlock(lock);}
+    ~DSIModeScope(){release();}
+    // G12: explicit early release so diagnostic publication can run
+    // after this scope's recursive level is dropped, not inside it.
+    void release(){if(lock){IORecursiveLockUnlock(lock);lock=nullptr;}}
 };
 static bool dsiModeCoherent(IOService *fb) {
     const auto &o=dsiFixedMode;

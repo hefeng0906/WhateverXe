@@ -16,6 +16,7 @@ struct Readout {
     Identity identity;
     uint32_t conf {},function {},transport {},link {},mux {},pllEnable {},cfg0 {},cfg1 {},referenceKHz {},afeKHz {};
     uint32_t normalConf {},wells {},buffer {},htotal {},hsync {},vtotal {},vsync {};
+    uint32_t transportKind {},secondary {},command {},splitter {},splitter1 {},utilPin {},utilPin2 {};
     bool complete() const {return status==ReadoutStatus::Complete;}
     uint32_t activePipes() const {return complete()?1U<<identity.pipe:0;}
     bool ddiClockGated() const {return mux&(1U<<10);}
@@ -26,7 +27,12 @@ struct Readout {
             conf==b.conf && function==b.function && transport==b.transport && link==b.link &&
             ((mux^b.mux)&0x403U)==0 && cfg0==b.cfg0 && cfg1==b.cfg1 &&
             referenceKHz==b.referenceKHz && buffer==b.buffer &&
-            htotal==b.htotal && hsync==b.hsync && vtotal==b.vtotal && vsync==b.vsync;
+            htotal==b.htotal && hsync==b.hsync && vtotal==b.vtotal && vsync==b.vsync &&
+            transportKind==b.transportKind && secondary==b.secondary &&
+            // CMD_FRMCTL bit0 is FRAME_IN_PROGRESS, a read-only status bit;
+            // bit29 PERIODIC_FRAME_UPDATE_ENABLE is the configuration bit.
+            ((command^b.command)&~1U)==0 &&
+            splitter==b.splitter && splitter1==b.splitter1;
     }
     bool matches(const Profile &profile,uint32_t tolerancePpm=100) const {
         const auto p=linkPlan(profile);
@@ -37,8 +43,15 @@ struct Readout {
 };
 // get(reg,value) must inspect immutable cached words only. DSI timing belongs
 // to transcoder0; frame/IRQ/planes belong to the separately decoded pipe.
-template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz) {
-    Readout r;r.referenceKHz=referenceKHz;
+// Full-width timing word: dual-link per-link 1280 active / 1440 total
+// presents as 2560 / 2880 to plane geometry and PIPE_SRCSZ (0x6001C).
+// Register timing words themselves stay per-link; only full-width
+// consumers (geometry, source size) use this.
+inline uint32_t effectiveHtotal(const Readout &s) {
+    return s.transportKind==1 ? 0x0B3F09FFU : s.htotal;
+}
+template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz,uint32_t transportKind=0) {
+    Readout r;r.referenceKHz=referenceKHz;r.transportKind=transportKind;
     const auto value=[&](uint32_t reg,uint32_t &out){return get(reg,out) && out!=UINT32_MAX;};
     if(!value(0x7B008,r.conf))return r;
     if(!(r.conf&0xC0000000U)){r.status=ReadoutStatus::Disabled;return r;}
@@ -55,11 +68,20 @@ template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz) {
     if(!(r.wells&1) || !(r.wells&(1U<<(10+2*pipe))) || (pipe && !(r.wells&4)))return r;
     r.status=ReadoutStatus::Routing;
     if(r.normalConf&0xC0000000U)return r; // two timing consumers for one pipe
-    r.status=ReadoutStatus::Missing;uint32_t secondary=0,command=0;
+    r.status=ReadoutStatus::Missing;
     if(!value(0x6B030,r.transport) || !value(0x6B094,r.link) ||
-       !value(0x6B404,secondary) || !value(0x6B034,command) || !value(0x64000,r.buffer))return r;
+       !value(0x6B404,r.secondary) || !value(0x6B034,r.command) || !value(0x64000,r.buffer))return r;
+    if(transportKind==1 && (!value(0x78000,r.splitter) || !value(0x78004,r.splitter1) ||
+       !value(0x48400,r.utilPin) || !value(0x48408,r.utilPin2)))return r;
     r.status=ReadoutStatus::Transport;
-    if((r.function&0x70000E)!=6 || secondary || command ||
+    if(transportKind==1) {
+        // Mask only FRAME_IN_PROGRESS (bit0, read-only status); periodic
+        // enable (bit29) must be set and request/null bits (31/28) clear.
+        if((r.function&0x70000E)!=6 || r.secondary!=0x10 || (r.command&~1U)!=0x20000000U ||
+           (r.transport&0x303F0000U)!=0x10160000U || !(r.link&1) ||
+           (r.buffer&0x80000080U)!=0x80000000U ||
+           r.splitter!=0x80000500U || r.splitter1!=0x80008500U)return r;
+    } else if(transportKind || (r.function&0x70000E)!=6 || r.secondary || r.command ||
        (r.transport&0x303F0000U)!=0x20130000U || !(r.link&1) || (r.buffer&0x80000080U)!=0x80000000U)return r;
     r.status=ReadoutStatus::Missing;
     if(!value(0x164280,r.mux))return r;
@@ -81,7 +103,10 @@ template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz) {
     const auto ordered=[](uint32_t total,uint32_t sync) {
         return (total&65535)<(sync&65535) && (sync&65535)<(sync>>16) && (sync>>16)<(total>>16);
     };
-    if(!ordered(r.htotal,r.hsync) || !ordered(r.vtotal,r.vsync))return r;
+    if(transportKind==1) {
+        if(r.htotal!=0x059F04FFU || r.hsync!=0x02530251U ||
+           r.vtotal!=0x0681063FU || r.vsync!=0x06570653U)return r;
+    } else if(!ordered(r.htotal,r.hsync) || !ordered(r.vtotal,r.vsync))return r;
     r.status=ReadoutStatus::Complete;return r;
 }
 // Revalidate an already owned source before/after a slow backing proof. The
@@ -100,7 +125,7 @@ template<class IO> bool sourceUnchanged(IO &io,const Readout &expected) {
     if(index>=3 || reference[index]!=expected.referenceKHz)return false;
     const auto current=decodeReadout([&](uint32_t reg,uint32_t &v) {
         if(!io.readable(reg))return false;v=io.read(reg);return true;
-    },reference[index]);
+    },reference[index],expected.transportKind);
     return expected.sameSource(current) && powered();
 }
 }}

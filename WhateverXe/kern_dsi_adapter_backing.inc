@@ -47,6 +47,13 @@ uint32_t XE::wrapDSIBackingAllocate(OSObject *pipe,void *record,uint32_t flags) 
         o.pinnedMap=reinterpret_cast<OSObject *>(r.map);o.pinnedMemory=reinterpret_cast<OSObject *>(r.memory);
         o.pinnedMap->retain();o.pinnedMemory->retain();
     }
+    // 63a alloc-only: prove allocation, PTE proof and pattern
+    // initialize inside the same GPU lock, then stop. No
+    // surface switch, no publication; discard frees it.
+    if(o.allocOnly)
+        return o.allocated && callbackXE->validateDSINativeBacking() &&
+            callbackXE->initializeDSINativeBacking() &&
+            o.patternVerified ? result : kIOReturnNotReady;
     return o.allocated && callbackXE->validateDSINativeBacking() &&
         callbackXE->initializeDSINativeBacking() && callbackXE->switchDSINativeSurface() &&
         callbackXE->publishDSINativeBacking() ? result : kIOReturnNotReady;
@@ -73,11 +80,35 @@ uint32_t XE::wrapDSIBackingFree(OSObject *pipe,void *record,uint32_t flags) {
 }
 
 bool XE::prepareDSINativeBacking(IOService *fb) {
+    // 63a backing permit narrow seam: window active + same
+    // thread + strict FB identity + single-use consume lets
+    // the alloc-only chain run below the L5 Backing gate.
+    // Only the gate record, the post-Accepted
+    // dsiNativeUpdateAllowed verdict and the geometry probe
+    // (publication preparation, not allocation) are bypassed;
+    // every other admission below is unchanged, and no L5
+    // gate record is forged.
+    const bool allocOnly=fb &&
+        __atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) &&
+        reinterpret_cast<uintptr_t>(current_thread())==
+            __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) &&
+        reinterpret_cast<uintptr_t>(fb)==g20Window.backingFb &&
+        fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,
+            Display13FBMemory::singlePath<OSObject *>(fb)) &&
+        __atomic_exchange_n(&g20Window.backingPermit,0U,
+            __ATOMIC_ACQ_REL);
+    if(allocOnly)++g20Window.backingPermitConsumed;
+    if(!allocOnly && !dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        return false;
     dsiBackingStage=0;
     if(adlnOutputWiring.dsi!=1 || !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
        !dsiModeTarget(fb) || !dsiBackingHooksReady || !dsiProfile.valid())return false;
     dsiBackingStage=1;
-    DSIModeScope scope(fb);if(!scope.lock || !dsiNativeUpdateAllowed(fb))return false;
+    DSIModeScope scope(fb);
+    if(!scope.lock || (!allocOnly && !dsiNativeUpdateAllowed(fb)))return false;
     auto &o=dsiPendingBacking;auto &c=display13FBPower;
     if(__atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE))return false;
     dsiBackingStage=2;
@@ -99,11 +130,15 @@ bool XE::prepareDSINativeBacking(IOService *fb) {
     IOLockUnlock(c.lock);if(!ready)return false;
     // Prepare the real native dimensions before handing this allocation to
     // its later public mode owner. No mode-success or backing is published.
-    if(!probeDSIModeGeometry(fb)) {owner->release();fb->release();return false;}
+    // 63a alloc-only never publishes, so geometry is not prepared.
+    if(!allocOnly && !probeDSIModeGeometry(fb)) {owner->release();fb->release();return false;}
     dsiBackingStage=3;
     auto record=static_cast<XELP::DSI::NativeBacking::Record *>(IOMalloc(sizeof(request)));
     if(!record){owner->release();fb->release();return false;}
     memcpy(record,&request,sizeof(request));o.accelerator=owner;o.record=record;
+    o.allocOnly=allocOnly;o.patternVerified=false;
+    o.patternChecksum=0;o.patternMismatches=0;
+    o.descriptorLength=0;o.mapLength=0;
     __atomic_store_n(&o.thread,reinterpret_cast<uintptr_t>(current_thread()),__ATOMIC_RELEASE);o.allocating=true;
     __atomic_store_n(&o.framebuffer,fb,__ATOMIC_RELEASE);
     dsiBackingStage=4;
@@ -216,17 +251,47 @@ bool XE::initializeDSINativeBacking() {
     o.initialized=false;
     auto descriptor=OSDynamicCast(IOMemoryDescriptor,Display13FBMemory::field<OSObject *>(o.pinnedMemory,0xD0));
     if(!descriptor || descriptor->getLength()<o.proof.bytes)return false;
+    o.descriptorLength=descriptor->getLength();
     auto map=descriptor->createMappingInTask(kernel_task,0,kIOMapAnywhere,0,o.proof.bytes);
     if(!map)return false;
     const auto address=map->getVirtualAddress();
+    o.mapLength=map->getLength();
     if(address && map->getLength()==o.proof.bytes && !(address&4095)) {
-        // Clear the entire allocation, including tile padding, before it can
-        // become visible. Black is independent of the Y-tile pixel swizzle.
-        memset(reinterpret_cast<void *>(address),0,o.proof.bytes);
-        for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
-            asm volatile("clflush (%0)"::"r"(address+offset):"memory");
-        asm volatile("mfence":::"memory");
-        o.initialized=true;
+        if(o.allocOnly) {
+            // 63a: recognizable pattern over the whole
+            // allocation, flushed, then read back word by
+            // word. The surface is never switched to, so the
+            // pattern is never visible; it only proves the
+            // validated backing is fully CPU writable/readable.
+            auto words=reinterpret_cast<volatile uint64_t *>(address);
+            const uint64_t count=o.proof.bytes/8;
+            for(uint64_t i=0;i<count;++i)
+                words[i]=XELP::DSI::NativeBacking::patternWord(i*8);
+            for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
+                asm volatile("clflush (%0)"::"r"(address+offset):"memory");
+            asm volatile("mfence":::"memory");
+            uint64_t checksum=0;uint32_t mismatches=0;
+            for(uint64_t i=0;i<count;++i) {
+                const uint64_t value=words[i];
+                checksum+=value;
+                if(value!=XELP::DSI::NativeBacking::patternWord(i*8) &&
+                   mismatches<UINT32_MAX)++mismatches;
+            }
+            o.patternChecksum=checksum;
+            o.patternMismatches=mismatches;
+            o.patternVerified=!mismatches &&
+                checksum==XELP::DSI::NativeBacking::
+                    patternChecksum(o.proof.bytes);
+            o.initialized=o.patternVerified;
+        } else {
+            // Clear the entire allocation, including tile padding, before it can
+            // become visible. Black is independent of the Y-tile pixel swizzle.
+            memset(reinterpret_cast<void *>(address),0,o.proof.bytes);
+            for(uint64_t offset=0;offset<o.proof.bytes;offset+=64)
+                asm volatile("clflush (%0)"::"r"(address+offset):"memory");
+            asm volatile("mfence":::"memory");
+            o.initialized=true;
+        }
     }
     map->release();
     return o.initialized;
@@ -241,7 +306,9 @@ bool XE::switchDSINativeSurface() {
     auto fb=o.framebuffer;
     if(!fb || !o.initialized || !o.allocating || !o.allocated || o.armed || !o.record || !c.lock ||
        o.thread!=reinterpret_cast<uintptr_t>(current_thread()) || dsiSession.state!=SessionState::Unbound)return false;
-    uint64_t receipt[18] {2,1};
+    // 61a: v3 adds [18]=clock donor|inherited<<1|pass<<2 and
+    // [19]=firmware snapshot nativeHz (0 if inheritance N/A).
+    uint64_t receipt[20] {3,1};
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISurface",receipt,sizeof(receipt));
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);
     IOLockLock(c.lock);
@@ -290,12 +357,26 @@ bool XE::switchDSINativeSurface() {
         const auto ddb=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].primary);
         const auto cursorDDB=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].cursor);
         const auto range=Display13DBUF::decode(ddb);const auto ipc=io.read(0x45004);
-        auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.mode.htotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
+        auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.wmHtotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
             Display13DBUF::valid(range)?range.end-range.start:0,c.latency,
             (ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),true,dsiProfile.mode.height);
         const auto hz=io.nativeClockHz();const auto pixel=uint64_t(dsiProfile.mode.clockKHz)*1000;
+        // 61a inherited-clock inputs (dual-link pipe0 only,
+        // same rule as adlnVerifyWMLatch): firmware snapshot
+        // applies only while current CDCLK still equals it;
+        // underruns under the IRQ lock, unavailable revokes.
+        uint64_t firmwareNativeHz=0,underruns=UINT64_MAX;
+        if(dsiProfile.transport==1 && (dsiG15Trace[79]&2ULL) &&
+                dsiG15Trace[53]==hz)
+            firmwareNativeHz=hz;
+        if(irq.lock) {
+            const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+            underruns=irq.state.underruns[0];
+            IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+        }
         const Display13WM::Snapshot snapshot{&wm,nullptr,ddb,cursorDDB,static_cast<uint32_t>(o.proof.gpu),0,ipc,hz,false,false,
-            Display13WM::pipeLineTime(dsiProfile.mode.htotal(),pixel),pixel,0,c.transcoders};
+            Display13WM::pipeLineTime(dsiProfile.wmHtotal(),pixel),pixel,0,c.transcoders,
+            dsiProfile.transport==1 ? 1440U : 0U,firmwareNativeHz,underruns};
         Surface::Plane current{dsiBoot.control,io.read(0x701CC),dsiBoot.stride,dsiBoot.size,dsiBoot.surface,0,0};
         auto next=current;next.size=((uint32_t(dsiProfile.mode.height)-1)<<16)|(dsiProfile.mode.width-1);
         next.control=Display13WM::arbitrationControl((current.control&~(7U<<10))|(4U<<10));
@@ -310,12 +391,16 @@ bool XE::switchDSINativeSurface() {
             if(!o.armed)dsiSession={};
         }
         receipt[3]=ddb;receipt[4]=cursorDDB;receipt[5]=hz;receipt[6]=wm.allocation;
+        receipt[19]=firmwareNativeHz;
         receipt[7]=next.control;receipt[8]=next.stride;receipt[9]=next.surface;
     }
     receipt[10]=static_cast<uint32_t>(result.status);receipt[11]=result.writes;
     receipt[12]=static_cast<uint32_t>(result.wm.status);receipt[13]=static_cast<uint32_t>(result.latch.status);
     receipt[14]=static_cast<uint32_t>(dsiSession.state);receipt[15]=o.armed;
     receipt[16]=result.latch.frameBefore;receipt[17]=result.latch.frameAfter;
+    receipt[18]=uint64_t(result.clockDonorFits)|
+        (uint64_t(result.clockInherited)<<1)|
+        (uint64_t(result.clockFitsPass)<<2);
     // Surface::change already proves frame progress, the live surface and
     // source/owner stability before completing the session transaction.
     const bool switched=result.status==Surface::Status::Complete;
@@ -397,6 +482,9 @@ bool XE::publishDSINativeBacking() {
 // transaction/notification semantics; the ordinary DDI modesetter is bypassed
 // because the DSI link and the new primary plane are already running.
 bool XE::publishDSINativeMode(IOService *fb) {
+    const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,gateTarget))return false;
     auto &o=dsiPendingBacking;auto &c=display13FBPower;
     if(!dsiPublishedTarget(fb) || !dsiModeCoherent(fb) || !dsiModeCPU[0] || !dsiModeCPU[1] || !dsiModeCPU[2])return false;
     if(o.modeReady)return dsiNativeUpdateAllowed(fb);
@@ -459,6 +547,8 @@ bool XE::publishDSINativeMode(IOService *fb) {
     }
     receipt[8]=o.modeReady;
     receipt[1]=2;IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicMode",receipt,sizeof(receipt));
+    if(o.modeReady)dsiGateComplete(XELP::DSI::Gate::Backing,gateTarget);
+    else dsiGateFail(XELP::DSI::Gate::Backing,1,gateTarget);
     return o.modeReady;
 }
 
@@ -511,13 +601,26 @@ bool XE::retireDSINativeBacking(IOService *fb,OSObject *path) {
 
 // The first real fixed-mode request establishes an identification surface
 // while the native FB mutex is held. Retain any armed backing until stop.
-// Backing publication shares the native allocation serializer. Do this once after allocation starts;
-// an unavailable accelerator may be retried by a later mode request. Never
+// Backing publication shares the native allocation serializer. Never
 // report a WindowServer mode before its subsequent CPU completion succeeds.
+// G12 retry: a never-armed pending backing that was discarded cleanly
+// (or never became pending) re-arms the probe for the next mode
+// request, so a downstream not-ready (e.g. clock fit) cannot leave
+// the panel permanently offline. Armed stays one-shot until stop;
+// a failed discard keeps the one-shot latch with the pending owner.
+// Receipt (WEXDSIBackingTrial, 18x uint64): [13]discard result
+// [14]pending after [15]discard failed with pending retained
+// [16]retry re-armed by this probe [17]probe attempt count.
 void XE::probeDSINativeBacking(IOService *fb) {
+    // G13: backing probe is L5; below that do not consume the
+    // one-shot attempt latch either.
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+        dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))))
+        return;
     if(dsiBackingAttempted)return;
-    dsiBackingAttempted=true;
-    uint64_t receipt[16] {1,1};
+    dsiBackingAttempted=true;++dsiBackingAttempts;
+    uint64_t receipt[18] {2,1};receipt[17]=dsiBackingAttempts;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
     const bool verified=prepareDSINativeBacking(fb);
     auto &o=dsiPendingBacking;
@@ -531,7 +634,10 @@ void XE::probeDSINativeBacking(IOService *fb) {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
     if(pending && !o.armed)receipt[13]=discardDSINativeBacking(fb);
     receipt[14]=dsiPendingTarget(fb);receipt[15]=pending && !o.armed && !receipt[13];receipt[1]=3;
-    if(!pending)dsiBackingAttempted=false;
+    // Re-arm only when nothing is retained: never pending, or a
+    // never-armed pending backing discarded and fully cleared.
+    if(!receipt[14] && !o.armed) {dsiBackingAttempted=false;receipt[16]=1;}
+    receipt[17]=dsiBackingAttempts;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
 }
 
@@ -557,7 +663,7 @@ bool XE::discardDSINativeBacking(IOService *fb) {
         owner=o.accelerator;pipe=o.pipe;record=o.record;mapping=o.pinnedMap;memory=o.pinnedMemory;
         __atomic_store_n(&o.framebuffer,static_cast<IOService *>(nullptr),__ATOMIC_RELEASE);
         __atomic_store_n(&o.pipe,static_cast<OSObject *>(nullptr),__ATOMIC_RELEASE);
-        o.accelerator=nullptr;o.record=nullptr;o.pinnedMap=o.pinnedMemory=nullptr;__atomic_store_n(&o.thread,uintptr_t(0),__ATOMIC_RELEASE);o.allocated=o.freed=o.published=o.modeReady=false;o.nativeResult=0;o.proof={};o.initialized=false;
+        o.accelerator=nullptr;o.record=nullptr;o.pinnedMap=o.pinnedMemory=nullptr;__atomic_store_n(&o.thread,uintptr_t(0),__ATOMIC_RELEASE);o.allocated=o.freed=o.published=o.modeReady=false;o.proof={};o.initialized=false;o.allocOnly=o.patternVerified=false;o.patternChecksum=0;o.patternMismatches=0;o.descriptorLength=o.mapLength=0;
     }
     IOFree(record,sizeof(XELP::DSI::NativeBacking::Record));
     if(mapping)mapping->release();if(memory)memory->release();if(pipe)pipe->release();owner->release();fb->release();return true;

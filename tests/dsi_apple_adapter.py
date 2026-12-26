@@ -7,7 +7,7 @@ import hashlib, re, subprocess, sys, tempfile
 root = Path(__file__).resolve().parents[1]
 source = read_source(root/'WhateverXe/kern_xe.cpp')
 owner = source[source.index('struct DSIFixedModeOwner {'):source.index('// AlderLakeN start bypasses')]
-names = ['recordDSIClient', 'releaseDSIFixedMode', 'bindDSIFixedMode', 'wrapDSISetDetailedTimings', 'wrapDSIValidateMode',
+names = ['dsiGateStrictTarget', 'recordDSIClient', 'releaseDSIFixedMode', 'bindDSIFixedMode', 'wrapDSISetDetailedTimings', 'wrapDSIValidateMode',
          'wrapDSIGetModes', 'wrapDSIGetModeCount', 'wrapDSIGetModeInformation', 'wrapDSIGetCurrentMode', 'wrapDSIGetOnlineInfo', 'wrapDSIDDC']
 functions = '\n'.join(re.search(r'(?:void|bool|uint32_t) XE::'+name+r'\(.*?\n\}', source, re.S)[0] for name in names)
 if len(sys.argv) == 2:
@@ -23,6 +23,7 @@ if len(sys.argv) == 2:
 
 code = r'''
 #include "kern_dsi_apple_timing.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_dsi_readout.hpp"
 #include "kern_display13_transcoder.hpp"
 #include "kern_display13_output_wiring.hpp"
@@ -86,8 +87,36 @@ namespace TGLFBBinding {enum class Status {Bad,Complete};}
 struct Binding {TGLFBBinding::Status status=TGLFBBinding::Status::Complete;uint32_t ddi=0,pipe=0;} binding;
 Binding adlnInspectPathBinding(IOService *,OSObject *path,void *,const Display13OutputWiring &){assert(path);return binding;}
 struct {IOLock *lock;void *controller;Display13Transcoder::Bindings transcoders;XELP::DSI::Readout bootDSI;
- bool memoryFaulted=false;struct {struct {bool faulted=false;} state;} bridge;} display13FBPower;
+ bool memoryFaulted=false;struct {struct {bool faulted=false;} state;} bridge;
+ struct {IOService *memoryFramebuffer=nullptr;} pipe[3];OSObject *dsiPort=nullptr;} display13FBPower;
+bool dsiPendingTarget(IOService*){return false;}
 struct XE {
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
+ static XE *callbackXE;
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateBackingReleased()const{return XELP::DSI::Gate::backingReleased(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+ static bool dsiGateStrictTarget(IOService *,OSObject *);
+
  bool dsiPanelOnly=false;bool display13DSIModeHooksReady=true;Display13OutputWiring adlnOutputWiring;void *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};uintptr_t orgDSIMode[9]{};
  static bool updateReady;
@@ -104,6 +133,7 @@ struct XE {
  static uint32_t wrapDSIGetModeCount(IOService *);
  static uint32_t wrapDSIGetModeInformation(IOService *,int32_t,void *);
 } xe,*callbackXE=&xe;
+XE *XE::callbackXE=&xe;
 bool XE::updateReady=true;
 OWNER
 FUNCTIONS

@@ -34,6 +34,7 @@ struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegist
 ''')
 base=r'''
 #include <cassert>
+#include "kern_dsi_gate.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_display13_tc_mode.hpp"
 #define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(0)
@@ -65,6 +66,12 @@ base=base.replace('struct Context {','''struct Context {
  struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
 ''')
 base=base.replace('struct XE {','''struct XE {
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+ void flushDSIGateReceipt(){}
+ template<class T> void dsiG15Mark(T,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ template<class T> void dsiG15CaptureClock(unsigned,T){}
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
@@ -90,6 +97,7 @@ base=base.replace('struct XE {','''struct XE {
  uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
  uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
  bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+ XELP::DSI::Profile dsiProfile;
  bool tglActive=false;void *tglObservationController=nullptr,*tglPlatformCopy=nullptr;
  XELP::DSI::Quiesce::Result dsiStop;
  XELP::DSI::Panel::Shutdown dsiPanelStop;

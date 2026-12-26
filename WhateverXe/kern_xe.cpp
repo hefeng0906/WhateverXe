@@ -79,6 +79,7 @@ void endTGLBootMode(void *path) {
 }
 
 #include "kern_display13_fb_gtt.hpp"
+#include "kern_dsi_own_backing.hpp"
 #include "kern_display13_fb_sysmem.hpp"
 #include "kern_display13_fb_topology.hpp"
 #include "kern_tgl_fb_binding.hpp"
@@ -4052,25 +4053,45 @@ void XE::selectProfile(const XELP::Profile &profile) {
 void XE::deinit() {}
 
 Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
+    // G3 receipt: record which live gate decides, never change the decision.
+    ++dsiLiveGate[1];
+    const auto pack=[](const Display13OutputWiring &w) {
+        return uint64_t(w.valid)|(uint64_t(w.hdmi)<<8)|(uint64_t(w.dp)<<16)|
+            (uint64_t(w.panel)<<24)|(uint64_t(w.typeC)<<32)|(uint64_t(w.dsi)<<40)|
+            (uint64_t(w.selected())<<48);
+    };
     auto property=provider->getProperty("xelp-hdmi-wiring");
     if(!property)property=provider->getProperty("tgl-hdmi-wiring");
-    if(!xeProfile.displayAdmitted() || xeProfile.display!=XELP::Display::XeLPD)return {};
+    if(!xeProfile.displayAdmitted() || xeProfile.display!=XELP::Display::XeLPD) {
+        dsiLiveGate[2]=1;publishDSILiveGate();return {};
+    }
     // Display13 physical capacity is shared by ADL-N and mobile ADL/RPL.
     // VBT chooses board routing; a family name must not exclude TC PHYs.
     Display13OutputWiring board;
     if(!property)board=XELP::VBT::display13Fixed(firmwarePorts,Display13OutputWiring::Physical,xeProfile.family);
     else {
         // Preserve the older ADL-N Combo property contract. It cannot select TC.
-        if(adlpDisplaySelected)return {};
+        if(adlpDisplaySelected){dsiLiveGate[2]=7;publishDSILiveGate();return {};}
         auto wiring=OSDynamicCast(OSData,property);
         board=XELP::VBT::selectHDMI(true,wiring?wiring->getBytesNoCopy():nullptr,
             wiring?wiring->getLength():0,firmwarePorts,3);
     }
-    if(checkKernelArgument("-wex-dsi-adopt")) {
+    dsiLiveGate[3]=pack(board);
+    const bool adoptDual=checkKernelArgument("-wex-dsi-adopt-dual");
+    parseDSIGate(); // G13 graded gate flags, before prepared check
+    if(checkKernelArgument("-wex-dsi-adopt") || adoptDual) {
+        if(adoptDual && checkKernelArgument("-wex-dsi-adopt")) {
+            dsiLiveGate[2]=2;publishDSILiveGate();return {};
+        }
         // The old HDMI experiment tears down the firmware DSI link. Never
         // combine that handoff with adoption, or replace an existing A route.
-        if(checkKernelArgument("-wex-dsi-hdmi-test") || !board.valid || board.panel ||
-           (board.selected()&1) || !prepareDSIFirmware(provider))return {};
+        const bool hdmiTest=checkKernelArgument("-wex-dsi-hdmi-test");
+        const bool prepared=!hdmiTest && board.valid && !board.panel &&
+            !(board.selected()&1) && prepareDSIFirmware(provider);
+        dsiLiveGate[21]=uint64_t(hdmiTest)|(uint64_t(board.valid)<<1)|
+            (uint64_t(board.panel!=0)<<2)|(uint64_t((board.selected()&1)!=0)<<3)|
+            (uint64_t(prepared)<<4)|(uint64_t(adoptDual)<<5);
+        if(!prepared){dsiLiveGate[2]=3;dsiLiveGate[4]=pack(board);publishDSILiveGate();return {};}
         board.dsi=1;
         dsiPanelOnly=checkKernelArgument("-wex-dsi-panel-only");
         dsiCommandTest=checkKernelArgument("-wex-dsi-command-test");
@@ -4079,8 +4100,11 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
         dsiPowerTest=checkKernelArgument("-wex-dsi-power-test");
         dsiPanelTest=checkKernelArgument("-wex-dsi-panel-test") || dsiHostTest;
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPanelOnly",dsiPanelOnly);
-        if(!board.described())return {};
+        dsiLiveGate[4]=pack(board);
+        if(!board.described()){dsiLiveGate[2]=4;publishDSILiveGate();return {};}
+        dsiLiveGate[2]=5;publishDSILiveGate();return board;
     }
+    dsiLiveGate[2]=6;dsiLiveGate[4]=pack(board);publishDSILiveGate();
     return board;
 }
 
@@ -4094,20 +4118,30 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         !checkKernelArgument("-wex-noaccel");
     const bool displayRequested = display13FramebufferRequested && xelpDisplay13Device(pci);
     const bool admitted = renderRequested || displayRequested;
+    dsiLiveGate[8]=1;
+    dsiLiveGate[9]=uint64_t(displayRequested)|(uint64_t(renderRequested)<<1)|(uint64_t(admitted)<<2);
+    publishDSILiveGate();
 	pci->setProperty("N97Admission", admitted);
 	pci->setProperty("N97PhysicalIdentity", pci->configRead32(0), 32);
 	pci->setProperty("N97PhysicalRevision", revision, 32);
-	if (!admitted) return;
+	if (!admitted) {dsiLiveGate[8]=2;publishDSILiveGate();return;}
     xelpMemory=xelpPhysicalMemory(pci);xelpMemoryGGC=pci->configRead16(0x50);
     uint64_t memory[] {1,xelpMemory.valid,xelpMemory.base,xelpMemory.bytes,xelpMemory.gttBytes,xelpMemory.apertureBytes};
     pci->setProperty("N97PhysicalMemoryLayout",memory,sizeof(memory));
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
-    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"))) {
-        pci->setProperty("N97NativeRoutingUnavailable",true);return;
+    dsiLiveGate[22]=uint64_t(board.valid)|(uint64_t(board.hdmi)<<8)|(uint64_t(board.dp)<<16)|
+        (uint64_t(board.panel)<<24)|(uint64_t(board.typeC)<<32)|(uint64_t(board.dsi)<<40)|
+        (uint64_t(board.selected())<<48);
+    if(board.dsi)dsiLiveGate[9]|=1ULL<<3;
+    publishDSILiveGate();
+    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual")))) {
+        pci->setProperty("N97NativeRoutingUnavailable",true);
+        dsiLiveGate[8]=3;publishDSILiveGate();return;
     }
-    if(board.dsi && !prepareDSIFirmware(pci))return;
+    dsiLiveGate[9]|=1ULL<<4;
+    if(board.dsi && !prepareDSIFirmware(pci)){dsiLiveGate[8]=4;publishDSILiveGate();return;}
 	auto bootDDI=displayRequested ? UINT32_MAX : 1U;
 	uint64_t connector[] {1,displayRequested,pci->getProperty("xelp-hdmi-wiring")!=nullptr,board.valid,board.hdmi,bootDDI};
 	pci->setProperty("N97NativeBootConnector",connector,sizeof(connector));
@@ -4162,6 +4196,9 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     const bool reservationReady=XELPMemory::reservation(xelpMemory,reserved);
     uint64_t reservation[] {1,reservationReady,reserved,xelpMemory.usable()};
     pci->setProperty("N97StolenReservation",reservation,sizeof(reservation));
+    if(barReady)dsiLiveGate[9]|=1ULL<<5;
+    if(reservationReady)dsiLiveGate[9]|=1ULL<<6;
+    dsiLiveGate[8]=5;publishDSILiveGate();
 	AlderLakeN::readDisplay(io,barReady,result);
 	pci->setProperty("N97Display13Boot", &result, sizeof(result));
     // Observe the separate DSI transcoder without treating it as a normal
@@ -4173,7 +4210,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             0xC7200,0xC7204,0xC8250,0xC8254,0xC8258,0x48400,0x51004,0x46070,0x46008,
             0x44300,0x45008,0x4500C,0x45500,0x45504,0x7017C,0x7027C,0x7037C,
             0x162028,0x6C028,0x6C100,0x6C104,0x6C10C,0x6C120,0x6C124,0x6C128,0x64C04,
-            0x6C804,0x6C014,0x6C894,0x6C888,0x6C890,0x6C89C,0x6C898};
+            0x6C804,0x6C014,0x6C894,0x6C888,0x6C890,0x6C89C,0x6C898,
+            0x48408,0x78000,0x78004,0x78200,0x78204,0x78400,0x78404,0x6B0D0,
+            0x6B800,0x6B804,0x6B808,0x6B80C,0x6B810,0x6B814,0x6B830,0x6B834,
+            0x70B08,0x70C08,0x70D08,0x71B08,0x71C08,0x71D08,0x72B08,0x72C08,0x72D08};
         auto words=static_cast<uint32_t *>(IOMalloc(sizeof(regs)*2));
         if(words) {
             for(unsigned i=0;i<arrsize(regs);++i){words[2*i]=regs[i];words[2*i+1]=io.read(regs[i]);}
@@ -4190,7 +4230,11 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
                 };
                 uint32_t dssm=UINT32_MAX;cached(0x51004,dssm);
                 const uint32_t references[]={24000,19200,38400};const auto index=(dssm>>29)&7;
-                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0);
+                // Exact dual-link witness only; no Profile temporary in
+                // this bootstrap frame. Certificate gates re-verify all.
+                uint32_t secondary=0,command=0;cached(0x6B404,secondary);cached(0x6B034,command);
+                const uint32_t kind=(secondary==0x10 && (command&~1U)==0x20000000U)?1:0;
+                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0,kind);
                 pci->setProperty("WEXDSIReadout",&decoded,sizeof(decoded));
             }
             IOFree(words,sizeof(regs)*2);
@@ -4233,6 +4277,17 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             physicalOptions && (pci->configRead16(4)&6)==6 &&
             checkKernelArgument("-allow3d") && checkKernelArgument("-disablegfxfirmware") &&
             !checkKernelArgument("-wex-adln-scanout") && !checkKernelArgument("-wex-adln-gpu");
+        dsiLiveGate[15]=uint64_t(aperture && aperture->getLength()==0x10000000)|
+            (uint64_t(physicalOptions)<<1)|(uint64_t((pci->configRead16(4)&6)==6)<<2)|
+            (uint64_t(checkKernelArgument("-allow3d"))<<3)|
+            (uint64_t(checkKernelArgument("-disablegfxfirmware"))<<4)|
+            (uint64_t(!checkKernelArgument("-wex-adln-scanout"))<<5)|
+            (uint64_t(!checkKernelArgument("-wex-adln-gpu"))<<6)|
+            (uint64_t(page_size==4096)<<7)|(uint64_t(memoryReady)<<8)|
+            (uint64_t(systemMapper!=0)<<9)|(uint64_t(optionProperty!=nullptr)<<10);
+        dsiLiveGate[16]=mapperOptions;
+        if(memoryReady)dsiLiveGate[9]|=1ULL<<10;
+        publishDSILiveGate();
         return memoryReady;
     };
     bool mirrorPrepared=false,mirrorFailed=false;
@@ -4244,9 +4299,17 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         mirrorFailed=!mirrorPrepared;
         AlderLakeN::readDisplay(io,barReady,result);
     }
-    if(displayRequested && board.dsi)
-        XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
+    if(displayRequested && board.dsi) {
+        captureDSIBoot(io.base,io.length,result,barReady && reservationReady && !mirrorFailed,mirrorPrepared);
+    }
+	dsiLiveGate[8]=7;
+	if(mirrorFailed)dsiLiveGate[9]|=1ULL<<7;
+	dsiLiveGate[11]=uint64_t(dsiBoot.status)|(uint64_t(dsiBoot.source.status)<<8)|
+	    (uint64_t(dsiBoot.verifiedPages)<<16);
+	dsiLiveGate[12]=uint64_t(result.activePipes)|(uint64_t(result.poweredPipes)<<8);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
+	if(bootstrapReady)dsiLiveGate[9]|=1ULL<<8;
+	publishDSILiveGate();
     const bool singleBoot=result.activePipes==1;
     const Display13TC::Boot *retainedAlt=nullptr;
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
@@ -4424,10 +4487,13 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(
             result,bootPlan,bootDDI,protocol,bootDDI>=3?&tc:nullptr)),tc.valid()};
         if(!board.dsi)pci->setProperty("N97NativeBootSource",sourceProof,sizeof(sourceProof));
-        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory) :
+        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&dsiPrefixReceipt) :
             Display13Boot::reservedPrefix(io,result,bootstrapReady,bootDDI,xelpMemory,
                 bootDDI>=3 ? &tc : nullptr,protocol);
-        if(board.dsi)pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
+        if(board.dsi) {
+            pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
+            pci->setProperty("WEXDSIPrefixReceipt",&dsiPrefixReceipt,sizeof(dsiPrefixReceipt));
+        }
         // FB can adopt its boot memory without initializing a render engine.
         // Keep the stricter GT certificate for every accelerator consumer.
         display13BootReady=prefix && memoryAvailable();
@@ -4436,6 +4502,13 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13BootReady",display13BootReady);
         pci->setProperty("N97NativePreflight",adlnNativeReady);
         pci->setProperty("N97NativeReservedGGTT",prefix);
+        if(prefix)dsiLiveGate[9]|=1ULL<<9;
+        if(display13BootReady)dsiLiveGate[9]|=1ULL<<11;
+        if(linearTest)dsiLiveGate[9]|=1ULL<<12;
+        dsiLiveGate[10]=bootDDI;
+        dsiLiveGate[11]=uint64_t(dsiBoot.status)|(uint64_t(dsiBoot.source.status)<<8)|
+            (uint64_t(dsiBoot.verifiedPages)<<16);
+        dsiLiveGate[8]=10;publishDSILiveGate();
     }
 	if (gtTest && checkKernelArgument("-wex-adln-gpu")) {
 		AlderLakeN::GPUResult gpu;
@@ -4660,6 +4733,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
         xelpLoadDisplayPool(physicalGPU);
 		adlnBootstrap(physicalGPU);
         SYSLOG("igfx","Display13 bootstrap ready=%u",display13BootReady);
+        dsiLiveGate[20]=uint64_t(display13BootReady);publishDSILiveGate();
 		if (display13BootReady) {
 			tglVMPrepare(patcher,physicalGPU);
 			tglPrepareMMIOUC(patcher,physicalGPU);
@@ -4667,6 +4741,9 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			if (map) {tglUpdateMMIOMap(map);map->release();}
 			tglActive=tglVM.enabled && tglMMIOUCRouted && tglMMIOUCReady;
 			physicalGPU->setProperty("N97NativeKernelReady",tglActive);
+			dsiLiveGate[20]|=(uint64_t(tglActive)<<1)|(uint64_t(tglVM.enabled)<<2)|
+			    (uint64_t(tglMMIOUCRouted)<<3)|(uint64_t(tglMMIOUCReady)<<4);
+			publishDSILiveGate();
 		}
 		return;
 	}
@@ -4971,6 +5048,14 @@ struct Display13FBIRQContext {
 	IOService *controller {};
 	Display13FBIRQ::State state;
 	unsigned handlers {},softwareHandlers {};bool quiescing {},powerLost {},rearmPending {};uint32_t blockedPipes {};
+	// G14 cumulative evidence (handlers/softwareHandlers above are
+	// in-flight counts, not totals). Incremented only under the IRQ
+	// lock (or with it held by the donor, for ProcessDE/ConfigureVBL
+	// getLock=false). Snapshots: post-enable and pre-veto-disable
+	// IER0/IMR0/Master/GfxMaster/DSB0..2/admitted|active<<32.
+	uint64_t processIRQEntries {},processDEEntries {},swIRQEntries {};
+	uint64_t configureVBLRequests {},configureVBLSuppressed {};
+	uint64_t enableSnapshot[8] {},vetoSnapshot[8] {};
 	uintptr_t softwareThread {};
 	Display13FBIRQ::HandlerScopes scopes;
 	volatile uint32_t admittedPipes {}; // Release-published after actual path/backing proof.
@@ -4983,6 +5068,129 @@ static Display13FBIRQContext display13FBIRQ;
 static IOService *adlnSharedOwner;
 static uintptr_t adlnSharedCallback;
 static bool adlnSharedRegistered;
+// G23b/stage63a2 fork-owned GGTT allocation table. Every
+// fork-owned segment registers here before its first PTE
+// write; the SysMem slot allocator and the shared-reservation
+// publication consult it, so a segment held across the
+// stage-64 Accepted crossing cannot be re-handed to the
+// donor. Discard unregisters after scratch-PTE proof.
+// Guarded by display13FBPower.lock at every call site.
+static XELP::DSI::OwnBacking::AllocTable dsiOwnGGTTTable;
+// G23b read-only collection: provider identity, register /
+// veto sequence numbers and the 11 register conditions.
+// Written by wrapTGLAcceleratorRegister and the veto point,
+// overlaid into the G23 receipt staging at flush time so a
+// register attempt after the experiment is still recorded.
+// No locks, no MMIO, no publication from the writers.
+struct G23Collect {
+    volatile uint32_t seq {},vetoSeq {},registerSeq {};
+    volatile uint32_t registerAttempts {};
+    uint32_t ready {},providerSame {},memoryFaulted {};
+    uint32_t gttInitialized {},fieldC0Present {};
+    uint32_t ownerPresent {},sharedRegistered {};
+    uint32_t nativePrefix {},conditionMask {};
+    uint32_t controllerClassSize {},acceleratorClassSize {};
+    uint32_t controllerProviderSize {};
+    uint32_t acceleratorProviderSize {};
+    char names[4][16] {}; // ctrlProv, accelProv, ctrl, accel
+    volatile uint32_t captured {}; // 1 provider,2 register,4 veto
+};
+static G23Collect g23Collect;
+static uint32_t g23CollectNextSeq() {
+    return __atomic_add_fetch(&g23Collect.seq,1U,
+        __ATOMIC_ACQ_REL);
+}
+static void g23CaptureClassName(char (&dst)[16],
+                                IOService *object) {
+    for(unsigned i=0;i<16;++i)dst[i]=0;
+    if(!object)return;
+    const char *name=object->getMetaClass()->getClassName();
+    if(!name)return;
+    for(unsigned i=0;i<15 && name[i];++i)dst[i]=name[i];
+}
+static uint64_t g23PackName(const char *name,unsigned half) {
+    uint64_t word=0;
+    memcpy(&word,name+half*8,8);
+    return word;
+}
+// Overlay collection words into G23 staging (flush only).
+// Own-backing words [444..467,469] are written by the
+// experiment itself and are never touched here.
+static void g23OverlayCollect(uint64_t *staging) {
+    auto &g=g23Collect;
+    staging[432]=uint64_t(__atomic_load_n(&g.vetoSeq,
+            __ATOMIC_ACQUIRE)) |
+        (uint64_t(__atomic_load_n(&g.registerSeq,
+            __ATOMIC_ACQUIRE))<<32);
+    staging[433]=uint64_t(__atomic_load_n(
+            &g.registerAttempts,__ATOMIC_ACQUIRE)) |
+        (uint64_t(g.ready&0xFF)<<32) |
+        (uint64_t(g.providerSame&0xFF)<<40) |
+        (uint64_t(g.memoryFaulted&0xFF)<<48) |
+        (uint64_t(g.gttInitialized&0xFF)<<56);
+    staging[434]=uint64_t(g.controllerProviderSize) |
+        (uint64_t(g.acceleratorProviderSize)<<32);
+    for(unsigned n=0;n<4;++n) {
+        staging[435+2*n]=g23PackName(g.names[n],0);
+        staging[436+2*n]=g23PackName(g.names[n],1);
+    }
+    staging[443]=uint64_t(g.fieldC0Present&0xFF) |
+        (uint64_t(g.ownerPresent&0xFF)<<8) |
+        (uint64_t(g.sharedRegistered&0xFF)<<16) |
+        (uint64_t(g.nativePrefix)<<32);
+    staging[468]=__atomic_load_n(&g.captured,__ATOMIC_ACQUIRE);
+    staging[470]=g.conditionMask;
+    staging[471]=uint64_t(g.controllerClassSize) |
+        (uint64_t(g.acceleratorClassSize)<<32);
+}
+// G23b native-writer source tracking. Kinds: 0 cursor image,
+// 1 cursor state, 2 framebuffer transaction body, 3 other.
+// All fields are guarded by display13FBPower.lock, which
+// begin/endDSINativeWriter already hold when they update.
+struct DSIWriterTrack {
+    uint32_t active[4] {},entered[4] {},exited[4] {};
+    uintptr_t thread[8] {};
+    uint32_t depth[8] {};
+    uint32_t lastKind {UINT32_MAX};
+    uintptr_t lastCaller {};
+};
+static DSIWriterTrack dsiWriterTrack;
+static void dsiWriterEnterLocked(uint32_t kind,
+                                 uintptr_t caller) {
+    auto &w=dsiWriterTrack;
+    if(kind>3)kind=3;
+    ++w.active[kind];++w.entered[kind];
+    w.lastKind=kind;w.lastCaller=caller;
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i) {
+        if(w.thread[i]==self) {++w.depth[i];return;}
+        if(!w.thread[i]) {
+            w.thread[i]=self;w.depth[i]=1;return;
+        }
+    }
+}
+static void dsiWriterExitLocked(uint32_t kind) {
+    auto &w=dsiWriterTrack;
+    if(kind>3)kind=3;
+    if(w.active[kind])--w.active[kind];
+    ++w.exited[kind];
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i) {
+        if(w.thread[i]!=self)continue;
+        if(w.depth[i] && !--w.depth[i])w.thread[i]=0;
+        return;
+    }
+}
+static uint32_t dsiWriterOwnDepthLocked() {
+    const auto self=reinterpret_cast<uintptr_t>(
+        current_thread());
+    for(unsigned i=0;i<8;++i)
+        if(dsiWriterTrack.thread[i]==self)
+            return dsiWriterTrack.depth[i];
+    return 0;
+}
 static uintptr_t display13FBExpectedOwner(const void *controller) {
  auto owner=__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE);
  return owner && controller==display13FBGTT.controller &&
@@ -5136,7 +5344,46 @@ static void adlnIRQRecord(uint64_t (&r)[32],unsigned event) {
 	r[10]=s.interrupts;
 	for(unsigned p=0;p<3;++p) {r[11+p]=s.vblanks[p];r[14+p]=s.flips[p];r[17+p]=s.underruns[p];r[20+p]=s.dsbErrors[p];r[23+p]=s.raw[p];}
 	r[26]=s.lastPCH;r[27]=s.lastDDI;r[28]=reinterpret_cast<uintptr_t>(c.controller);
-	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(c.softwareHandlers)<<32);
+	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;
+	// [31] quiescing | blockedPipes<<8 | stormMasked<<16 |
+	// rateMasked<<24 (G13 layout; always 0 in G14, completion
+	// sources are never rate-masked) | softwareHandlers<<32.
+	r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(s.stormMasked)<<16)|(uint64_t(s.rateMasked)<<24)|(uint64_t(c.softwareHandlers)<<32);
+}
+// G14 IRQ record v2 (WEXDSIIRQLive, 64x uint64): [0..31] exactly the
+// legacy record above, then
+// [32..34] dsbCompletions[3]  [35..37] rawOr[3]
+// [38] rateStormObserved | stormMasked<<8
+// [39..41] rateCount[3]  [42] rateWindowStartUs
+// [43] firstVblankUs[0]  [44] lastVblankUs[0]
+// [45] ProcessIRQ entries [46] ProcessDE entries [47] SWIRQ entries
+// [48] ConfigureVBL requests [49] ConfigureVBL suppressed
+// [50] collectFailures
+// [51..58] enable snapshot IER0/IMR0/Master/GfxMaster/DSB0/1/2/
+//          admittedPipes|active<<32
+// [59..63] veto snapshot IER0/IMR0/Master/GfxMaster/
+//          admittedPipes|active<<32 (full veto snapshot incl. DSB
+//          is also in WEXDSIGateReceipt2[72..79])
+// Caller holds the IRQ lock.
+static void adlnIRQRecordV2(uint64_t (&r)[64],unsigned event) {
+	uint64_t legacy[32] {};adlnIRQRecord(legacy,event);
+	for(unsigned i=0;i<32;++i)r[i]=legacy[i];
+	auto &c=display13FBIRQ;auto &s=c.state;
+	for(unsigned p=0;p<3;++p) {
+		r[32+p]=s.dsbCompletions[p];r[35+p]=s.rawOr[p];
+		r[39+p]=s.rateCount[p];
+	}
+	r[38]=s.rateStormObserved|(uint64_t(s.stormMasked)<<8);
+	r[42]=s.rateWindowStartUs;
+	r[43]=s.firstVblankUs[0];r[44]=s.lastVblankUs[0];
+	r[45]=c.processIRQEntries;r[46]=c.processDEEntries;
+	r[47]=c.swIRQEntries;
+	r[48]=c.configureVBLRequests;r[49]=c.configureVBLSuppressed;
+	r[50]=s.collectFailures;
+	for(unsigned i=0;i<8;++i)r[51+i]=c.enableSnapshot[i];
+	r[59]=c.vetoSnapshot[0];r[60]=c.vetoSnapshot[1];
+	r[61]=c.vetoSnapshot[2];r[62]=c.vetoSnapshot[3];
+	r[63]=c.vetoSnapshot[7];
 }
 
 
@@ -6447,10 +6694,49 @@ bool XE::processDisplay13FramebufferIRQ(KernelPatcher &patcher,size_t index,mach
 	patcher.clearError();
 	KernelPatcher::RouteRequest swRoute {swSymbol,wrapDisplay13FBSWIRQ,orgDisplay13FBSWIRQ};
 	const bool swRouted=routed && patcher.routeMultipleShort(index,&swRoute,1,address,size);
-	patcher.clearError();return swRouted;
+	patcher.clearError();
+	// Stage68 record-only invoke/register/setState hooks. Optional:
+	// a routing failure only clears its hookWord bit, it never
+	// changes IRQ admission or the native callback chain.
+	if(swRouted) {
+		static const char *invSymbols[] {
+			"__ZN31AppleIntelFramebufferController33invokePrimaryFlipInterruptHandlerEj",
+			"__ZN31AppleIntelFramebufferController25invokeVBLInterruptHandlerEj",
+			"__ZN21AppleIntelFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
+			"__ZN21AppleIntelFramebuffer17setInterruptStateEPvj",
+		};
+		static const uintptr_t invOffsets[] {0x73D32,0x73DF2,0x32D3E,0x32F40};
+		static const uint8_t invEntries[4][16] {
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0xFF,0x05,0xBD,0x2D,0x07},
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x41,0x89},
+			{0x55,0x48,0x89,0xE5,0x48,0xFF,0x05,0xBF,0x79,0x0A,0x00,0xB8,0xC7,0x02,0x00,0xE0},
+			{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xD6,0x49,0x89},
+		};
+		bool invKnown=true;
+		for(unsigned i=0;i<4;++i) {
+			const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,invSymbols[i],address,size);
+			invKnown=invKnown && fn==address+invOffsets[i] &&
+				!memcmp(reinterpret_cast<void *>(fn),invEntries[i],16);
+			patcher.clearError();
+		}
+		if(invKnown) {
+			KernelPatcher::RouteRequest invRoutes[] {
+				{invSymbols[0],wrapDisplay13FBInvokeFlip,orgDisplay13FBInvoke[0]},
+				{invSymbols[1],wrapDisplay13FBInvokeVBL,orgDisplay13FBInvoke[1]},
+				{invSymbols[2],wrapDisplay13FBRegisterInterrupt,orgDisplay13FBInvoke[2]},
+				{invSymbols[3],wrapDisplay13FBSetInterruptState,orgDisplay13FBInvoke[3]},
+			};
+			if(patcher.routeMultiple(index,invRoutes,arrsize(invRoutes),address,size))
+				__atomic_store_n(&dsiG68HookWord,0xF,__ATOMIC_RELAXED);
+			patcher.clearError();
+		}
+	}
+	return swRouted;
 }
 
 IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
+	// G13 L0: no IRQ enable (replicates the G10 fallback).
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::IrqEnable))return kIOReturnNotReady;
 	if(!callbackXE->display13FBIRQReady || !adlnIRQOwner(controller))return kIOReturnNotReady;
 	auto &c=display13FBIRQ;uint64_t record[32] {},check[42] {3};Display13FBIRQIO io {c.base};
 	const auto excluded=controller==callbackXE->adlnTopologyController ?
@@ -6492,11 +6778,24 @@ IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
 	check[36]=static_cast<uint32_t>(c.state.firstFailure);
 	check[37]=c.state.failureRegister;check[38]=c.state.failureBits;
 	check[39]=excluded;check[40]=io.read(0xC400C);check[41]=io.read(0xC4004);
+	if(Display13FBIRQ::powered(check[5],0)) {
+		c.enableSnapshot[0]=io.read(Display13FBIRQ::PipeIIR(0)+4);
+		c.enableSnapshot[1]=io.read(Display13FBIRQ::PipeIIR(0)-4);
+		c.enableSnapshot[2]=io.read(Display13FBIRQ::Master);
+		c.enableSnapshot[3]=io.read(Display13FBIRQ::GfxMaster);
+		for(unsigned d=0;d<3;++d)
+			c.enableSnapshot[4+d]=io.read(Display13FBIRQ::DSBInterrupt(0,d));
+		c.enableSnapshot[7]=__atomic_load_n(&c.admittedPipes,__ATOMIC_ACQUIRE)|
+			(uint64_t(c.state.active)<<32);
+	}
 	const bool enabled=c.status==Display13FBIRQ::Status::Complete;
 	IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 	controller->setProperty("N97FBIRQ",record,sizeof(record));
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBIRQEnableCheck",check,sizeof(check));
 	if(!check[3])IORegistryEntry::getRegistryRoot()->setProperty("N97FBIRQFirstEnableCheck",check,sizeof(check));
+	if(enabled)callbackXE->dsiGateComplete(XELP::DSI::Gate::IrqEnable);
+	else callbackXE->dsiGateFail(XELP::DSI::Gate::IrqEnable,static_cast<uint32_t>(c.status));
+	callbackXE->flushDSIGateReceipt();
 	return enabled ? kIOReturnSuccess : kIOReturnNotReady;
 }
 IOReturn XE::wrapDisplay13FBDisableIRQ(IOService *controller) {
@@ -6507,18 +6806,34 @@ IOReturn XE::wrapDisplay13FBDisableIRQ(IOService *controller) {
 	const bool disabled=c.status==Display13FBIRQ::Status::Complete;
 	IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 	controller->setProperty("N97FBIRQ",record,sizeof(record));
+	callbackXE->flushDSIGateReceipt();
 	return disabled ? kIOReturnSuccess : kIOReturnNotReady;
 }
 void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObject *path,bool enabled,bool getLock) {
+    G64EntryGuard g64Entry(callbackXE,7);
 	if(!adlnIRQOwner(controller) || !fb || !path)return;
 	auto &c=display13FBIRQ;Display13FBIRQIO io {c.base};
 	const auto saved=getLock ? IOSimpleLockLockDisableInterrupt(c.lock) : 0;
+	++c.configureVBLRequests;
 	// getLock=false means hwSetInterruptForTransaction already holds the
 	// same native simple lock. Never recurse or overwrite its saved IRQ state.
 	const bool valid=display13FBAssociations(controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(controller)) &&
 		path->getMetaClass()->getClassSize()>=0x3730;
 	const auto pipe=valid ? Display13FBMemory::field<uint32_t>(path,0x3640) : 3;
+	// Stage67: native VBL state word (controller+0xE14+4*pipe;
+	// bit0 transaction, bit2 always-on, bit3 user interrupt).
+	// logFBState logs "Flip called without enabling VBL" when it
+	// is 0. Donor hwConfigureVBLInterrupt never writes it; only
+	// hwSetInterruptForTransaction/AlwaysOn/hwSetInterruptState
+	// do, and none had run before the first stage66 flip.
+	const auto vblStateWord=[&]() -> uint32_t {
+		return pipe<3 ? Display13FBMemory::field<uint32_t>(
+			controller,0xE14+4*pipe) : 0;
+	};
+	const uint32_t vblStateBefore=vblStateWord();
+	bool vblSyncApplied=false;
 	if(c.quiescing || (pipe<3 && (c.blockedPipes&(1U<<pipe)))) {
+		++c.configureVBLSuppressed;
 		c.status=Display13FBIRQ::Status::Power;adlnIRQCache(controller,io);
 		if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return;
 	}
@@ -6547,9 +6862,45 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 			c.status=Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
 		}
 		if(!c.state.faulted)c.status=Display13FBIRQ::vblank(io,c.state,pipe,enabled);
+		// Stage67 (gate7 only): a direct call (getLock=true, from
+		// FB init/enablePipe/disableDisplay) that really toggled
+		// the hardware VBL bit also syncs state bit0, mirroring
+		// hwSetInterruptForTransaction's enable/disable. Calls
+		// with getLock=false already have their state managed by
+		// that caller under this same lock; never touch it there.
+		// adlnIRQCache below already mirrors the IER/IMR cache
+		// from the registers, as the donor org does.
+		if(callbackXE->dsiGateVblSyncReleased() && getLock &&
+		   c.status==Display13FBIRQ::Status::Complete) {
+			auto word=reinterpret_cast<uint32_t *>(
+				reinterpret_cast<uint8_t *>(controller)+0xE14+4*pipe);
+			if(enabled)*word|=1U;else *word&=~1U;
+			vblSyncApplied=true;
+			__atomic_add_fetch(&callbackXE->dsiG67VblSyncCount,1,
+				__ATOMIC_RELAXED);
+		}
 	}
-	else c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);
+	else {++c.configureVBLSuppressed;c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);}
 	adlnIRQCache(controller,io);
+	{
+		uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+		absolutetime_to_nanoseconds(ticks,&ns);
+		const uint64_t packed=uint64_t(enabled)|
+			(uint64_t(getLock)<<1)|(uint64_t(pipe&3)<<2)|
+			(uint64_t(valid)<<4)|(uint64_t(vblSyncApplied)<<5)|
+			(uint64_t(vblStateBefore&0xFF)<<8)|
+			(uint64_t(vblStateWord()&0xFF)<<16)|
+			(uint64_t(static_cast<uint32_t>(c.status)&0xFF)<<24)|
+			((ns/1000000&0xFFFFFFFFULL)<<32);
+		__atomic_store_n(&callbackXE->dsiG67VblLast,packed,
+			__ATOMIC_RELAXED);
+		for(unsigned i=0;i<3;++i)
+			__atomic_store_n(&callbackXE->dsiG67VblHist[i],
+				__atomic_load_n(&callbackXE->dsiG67VblHist[i+1],
+					__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG67VblHist[3],packed,
+			__ATOMIC_RELAXED);
+	}
 	if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 }
 bool XE::wrapDisplay13FBProcessIRQ(IOService *controller) {
@@ -6557,6 +6908,7 @@ bool XE::wrapDisplay13FBProcessIRQ(IOService *controller) {
 	auto &c=display13FBIRQ;
 	Display13FBIRQ::HandlerScope scope;
 	auto saved=IOSimpleLockLockDisableInterrupt(c.lock);
+	++c.processIRQEntries;
 	if(((c.blockedPipes&c.state.active) || !c.state.enabled) && !adlnSharedGT(controller)) {IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return false;}
 	const bool display=c.state.enabled && !c.quiescing && !c.blockedPipes;
 	if(!c.scopes.begin(scope,reinterpret_cast<uintptr_t>(current_thread()),display)) {IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return false;}
@@ -6580,7 +6932,7 @@ void XE::wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *sour
 		const auto thread=reinterpret_cast<uintptr_t>(current_thread());
 		if(!irq.softwareHandlers)irq.softwareThread=thread;
 		else if(irq.softwareThread!=thread)irq.softwareThread=0;
-		++irq.softwareHandlers;
+		++irq.softwareHandlers;++irq.swIRQEntries;
 		IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 	}
 	FunctionCast(wrapDisplay13FBSWIRQ,callbackXE->orgDisplay13FBSWIRQ)(controller,source,count);
@@ -6589,6 +6941,73 @@ void XE::wrapDisplay13FBSWIRQ(IOService *controller,IOInterruptEventSource *sour
 		if(!irq.softwareHandlers)irq.softwareThread=0;
 		IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 	}
+}
+
+// Stage68 record-only wrappers: count, then call org verbatim.
+// Types: 'vbl ' 0x76626C20 -> VBL service, 0x70666974 -> flip
+// service (donor registerForInterruptType mapping).
+static uint64_t dsiG68NowMs() {
+	uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+	absolutetime_to_nanoseconds(ticks,&ns);return ns/1000000;
+}
+void XE::wrapDisplay13FBInvokeFlip(IOService *controller,uint32_t pipe) {
+	__atomic_add_fetch(&callbackXE->dsiG68FlipInvoke,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68FlipLastPipe,pipe,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68FlipLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	FunctionCast(wrapDisplay13FBInvokeFlip,callbackXE->orgDisplay13FBInvoke[0])(controller,pipe);
+}
+void XE::wrapDisplay13FBInvokeVBL(IOService *controller,uint32_t pipe) {
+	__atomic_add_fetch(&callbackXE->dsiG68VblInvoke,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68VblLastPipe,pipe,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68VblLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	FunctionCast(wrapDisplay13FBInvokeVBL,callbackXE->orgDisplay13FBInvoke[1])(controller,pipe);
+}
+IOReturn XE::wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (*handler)(OSObject *,void *),OSObject *target,void *refcon,void **handle) {
+	const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+	const auto result=FunctionCast(wrapDisplay13FBRegisterInterrupt,callbackXE->orgDisplay13FBInvoke[2])(fb,type,handler,target,refcon,handle);
+	// Stage69 ring: type|fbIdx<<32, result|ms<<32,
+	// handlerLow|targetLow<<32, callerLow|seq<<32.
+	{
+		const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69RegSeq,1,__ATOMIC_RELAXED)-1;
+		const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
+			Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
+		uint64_t *e=&callbackXE->dsiG69RegHist[(seq%24)*4];
+		__atomic_store_n(&e[0],uint64_t(type)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[1],uint64_t(static_cast<uint32_t>(result))|((dsiG68NowMs()&0xFFFFFFFFULL)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(handler)))|(uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)))<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[3],uint64_t(static_cast<uint32_t>(caller))|(seq<<32),__ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&callbackXE->dsiG68RegLastType,type,__ATOMIC_RELAXED);
+	if(type==0x76626C20) {
+		__atomic_add_fetch(&callbackXE->dsiG68RegVbl,1,__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG68RegVblResult,static_cast<uint32_t>(result),__ATOMIC_RELAXED);
+	} else if(type==0x70666974) {
+		__atomic_add_fetch(&callbackXE->dsiG68RegFlip,1,__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG68RegFlipResult,static_cast<uint32_t>(result),__ATOMIC_RELAXED);
+	} else __atomic_add_fetch(&callbackXE->dsiG68RegOther,1,__ATOMIC_RELAXED);
+	return result;
+}
+IOReturn XE::wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_t state) {
+	const auto result=FunctionCast(wrapDisplay13FBSetInterruptState,callbackXE->orgDisplay13FBInvoke[3])(fb,handle,state);
+	// Stage69 ring: handleOffset|fbIdx<<32, ms|state<<32, result.
+	{
+		const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69SetStateSeq,1,__ATOMIC_RELAXED)-1;
+		uint32_t fbIdx=0xFFFFFFFFU;uint64_t offset=0xFFFFFFFFFFFFFFFFULL;
+		if(fb && fb->getMetaClass()->getClassSize()>=0x1E0) {
+			fbIdx=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+			const auto ctl=Display13FBMemory::field<uintptr_t>(fb,0x1D0);
+			if(ctl && handle)offset=reinterpret_cast<uintptr_t>(handle)-ctl;
+		}
+		uint64_t *e=&callbackXE->dsiG69SetStateHist[(seq%8)*3];
+		__atomic_store_n(&e[0],(offset&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[1],(dsiG68NowMs()&0xFFFFFFFFULL)|(uint64_t(state)<<32),__ATOMIC_RELAXED);
+		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(result))|(seq<<32),__ATOMIC_RELAXED);
+	}
+	__atomic_add_fetch(&callbackXE->dsiG68SetState,1,__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68SetStateLast,
+		uint64_t(state)|(uint64_t(static_cast<uint32_t>(result))<<32),__ATOMIC_RELAXED);
+	__atomic_store_n(&callbackXE->dsiG68SetStateLastMs,dsiG68NowMs(),__ATOMIC_RELAXED);
+	return result;
 }
 
 void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t *aux,uint32_t *hotplug) {
@@ -6600,8 +7019,10 @@ void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t 
 	// Native ProcessInterrupt already holds c+90. Permission belongs to its
 	// entry scope, even if a power/clock caller restored state.enabled since.
 	// Keep all hardware pending untouched for a subsequent permitted handler.
+	++c.processDEEntries;
 	if(!c.scopes.permits(reinterpret_cast<uintptr_t>(current_thread())))return;
-	const auto e=Display13FBIRQ::collect(io,c.state);c.status=e.status;
+	uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
+	const auto e=Display13FBIRQ::collect(io,c.state,ns/1000);c.status=e.status;
 	*pipe=e.pipe;*aux=e.aux;*hotplug=e.hotplug;
 	if(c.state.faulted) {
 		*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(controller)+0xD84)=0;
@@ -6760,6 +7181,16 @@ void XE::adlnSysMemOperation(IOService *controller,uint32_t slot,bool release) {
 		IOLockUnlock(sys.lock);IORecursiveLockUnlock(mutex);fb->release();return;
 	}
 	stage=4;bool ready=poolValid;
+	// G23b: a fork-owned GGTT segment registered in the table
+	// (held across Accepted) must never be re-installed as a
+	// SysMem slot window. Discard unregisters it first.
+	if(ready && !release) {
+		IOLockLock(power.lock);
+		const bool overlap=dsiOwnGGTTTable.overlaps(
+			layout.slots[slot].base,layout.slots[slot].bytes);
+		IOLockUnlock(power.lock);
+		if(overlap)ready=false;
+	}
 	if(ready) {stage=5;ready=adlnSysMemOwner(controller,layout.slots[slot]);}
 	if(!release) {
 		if(ready)stage=6;
@@ -6891,7 +7322,19 @@ IOReturn XE::wrapDisplay13FramebufferPlatformCall(IOService *controller,const OS
 	const auto layout=Display13FBMemory::poolLayout(controller,controller->getMetaClass()->getClassSize(),
 		adlnFixedSysMemEnabled ? 0x10000000 : UINT32_MAX);
 	const auto plan=Display13FBMemory::sharedReservation(layout,0x10000000,adlnFixedSysMemEnabled);
+	// G23b: the donor task allocator starts at the reserved
+	// prefix; a registered fork-owned segment at or above it
+	// would collide, so publication fails closed instead.
+	bool ownSegmentClear=true;
+	if(plan.valid && display13FBPower.lock) {
+		IOLockLock(display13FBPower.lock);
+		ownSegmentClear=!dsiOwnGGTTTable.overlaps(
+			plan.reservedPrefix,
+			0x10000000-plan.reservedPrefix);
+		IOLockUnlock(display13FBPower.lock);
+	}
 	const bool ready=Display13FBTopology::xeLPDWiring(self->adlnOutputWiring) && plan.valid &&
+		ownSegmentClear &&
 		display13FBGTT.initialized && !display13FBGTT.faulted && !display13FBPower.memoryFaulted &&
 		arg1 && arg1==__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE) && arg2 && arg3;
 	if(!ready)return kIOReturnNotReady;
@@ -7082,7 +7525,7 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 bool XE::wrapAlderLakeNGetOSInformation(IOService *controller) {
 	auto s=callbackXE;
 	if(!s->display13FBTopologyHooksReady || !controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt")) || !checkKernelArgument("-disablegfxfirmware"))return false;
+		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) || !checkKernelArgument("-disablegfxfirmware"))return false;
 	if(!FunctionCast(wrapAlderLakeNGetOSInformation,s->orgAlderLakeNGetOSInformation)(controller))return false;
 	auto platform=Display13FBMemory::field<void *>(controller,0xD40);
 	if(!Display13FBTopology::apply(s->adlnPlatform,sizeof(s->adlnPlatform),platform,s->adlnOutputWiring))return false;
@@ -8675,6 +9118,160 @@ static AlderLakeNPreGammaUpload adlnPreGammaUploads[4];
 struct AlderLakeNArbitrationRecord {uint64_t q[16] {};volatile uint32_t ready {};};
 static AlderLakeNArbitrationRecord adlnArbitrationRecords[3][32];
 static volatile uint32_t adlnArbitrationCounts[3] {};
+// G20/stage60 write ledger + arm window. The ledger counts
+// donor WriteRegister32 traffic (this wrapper is its route)
+// landing in the display segments 0x40000..0x4FFFF and
+// 0x70000..0x7FFFF since boot; fork direct writes through
+// adlnWMWrite32 bypass the wrapper and are not counted, which
+// is exactly the "not our own writes" accounting the receipt
+// needs. FastWriteRegister32 is not routed on the
+// framebuffer donor (its offset/entry bytes are unverified
+// and the TGL route lives in a different donor binary), so
+// the ledger does not cover that path; the G20 snapshot diff
+// is the fallback evidence and the receipt says so.
+// While the arm window is active, writes on ANY thread other
+// than the single allowed {0x7019C,surface} trigger are
+// dropped before hardware and recorded (stage60c, Zhipu
+// hardening 3: judged by register/value, so a flush delegated
+// to another donor thread is still intercepted). Counters and
+// record slots are claimed atomically; no lock or allocation
+// on this possibly preemption-disabled path.
+// Stage60c arm permit: armUpdate is L3 and the L2 cap blocks
+// it in wrapDisplay13WMArmUpdate, and dsiNativeUpdateAllowed
+// would block it again pre-veto. G20 issues a single-use,
+// thread-bound permit per round (global cap 3); the wrap
+// consumes it only after the no-fault/identity subset check
+// and the under-FB-lock queue recheck pass, then calls
+// display13WMArmUpdate directly. LevelCap, the level table
+// and every other L3/L4 interception are unchanged, and no
+// L3 gate record is forged.
+struct G20WriteLedger {
+    volatile uint64_t count[2] {};
+};
+static G20WriteLedger g20Ledger;
+struct G20ArmWindow {
+    volatile uintptr_t thread {};
+    volatile uint32_t active {};
+    uint32_t allowedReg {},allowedValue {};
+    // 61b allowed-write list (G20 = count 1 trigger only).
+    // Entries are claimed once each by exact {reg,value} CAS;
+    // allowedSeen counts claims. allowedReg/allowedValue keep
+    // naming the queued trigger for the arm queue recheck.
+    struct Allowed {
+        uint32_t reg {},value {};
+        volatile uint32_t claimed {};
+    };
+    Allowed allowed[Display13WM::Writeback::WindowListMax] {};
+    uint32_t allowedCount {};
+    volatile uint32_t allowedSeen {},blocked {},recorded {};
+    // Stage60d PCODE accounting: shape+order-exact mailbox
+    // writes are still dropped, but counted apart from
+    // blocked and their DATA inputs recorded (first 8) for
+    // cross-round comparison. pcodeStage is the group order
+    // state (0=data,1=data1,2=mailbox), claimed by CAS so a
+    // delegated thread cannot corrupt the sequence silently:
+    // a broken sequence falls back to plain blocked/fail.
+    volatile uint32_t pcodeBlocked {},pcodeStage {};
+    volatile uint32_t pcodeDataCount {};
+    uint32_t pcodeData[8] {};
+    // Permit state: issued/consumed/reject/nativeBypassed are
+    // per-round (reset by g20Round); issuedTotal caps the
+    // whole experiment at 3 and is reset once per writeback.
+    volatile uint32_t armPermit {};
+    uint32_t armPermitIssued {},armPermitConsumed {};
+    uint32_t armPermitIssuedTotal {},permitRejectMask {};
+    uint32_t nativeBypassed {};
+    // 61b program permit (WMProgram L3 narrow seam, same
+    // rules as the arm permit) and restore-arm tolerance for
+    // this experiment's own watermarkFaulted.
+    volatile uint32_t programPermit {};
+    uint32_t programPermitIssued {},programPermitConsumed {};
+    uint32_t tolerateWatermarkFault {};
+    // 62/G22 DBUF permits: two single-use slots (primary
+    // relayout, cursor reservation) bound to one plane
+    // identity; see g22DbufPermitConsume.
+    volatile uint32_t dbufPermitPrimary {},dbufPermitCursor {};
+    uint32_t dbufPermitIssued {},dbufPermitConsumed {};
+    uint32_t dbufPrimaryConsumed {},dbufCursorConsumed {};
+    uintptr_t dbufPlane {};
+    // 63a/G23 backing permit: single-use, bound to one FB
+    // identity; consumed by prepareDSINativeBacking only
+    // inside the active window on the issuing thread, letting
+    // the alloc-only chain run below the L5 Backing gate
+    // without forging its record. See dsiGateG23Backing.
+    volatile uint32_t backingPermit {};
+    uint32_t backingPermitIssued {},backingPermitConsumed {};
+    uintptr_t backingFb {};
+    struct Record {uint32_t reg {},value {},caller {},blocked {};};
+    // 32 slots: a G22 window records 13 allowed writes plus
+    // the intercepted PCODE groups (18 in 61b) without losing
+    // the tail; G20/G21 receipt copies stay capped at 16.
+    Record records[32] {};
+};
+static G20ArmWindow g20Window;
+static void g20LedgerCount(uint64_t reg) {
+    const int segment=Display13WM::Writeback::ledgerSegment(
+        static_cast<uint32_t>(reg));
+    if(segment>=0 && reg<=UINT32_MAX)
+        __atomic_fetch_add(&g20Ledger.count[segment],1,
+            __ATOMIC_RELAXED);
+}
+// Stage64a/c PCODE command 8 (donor disassembly: loadRingTableEntry
+// -> hwWriteMailbox(8,data), write-only ring-table entry, no reply
+// consumed). Narrow-shape pass only: exact {DATA,any}/{DATA1,0}/
+// {MAILBOX,0x80000008} group order, and when the donor base is
+// known the caller return offset must be one of the three
+// hwWriteMailbox write sites. Anything else keeps the existing
+// interception. Outside an experiment window the writes already
+// reach hardware natively; there we only count complete groups
+// and record the first DATA values for the G64 receipt.
+bool XE::g64PcodeCallerOk(uintptr_t caller) {
+    const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
+        callbackXE->adlnWMWrite32-0x5EB5C : 0;
+    if(!donorBase || caller<donorBase) return !donorBase;
+    const uintptr_t off=caller-donorBase;
+    return off==0x4696C || off==0x46983 || off==0x469A2;
+}
+void XE::g64PcodeObserve(uint64_t reg,uint32_t value,
+                            uintptr_t caller) {
+    if(reg>UINT32_MAX ||
+       !Display13WM::Writeback::pcodeShape(
+           static_cast<uint32_t>(reg),value)) return;
+    auto *xe=callbackXE;
+    uint32_t stage=__atomic_load_n(&xe->dsiG64PcodeStage,
+        __ATOMIC_RELAXED);
+    for(;;) {
+        const int next=Display13WM::Writeback::pcodeNextStage(
+            stage,static_cast<uint32_t>(reg));
+        if(next<0) {
+            __atomic_fetch_add(&xe->dsiG64PcodeDeviant,1,
+                __ATOMIC_RELAXED);
+            const uint32_t restart=
+                reg==Display13WM::Writeback::PcodeDataReg ? 1 : 0;
+            if(__atomic_compare_exchange_n(&xe->dsiG64PcodeStage,
+                    &stage,restart,false,__ATOMIC_ACQ_REL,
+                    __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if(__atomic_compare_exchange_n(&xe->dsiG64PcodeStage,
+                &stage,static_cast<uint32_t>(next),false,
+                __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+            if(reg==Display13WM::Writeback::PcodeDataReg) {
+                const uint64_t slot=__atomic_fetch_add(
+                    &xe->dsiG64PcodeDataCount,1,__ATOMIC_RELAXED);
+                if(slot<arrsize(xe->dsiG64PcodeData))
+                    xe->dsiG64PcodeData[slot]=value;
+            }
+            if(reg==Display13WM::Writeback::PcodeMailboxReg &&
+               g64PcodeCallerOk(caller))
+                __atomic_fetch_add(&xe->dsiG64PcodeGroups,1,
+                    __ATOMIC_RELAXED);
+            __atomic_store_n(&xe->dsiGateDirty,1U,
+                __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
 static bool adlnArbitrationSerialize(void *,void *,OSSerialize *serializer) {
     const uint64_t header[] {1,__atomic_load_n(&adlnArbitrationCounts[0],__ATOMIC_ACQUIRE),
         __atomic_load_n(&adlnArbitrationCounts[1],__ATOMIC_ACQUIRE),__atomic_load_n(&adlnArbitrationCounts[2],__ATOMIC_ACQUIRE)};
@@ -8859,6 +9456,122 @@ void XE::wrapAlderLakeNGamma10(void *path,void *transaction,uint32_t control) {
 }
 
 void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
+    // G20 arm window first: a blocked write must not reach
+    // clock deferral, translation or hardware. The allowed
+    // trigger write falls through the normal path unchanged.
+    if(__atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE)) {
+        // Every thread is judged by register/value; the single
+        // allowed trigger is claimed atomically so exactly one
+        // write (arming thread or delegated flush thread)
+        // passes and any second identical write is blocked.
+        bool blocked=true;
+        uint32_t recordBlocked=1;
+        // 61b list claim: first unclaimed exact {reg,value}
+        // entry wins by CAS; identical writes need identical
+        // list entries. G20's single trigger is count==1.
+        if(reg<=UINT32_MAX) {
+            for(unsigned i=0;i<g20Window.allowedCount &&
+                    i<Display13WM::Writeback::WindowListMax;++i) {
+                auto &entry=g20Window.allowed[i];
+                if(entry.reg!=reg || entry.value!=value)continue;
+                uint32_t expected=0;
+                if(__atomic_compare_exchange_n(&entry.claimed,
+                        &expected,1U,false,__ATOMIC_ACQ_REL,
+                        __ATOMIC_RELAXED)) {
+                    blocked=false;recordBlocked=0;
+                    __atomic_fetch_add(&g20Window.allowedSeen,1U,
+                        __ATOMIC_RELAXED);
+                    break;
+                }
+            }
+        }
+        const auto action=blocked && reg<=UINT32_MAX &&
+                Display13WM::Writeback::pcodeShape(
+                    static_cast<uint32_t>(reg),value) ?
+            Display13WM::Writeback::WindowAction::BlockPcode :
+            Display13WM::Writeback::WindowAction::Block;
+        if(!blocked) {
+        } else if(action==
+               Display13WM::Writeback::WindowAction::BlockPcode) {
+            // Stage60d: dropped like any blocked write; only
+            // the accounting differs, and only while the
+            // data/data1/mailbox group order holds exactly.
+            uint32_t stage=__atomic_load_n(
+                &g20Window.pcodeStage,__ATOMIC_RELAXED);
+            for(;;) {
+                const int next=Display13WM::Writeback::
+                    pcodeNextStage(stage,
+                        static_cast<uint32_t>(reg));
+                if(next<0)break;
+                if(__atomic_compare_exchange_n(
+                        &g20Window.pcodeStage,&stage,
+                        static_cast<uint32_t>(next),false,
+                        __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                    // Stage64c: command 8 interception restored
+                    // (64a narrow pass reverted, collective
+                    // single-variable exclusion). Window writes
+                    // drop exactly as in 60d-63b.
+                    recordBlocked=2;
+                    __atomic_fetch_add(&g20Window.pcodeBlocked,
+                        1U,__ATOMIC_RELAXED);
+                    if(reg==Display13WM::Writeback::
+                            PcodeMailboxReg) {
+                        __atomic_fetch_add(
+                            &callbackXE->dsiG64PcodeCmd8Blocked,1,
+                            __ATOMIC_RELAXED);
+                        callbackXE->dsiG64Trace(4,0);
+                    }
+                    if(reg==Display13WM::Writeback::
+                            PcodeDataReg) {
+                        const uint32_t slot=__atomic_fetch_add(
+                            &g20Window.pcodeDataCount,1U,
+                            __ATOMIC_RELAXED);
+                        if(slot<arrsize(g20Window.pcodeData))
+                            g20Window.pcodeData[slot]=value;
+                    }
+                    break;
+                }
+            }
+        }
+        if(blocked && recordBlocked==1)
+            __atomic_fetch_add(&g20Window.blocked,1U,
+                __ATOMIC_RELAXED);
+        const uint32_t slot=__atomic_fetch_add(
+            &g20Window.recorded,1U,__ATOMIC_RELAXED);
+        if(slot<arrsize(g20Window.records)) {
+            const auto caller=reinterpret_cast<uintptr_t>(
+                __builtin_return_address(0));
+            const uintptr_t donorBase=callbackXE->adlnWMWrite32 ?
+                callbackXE->adlnWMWrite32-0x5EB5C : 0;
+            auto &record=g20Window.records[slot];
+            record.reg=static_cast<uint32_t>(reg);
+            record.value=value;
+            record.caller=donorBase && caller>=donorBase &&
+                caller-donorBase<=0x200000 ?
+                static_cast<uint32_t>(caller-donorBase) :
+                static_cast<uint32_t>(caller);
+            record.blocked=recordBlocked;
+        }
+        if(blocked)return; // dropped, never reaches hardware
+    } else if(callbackXE->dsiGateDual() &&
+              callbackXE->dsiGateAcceptedReleased()) {
+        g64PcodeObserve(reg,value,reinterpret_cast<uintptr_t>(
+            __builtin_return_address(0)));
+        // Stage64c: outside experiment windows command 8
+        // reached hardware natively in every stage; dropping
+        // only the MAILBOX trigger write (DATA/DATA1 scratch
+        // writes pass, so other mailbox commands are unharmed)
+        // is the actual exclusion test. Count every attempt.
+        if(reg==Display13WM::Writeback::PcodeMailboxReg &&
+           value==Display13WM::Writeback::PcodeMailboxValue) {
+            __atomic_fetch_add(
+                &callbackXE->dsiG64PcodeCmd8Blocked,1,
+                __ATOMIC_RELAXED);
+            callbackXE->dsiG64Trace(4,0);
+            return; // dropped, ring-table entry never submitted
+        }
+    }
+    g20LedgerCount(reg);
     if(display13DeferClock(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;
     // DISPLAY13_COMBO_FRACTION: qualified nominal writer, physical reference,
     // retained controller/manager. No MMIO or other port's PLL inference.
@@ -9076,8 +9789,12 @@ uint32_t XE::wrapDisplay13TrialCommit(void *controller,void *request,void *outpu
 }
 
 uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,uint32_t type,void **client) {
+    G64EntryGuard g64Entry(callbackXE,0);
+    bool g64Bound=false,g64Started=false,g64Registered=false;
  FramebufferDonor::Call admission(callbackXE->framebufferProtocolCalls);
- if(!admission){if(client)*client=nullptr;return kIOReturnNotReady;}
+ if(!admission){if(client)*client=nullptr;
+    callbackXE->dsiG64ClientRecord(type,false,false,false,
+        kIOReturnNotReady);return kIOReturnNotReady;}
     // Only type0 enters IOFramebuffer::open. Refuse before entering IOG: an
     // error from enableController permanently sets IOG's dead flag instead.
     // Native controller start publishes FB children before its AGDC nub.
@@ -9093,16 +9810,21 @@ uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,u
         // controller pointer that a training adapter can populate early.
         const bool started=bound && controller==__atomic_load_n(&s->framebufferStartedController,__ATOMIC_ACQUIRE);
         const bool registered=bound && Display13FBMemory::field<uintptr_t>(controller,0x1BF8);
+        g64Bound=bound;g64Started=started;g64Registered=registered;
         uint64_t record[]={1,bound,started,registered,
             bound && Display13FBMemory::field<uintptr_t>(controller,0x1C00),
             framebuffer ? Display13FBMemory::field<uint32_t>(fb,0x1DC) : UINT32_MAX};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ClientReadiness",record,sizeof(record));
         if(!started || !registered) {
             if(client)*client=nullptr;
+            callbackXE->dsiG64ClientRecord(type,bound,started,
+                registered,kIOReturnNotReady);
             return kIOReturnNotReady;
         }
     }
     const auto result=FunctionCast(wrapFramebufferUserClient,callbackXE->orgFramebufferUserClient)(fb,task,security,type,client);
+    callbackXE->dsiG64ClientRecord(type,g64Bound,g64Started,
+        g64Registered,result);
     if(!callbackXE->display13FramebufferRequested)observeFramebufferUserClient(fb,type,client,result);
     return result;
 }
@@ -9113,8 +9835,12 @@ uint32_t XE::wrapFramebufferAGDCCallback(IOService *controller,uint32_t event,un
     // Keep the native event filter, argument conversion and registered path.
     const bool notification=event==4 || event==0x80 || (event<=11 && (0x90FU&(1U<<event)));
     if(notification && (!controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-       !Display13FBMemory::field<uintptr_t>(controller,0x1BF8)))return kIOReturnNotReady;
+       !Display13FBMemory::field<uintptr_t>(controller,0x1BF8))) {
+        callbackXE->dsiG64AgdcRecord(false,event,kIOReturnNotReady);
+        return kIOReturnNotReady;
+    }
     const auto result=FunctionCast(wrapFramebufferAGDCCallback,callbackXE->orgFramebufferAGDCCallback)(controller,event,argument,value);
+    callbackXE->dsiG64AgdcRecord(false,event,result);
     if(!callbackXE->display13FramebufferRequested)tglTrace(7,event,true,event,value,result,argument);
     return result;
 }
@@ -9209,11 +9935,13 @@ uint32_t XE::display13HasSinglePath() {
 }
 
 uint32_t XE::wrapDisplay13FBEnable(IOService *fb) {
+    G64EntryGuard g64Entry(callbackXE,15);
     uint64_t r[16] {1,1};adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Entry",r);
     const auto result=FunctionCast(wrapDisplay13FBEnable,callbackXE->orgDisplay13FBEnable)(fb);
     r[5]=result;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Last",r);return result;
 }
 uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t attribute,unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,3);
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
     const auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
@@ -9263,8 +9991,9 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     if(adlnOutputWiring.dsi) {
         // Preserve the DSI GOP exactly. Native power/path adoption follows;
         // normal-plane reinitialization would destroy the inherited source.
-        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory);
+        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory,&dsiPrefixReceipt);
         pci->setProperty("WEXDSIBootHandoff",&dsiBoot,sizeof(dsiBoot));
+        pci->setProperty("WEXDSIPrefixHandoff",&dsiPrefixReceipt,sizeof(dsiPrefixReceipt));
         map->release();return ready;
     }
     const auto boot=AlderLakeN::readDisplay(io,mapped);
@@ -9313,13 +10042,16 @@ static void abandonAltBoot() {
 
 bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	auto s=callbackXE;auto pci=OSDynamicCast(IOPCIDevice,provider);
+	++s->dsiLiveGate[13];s->publishDSILiveGate();
 	if(s->tglObservationController==that)s->tglObservationController=nullptr;
 	if(!pci)return false;
     const auto board=s->display13BoardWiring(provider);
     const auto &bootWiring=s->adlnOutputWiring;
-    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt")) ||
+    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,(checkKernelArgument("-wex-dsi-adopt") || checkKernelArgument("-wex-dsi-adopt-dual"))) ||
        board.hdmi!=bootWiring.hdmi || board.dp!=bootWiring.dp || board.typeC!=bootWiring.typeC ||
-       board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
+       board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc))) {
+       s->dsiLiveGate[14]=1;s->publishDSILiveGate();return false;
+    }
     if(board.dsi) {
         const bool disposal=s->dsiFreePlane && s->dsiFreeScaler && s->dsiDetachPath && s->dsiRemovePath && s->dsiPipeMap;
         const bool ready=s->display13DSIModeHooksReady && s->dsiNativeWriterHooksReady &&
@@ -9327,7 +10059,10 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
         uint64_t record[] {1,ready,s->display13DSIModeHooksReady,s->dsiNativeWriterHooksReady,
             s->dsiBootProbeReady,s->dsiCacheHooksReady,disposal};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIStartupHooks",record,sizeof(record));
-        if(!ready)return false;
+        s->dsiLiveGate[18]=uint64_t(ready)|(uint64_t(s->display13DSIModeHooksReady)<<1)|
+            (uint64_t(s->dsiNativeWriterHooksReady)<<2)|(uint64_t(s->dsiBootProbeReady)<<3)|
+            (uint64_t(s->dsiCacheHooksReady)<<4)|(uint64_t(disposal)<<5);
+        if(!ready){s->dsiLiveGate[14]=2;s->publishDSILiveGate();return false;}
     }
  const auto contract=XELP::DisplayContract::display13(s->display13Available());
  uint64_t contractRecord[]={1,contract.required,contract.available,contract.missing()};
@@ -9355,7 +10090,12 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	    contract.ready() && xelpDisplay13Device(pci) &&
 	    (!Display13FBTopology::multiOutputWiring(s->adlnOutputWiring) || dualReady);
 	that->setProperty("N97FramebufferBackendReady",ready);
-	if(!ready)return false;
+	s->dsiLiveGate[19]=contract.missing();
+	s->dsiLiveGate[17]=uint64_t(ready)|(uint64_t(dualReady)<<1)|(uint64_t(contract.ready())<<2)|
+	    (uint64_t(s->display13BootReady)<<3)|(uint64_t(s->tglActive)<<4)|
+	    (uint64_t(s->display13FramebufferRequested)<<5);
+	if(!ready){s->dsiLiveGate[14]=3;s->publishDSILiveGate();return false;}
+	s->publishDSILiveGate();
 	// Native provider-workloop mode creates/binds the PCI interrupt source in
 	// controller start, rather than waiting for an accelerator or FB open.
 	// This backend supports linear boot surfaces and Y-tiled native scanout,
@@ -9372,26 +10112,89 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 		that->setProperty("FeatureControl",features) &&
 		(provider->getProperty("AAPL,GfxYTile") || provider->setProperty("AAPL,GfxYTile",&enabled,sizeof(enabled)));
 	OSSafeReleaseNULL(yTiling);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
-	if(!featuresSelected)return false;
+	if(!featuresSelected){s->dsiLiveGate[14]=4;s->publishDSILiveGate();return false;}
     if(Display13FBTopology::deferredBootPrepare(board,s->adlpDisplaySelected) &&
        !(s->display13Selection.optionalPanel && s->display13PreparedDDI==s->display13Selection.retained &&
          !s->adlpDisplaySelected && !(board.selected()&0x78)) &&
-       !s->prepareDisplay13BootScanout(pci))return false;
+       !s->prepareDisplay13BootScanout(pci)) {
+       s->dsiLiveGate[14]=5;s->publishDSILiveGate();return false;
+    }
 	SYSLOG("igfx","Display13 native controller start enter offline=%u",display13Offline);
 	const auto started=FunctionCast(wrapDisplay13FramebufferStart,s->orgFramebufferStart)(that,provider);
 	SYSLOG("igfx","Display13 native controller start return=%u",started);
+	// G14 flush point: org start returned, no WEX lock held here.
+	s->flushDSIGateReceipt();
 	that->setProperty("N97FramebufferOriginalStart",started);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferOriginalStart",started);
 	bool irqEnabled=false;
-	if(adlnIRQOwner(that)) {
+	// G7 accepted receipt (WEXDSIAcceptedReceipt, 32x uint64, root property).
+	// Diagnostic only: every accepted sub-condition is recorded verbatim,
+	// in expression order; recording never changes the decision below.
+	// [0]=1 version [1]=started [2]=irqOwner [3]=irq.state.begun
+	// [4]=irq.state.enabled [5]=irq.state.faulted [6]=irqEnabled
+	// [7]=bridge.begun [8]=bridge.bootAdopted [9]=bridge.state.faulted
+	// [10]=clockFaulted [11]=memoryFaulted [12]=engineEnabled
+	// [13]=dbuf.faulted [14]=dbuf.updating [15]=watermarkFaulted
+	// [16]=latency.status [17]=accepted [18]=firstFail (0 none; 1 started
+	// 2 irq 3 begun 4 bootAdopted 5 bridgeFaulted 6 clock 7 memory
+	// 8 engine 9 dbufFaulted 10 dbufUpdating 11 watermark 12 latency)
+	// [19]=altBootReady [20]=power.controller==that [21]=bootAlt
+	// [22]=bridge.bootPath!=0 [23]=bridge.state.suspended
+	// [24]=bridge.bootPGProtected [25]=bridge.bootDDIProtected
+	// [26]=irq.handlers [27]=irq.status [28]=irq.state.configured
+	// [29]=irq.blockedPipes [30]=irq.admittedPipes
+	// [31]=irq.state.firstFailure
+	uint64_t acceptedReceipt[32] {};
+	acceptedReceipt[0]=1;acceptedReceipt[1]=started;
+	acceptedReceipt[2]=adlnIRQOwner(that);
+	if(acceptedReceipt[2]) {
 		const auto saved=IOSimpleLockLockDisableInterrupt(display13FBIRQ.lock);
 		irqEnabled=display13FBIRQ.state.enabled && !display13FBIRQ.state.faulted;
+		acceptedReceipt[3]=display13FBIRQ.state.begun;
+		acceptedReceipt[4]=display13FBIRQ.state.enabled;
+		acceptedReceipt[5]=display13FBIRQ.state.faulted;
+		acceptedReceipt[26]=display13FBIRQ.handlers;
+		acceptedReceipt[27]=uint64_t(display13FBIRQ.status);
+		acceptedReceipt[28]=display13FBIRQ.state.configured;
+		acceptedReceipt[29]=display13FBIRQ.blockedPipes;
+		acceptedReceipt[30]=display13FBIRQ.admittedPipes;
+		acceptedReceipt[31]=uint64_t(display13FBIRQ.state.firstFailure);
 		IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,saved);
 	}
-	const bool accepted=started && irqEnabled && display13FBPower.bridge.begun && display13FBPower.bridge.bootAdopted && !display13FBPower.bridge.state.faulted &&
+	bool accepted=started && irqEnabled && display13FBPower.bridge.begun && display13FBPower.bridge.bootAdopted && !display13FBPower.bridge.state.faulted &&
 		!display13FBPower.clockFaulted && !display13FBPower.memoryFaulted && display13FBPower.engineEnabled &&
 		!display13FBPower.dbuf.faulted && !display13FBPower.dbuf.updating && !display13FBPower.watermarkFaulted &&
 		display13FBPower.latency.status==Display13WM::Status::Complete;
+	acceptedReceipt[6]=irqEnabled;
+	acceptedReceipt[7]=display13FBPower.bridge.begun;
+	acceptedReceipt[8]=display13FBPower.bridge.bootAdopted;
+	acceptedReceipt[9]=display13FBPower.bridge.state.faulted;
+	acceptedReceipt[10]=display13FBPower.clockFaulted;
+	acceptedReceipt[11]=display13FBPower.memoryFaulted;
+	acceptedReceipt[12]=display13FBPower.engineEnabled;
+	acceptedReceipt[13]=display13FBPower.dbuf.faulted;
+	acceptedReceipt[14]=display13FBPower.dbuf.updating;
+	acceptedReceipt[15]=display13FBPower.watermarkFaulted;
+	acceptedReceipt[16]=uint64_t(display13FBPower.latency.status);
+	acceptedReceipt[17]=accepted;
+	acceptedReceipt[18]=!started?1:!irqEnabled?2:!display13FBPower.bridge.begun?3:
+		!display13FBPower.bridge.bootAdopted?4:display13FBPower.bridge.state.faulted?5:
+		display13FBPower.clockFaulted?6:display13FBPower.memoryFaulted?7:
+		!display13FBPower.engineEnabled?8:display13FBPower.dbuf.faulted?9:
+		display13FBPower.dbuf.updating?10:display13FBPower.watermarkFaulted?11:
+		display13FBPower.latency.status!=Display13WM::Status::Complete?12:0;
+	acceptedReceipt[19]=s->display13AltBootReady;
+	acceptedReceipt[20]=display13FBPower.controller==that;
+	acceptedReceipt[21]=display13FBPower.bootAlt;
+	acceptedReceipt[22]=display13FBPower.bridge.bootPath!=0;
+	acceptedReceipt[23]=display13FBPower.bridge.state.suspended;
+	acceptedReceipt[24]=display13FBPower.bridge.bootPGProtected;
+	acceptedReceipt[25]=display13FBPower.bridge.bootDDIProtected;
+	// G13 accepted veto below L4 (dual-link only); see
+	// applyDSIGateAccepted in kern_dsi_adapter_boot.inc.
+	if(s->dsiGateDual())
+		s->applyDSIGateAccepted(that,started,irqEnabled,accepted,acceptedReceipt);
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIAcceptedReceipt",acceptedReceipt,sizeof(acceptedReceipt));
 	if(accepted) {
   s->tglObservationController=that;
   uint64_t shared[] {1,Display13FBMemory::field<uint32_t>(that,0xDF8),Display13FBMemory::field<uint64_t>(that,0xDC0),
@@ -9414,12 +10217,18 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
         IOLockUnlock(c.lock);
     }
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferStartAccepted",accepted);
+	s->dsiLiveGate[14]=6;
+	s->dsiLiveGate[17]|=(uint64_t(started)<<6)|(uint64_t(accepted)<<7)|
+	    (uint64_t(irqEnabled)<<8)|(uint64_t(display13FBPower.bridge.bootAdopted)<<9);
+	s->publishDSILiveGate();
+	s->flushDSIGateReceipt();
 	return accepted;
 }
 
 
 void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop) {
 	FunctionCast(wrapAlderLakeNSetupWorkLoop,callbackXE->orgAlderLakeNSetupWorkLoop)(controller,workLoop);
+	callbackXE->dsiG15Mark(XELP::DSI::Gate::StageW0);
 	auto &c=display13FBPower;if(!c.lock)return;
 	auto pciOwner=controller ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr;
 	auto irqSource=controller ? OSDynamicCast(IOFilterInterruptEventSource,
@@ -9513,10 +10322,16 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		}
 		check[35]=valid;
 		if(valid) {
+			callbackXE->dsiG15Mark(XELP::DSI::Gate::StageW1,sourceBound);
 			// Validate the real path and surface before admitting interrupts.
 			// No owner IOLock is held across the IRQ enable/diagnostic property.
 			IOLockUnlock(c.lock);
-			const bool enabled=wrapDisplay13FBEnableIRQ(controller)==kIOReturnSuccess;
+			callbackXE->dsiG15Mark(XELP::DSI::Gate::StageI0);
+			const auto enableResult=wrapDisplay13FBEnableIRQ(controller);
+			const bool enabled=enableResult==kIOReturnSuccess;
+			callbackXE->dsiG15Word(73,static_cast<uint32_t>(enableResult));
+			callbackXE->dsiG15Mark(XELP::DSI::Gate::StageI1,enabled,
+				enabled ? XELP::DSI::Gate::OwnIRQEnabled : 0);
 			check[36]=enabled;
 			IOLockLock(c.lock);
 			valid=enabled && !c.bridge.state.faulted && !c.memoryFaulted && !c.clockFaulted;
@@ -9524,7 +10339,20 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		check[37]=valid;
         if(valid && callbackXE->adlnOutputWiring.dsi) {
             IOLockUnlock(c.lock);
-            const bool adopted=callbackXE->adoptDSIBootPath(fb,path);
+            // G14 heartbeat window: first IRQ enable done above,
+            // adopt not yet entered, no lock held across the sleep.
+            // No delivered vblank stops the level (IRQ disabled
+            // inside, adopt skipped, 15MB fallback with evidence).
+            const bool heartbeat=callbackXE->dsiGateHeartbeat(controller);
+            bool adopted=false;
+            if(heartbeat) {
+                callbackXE->dsiG15Mark(XELP::DSI::Gate::StageD0);
+                adopted=callbackXE->adoptDSIBootPath(fb,path);
+                callbackXE->dsiG15Word(74,adopted);
+                callbackXE->dsiG15Mark(XELP::DSI::Gate::StageD1,adopted,
+                    adopted ? XELP::DSI::Gate::OwnBootAdopted : 0);
+            }
+            callbackXE->flushDSIGateReceipt();
             IOLockLock(c.lock);
             result.status=adopted ? Display13Power::Status::Complete : Display13Power::Status::NotReady;
         } else if(valid) {
@@ -9671,6 +10499,21 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 
 bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
+	// G15r: scanout allocation is L2, setup (backing switch) stays
+	// L3. G14 blocked both as one Scanout action and donor start
+	// aborted here, before setupWorkLoop/IRQ enable/adopt, so the
+	// heartbeat window was unreachable. Allocation is not free of
+	// side effects (native org, binding publish, FB retain,
+	// admittedPipes); G10 walked it with 15MB fallback and G15r
+	// re-proves that under veto, attributing via WEXDSIG15Trace.
+	// Only the strict DSI identity is gated/recorded; peer scanout
+	// allocation is admitted untouched.
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::singlePath<OSObject *>(fb));
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::ScanoutAllocate,gateTarget))
+		return false;
+	if(gateTarget)callbackXE->dsiG15Mark(XELP::DSI::Gate::StageA0);
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
 	IORecursiveLockLock(mutex);
 	bool admitted=false,allocated=false,bootScanout=false;Display13FBMemory::Readout r;
@@ -9704,6 +10547,11 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	// binding, native display-pipe allocation afterwards. Do not carry the owner
 	// IOLock into the accelerator's own lock/map/allocator callbacks.
 	if(admitted)allocated=FunctionCast(wrapAlderLakeNScanoutAllocate,callbackXE->orgAlderLakeNScanoutAllocate)(fb);
+	if(gateTarget) {
+		callbackXE->dsiG15Word(71,allocated);
+		callbackXE->dsiG15Mark(XELP::DSI::Gate::StageA1,allocated,
+			admitted ? XELP::DSI::Gate::OwnNativeAllocReturned : 0);
+	}
 	record[6]=allocated;IOLockLock(c.lock);
 	if(admitted) {
 		if(change) {
@@ -9725,18 +10573,35 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 			}
 		}
 		bootScanout=!c.bridge.bootAdopted;
+		const bool inspected=allocated;
 		if(allocated)r=display13FBInspectMemory(fb,bootScanout,pipe,false);
 		allocated=allocated && r.status==Display13FBMemory::Status::Complete;
-		if(allocated && dual)allocated=TGLFBBinding::publish(c.pipe[pipe].powerPath,reinterpret_cast<uintptr_t>(fb),
-			reinterpret_cast<uintptr_t>(Display13FBMemory::singlePath<OSObject *>(fb)),binding,pipe);
+		if(gateTarget) {
+			callbackXE->dsiG15Word(72,static_cast<uint32_t>(r.status));
+			callbackXE->dsiG15Mark(XELP::DSI::Gate::StageA2,
+				static_cast<uint32_t>(r.status),
+				inspected ? XELP::DSI::Gate::OwnMemoryInspected : 0);
+		}
+		uint32_t g15Ownership=0;
+		if(allocated && dual) {
+			allocated=TGLFBBinding::publish(c.pipe[pipe].powerPath,reinterpret_cast<uintptr_t>(fb),
+				reinterpret_cast<uintptr_t>(Display13FBMemory::singlePath<OSObject *>(fb)),binding,pipe);
+			if(allocated)g15Ownership|=XELP::DSI::Gate::OwnPowerPathPublished;
+		}
 		if(allocated) {
 			if(!c.pipe[pipe].memoryFramebuffer) {
 				fb->retain();__atomic_store_n(&c.pipe[pipe].memoryFramebuffer,fb,__ATOMIC_RELEASE);
+				g15Ownership|=XELP::DSI::Gate::OwnMemoryFBRetained;
 			}
 			if(c.pipe[pipe].scanout.status==Display13FBMemory::SurfaceStatus::Complete)
 				__atomic_store_n(&c.pipe[pipe].publishedScanout,static_cast<uintptr_t>(c.pipe[pipe].scanout.record),__ATOMIC_RELEASE);
-			if(dual)__atomic_fetch_or(&display13FBIRQ.admittedPipes,1U<<pipe,__ATOMIC_RELEASE);
+			if(dual) {
+				__atomic_fetch_or(&display13FBIRQ.admittedPipes,1U<<pipe,__ATOMIC_RELEASE);
+				g15Ownership|=XELP::DSI::Gate::OwnIRQAdmitted;
+			}
 		}
+		if(gateTarget)callbackXE->dsiG15Mark(XELP::DSI::Gate::StageA3,
+			allocated,g15Ownership);
 
 	}
 	record[7]=Display13FBMemory::field<uint8_t>(fb,0x4288);record[8]=Display13FBMemory::field<uintptr_t>(fb,0x4348);
@@ -9747,10 +10612,36 @@ bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	if(!allocated && !change)adlnFault(c.memoryFaulted,__LINE__,static_cast<uint32_t>(r.status));
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);record[1]=2;
 	adlnPublishMemory("N97FBScanoutAllocate",pipe,record,sizeof(record));
-	adlnPublishMemory(bootScanout ? "N97FBMemory" : "N97FBBacking",pipe,&r,sizeof(r));return allocated;
+	adlnPublishMemory(bootScanout ? "N97FBMemory" : "N97FBBacking",pipe,&r,sizeof(r));
+	if(gateTarget && allocated)callbackXE->dsiGateComplete(XELP::DSI::Gate::ScanoutAllocate,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::ScanoutAllocate,static_cast<uint32_t>(r.status),gateTarget);
+	if(gateTarget) {
+		// Locks released: read-only CDCLK snapshot, then publish the
+		// trace so a later hang still leaves A0..A3 visible.
+		callbackXE->dsiG15CaptureClock(0,XELP::DSI::Gate::StageA3);
+		callbackXE->flushDSIGateReceipt();
+	}
+	return allocated;
 }
 XE::ScanoutResult XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 	auto &c=display13FBPower;if(!c.lock)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
+	// G13 L3 scanout setup (backing switch), with the same benign
+	// success the pending/shared-stop suppression below already
+	// returns. G14 strict target only; G15 keeps setup at L3 while
+	// allocation moved to L2.
+	if(callbackXE->dsiGateDual() && fb &&
+	   fb->getMetaClass()->getClassSize()>=0x4B90) {
+		const bool gateTarget=dsiGateStrictTarget(fb,
+			Display13FBMemory::singlePath<OSObject *>(fb));
+		if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ScanoutSetup,
+			gateTarget)) {
+			if(gateTarget) {
+				callbackXE->dsiG15Mark(XELP::DSI::Gate::StageS);
+				callbackXE->flushDSIGateReceipt();
+			}
+			return {0,Display13FBMemory::field<IOService *>(fb,0x1D0)};
+		}
+	}
 	auto mutex=fb && fb->getMetaClass()->getClassSize()>=0x4B90 ? Display13FBMemory::field<IORecursiveLock *>(fb,0x4220) : nullptr;
 	if(!mutex)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
 	// Native setup can call the routed free/allocate wrappers after an
@@ -10261,7 +11152,11 @@ Display13Clock::Readout XE::adlnClockReadout(IOService *controller) {
 	return r;
 }
 void XE::wrapAlderLakeNClockInit(IOService *controller) {
+	// G13: clock readout/init recording is L2; below that, benign no-op.
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ClockRecord))return;
 	const auto r=adlnClockReadout(controller);
+	if(r.status==Display13Clock::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::ClockRecord);
+	else callbackXE->dsiGateFail(XELP::DSI::Gate::ClockRecord,static_cast<uint32_t>(r.status));
 	// No donor fallback frequency on failed readout; admission remains closed
 	// until the clock-setting/engine lifecycle is implemented as well.
 	if(!controller || controller->getMetaClass()->getClassSize()<0xEAC)return;
@@ -10272,6 +11167,9 @@ void XE::wrapAlderLakeNClockInit(IOService *controller) {
 }
 uint64_t XE::wrapAlderLakeNClockProbe(IOService *controller) {return adlnClockReadout(controller).nativeHz();}
 void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
+	// G13: a real CDCLK set is L3; below that return benignly and
+	// latch no clock fault (the donor readback stays the firmware Hz).
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ClockSet))return;
 	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {adlnSetDualClock(controller,nativeHz);return;}
 	auto &c=display13FBPower;if(!c.lock)return;
 	Display13Clock::Change result;result.requestedHz=nativeHz;
@@ -10327,6 +11225,8 @@ void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
 	IOLockUnlock(c.lock);if(mutex)IORecursiveLockUnlock(mutex);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockWM",wmRecord,sizeof(wmRecord));
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockChange",&result,sizeof(result));
+	if(result.status==Display13Clock::ChangeStatus::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::ClockSet);
+	else callbackXE->dsiGateFail(XELP::DSI::Gate::ClockSet,static_cast<uint32_t>(result.status));
 }
 
 // Caller holds the display owner lock throughout this transaction.
@@ -10480,6 +11380,8 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
     if(result.status!=Display13Clock::ChangeStatus::Complete && !root->getProperty("N97FBClockWMAllFirstFailure"))
         root->setProperty("N97FBClockWMAllFirstFailure",evidence,sizeof(evidence));
     root->setProperty("N97FBClockChange",&result,sizeof(result));
+	if(result.status==Display13Clock::ChangeStatus::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::ClockSet);
+	else callbackXE->dsiGateFail(XELP::DSI::Gate::ClockSet,static_cast<uint32_t>(result.status));
 }
 
 void XE::wrapAlderLakeNClockDisable(IOService *controller) {
@@ -10502,8 +11404,25 @@ void XE::wrapAlderLakeNClockDisable(IOService *controller) {
 	IOLockUnlock(c.lock);IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockStop",&result,sizeof(result));
 }
 uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimumHz) {
-	auto &c=display13FBPower;if(!c.lock)return 0;
-	uint64_t selected=0,record[5] {};IOLockLock(c.lock);
+	// G13 L2 recording. G14: a shared-blocked calculate must not
+	// pseudo-succeed with minimumHz (that would tell the donor a
+	// clock was selected that was never programmed); answer the
+	// current actual Hz from the last readout instead, latching no
+	// fault. Zero means no readout yet, honestly not-ready.
+	auto &c=display13FBPower;
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::ClockRecord)) {
+		uint64_t actual=0;
+		if(c.lock) {IOLockLock(c.lock);actual=c.clock.nativeHz();IOLockUnlock(c.lock);}
+		if(!actual && controller &&
+		   controller->getMetaClass()->getClassSize()>=0xEAC)
+			actual=Display13FBMemory::field<uint64_t>(controller,0xE98);
+		uint64_t blocked[6] {1,minimumHz,actual,0,0,1};
+		IORegistryEntry::getRegistryRoot()->setProperty(
+			"N97FBClockSelection",blocked,sizeof(blocked));
+		return actual;
+	}
+	if(!c.lock)return 0;
+	uint64_t selected=0,record[6] {};IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && callbackXE->adlnHasExternalDisplay && controller==c.controller &&
 		c.bridge.begun && !c.bridge.state.faulted && !c.clockFaulted) {
 		Display13FBClockIO io {c.map};const auto clock=Display13Clock::read(io,display13ClockVariant());
@@ -10520,6 +11439,8 @@ uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimum
 }
 
 uint32_t XE::adlnMailbox(IOService *controller,uint32_t command,uint32_t data,unsigned kind,bool sleep) {
+	// G13: donor mailbox transactions ride with latency at L2.
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::Mailbox))return 0;
 	auto &c=display13FBPower;if(!c.lock)return 0;
 	uint64_t record[10] {};uint32_t result=0;IOLockLock(c.lock);
 	// All three native mailbox entries are leaf register transactions. None
@@ -10546,6 +11467,9 @@ uint32_t XE::wrapAlderLakeNMailboxReadData(IOService *controller,uint32_t comman
 void XE::wrapAlderLakeNMailboxWrite(IOService *controller,uint32_t command,uint32_t data,bool sleep) {adlnMailbox(controller,command,data,2,sleep);}
 
 void XE::wrapAlderLakeNLatencyInit(IOService *controller) {
+	// G13: latency mailbox query is L2; below that latency stays
+	// Unavailable (accepted pre-veto fails on latency) with no fault.
+	if(!callbackXE->dsiGateEnter(XELP::DSI::Gate::Latency))return;
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint32_t record[16] {};IOLockLock(c.lock);
 	if(callbackXE->display13FBWatermarkHooksReady && controller==c.controller && c.bridge.begun &&
@@ -10563,9 +11487,21 @@ void XE::wrapAlderLakeNLatencyInit(IOService *controller) {
 	record[11]=c.latency.mailboxStatus;record[12]=c.latency.writes;record[13]=c.latency.delayUs;
 	IOLockUnlock(c.lock);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBLatency",record,sizeof(record));
+	if(c.latency.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::Latency);
+	else callbackXE->dsiGateFail(XELP::DSI::Gate::Latency,static_cast<uint32_t>(c.latency.status));
 }
 
 void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
+	// G13: WM setup/plan is L2 for the DSI target; below that no
+	// plan is computed and no watermark fault is latched. G14:
+	// strict target identity only; peer WM setup is untouched.
+	auto gateFB=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ?
+		Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
+	const bool gateTarget=gateFB &&
+		dsiGateStrictTarget(gateFB,path);
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup,gateTarget))
+		return;
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint64_t record[32] {},inputs[24] {};IOLockLock(c.lock);
 	Display13WM::Plan p;
@@ -10611,9 +11547,19 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		const bool rgbSupported=Display13WM::supportedRGBControl(ctl);
 		const bool yTiled=!cursor && ((ctl>>10)&7)==4;
 		const uint32_t width=cursor ? Display13FBMemory::field<uint32_t>(fb,0x4278) : (Display13FBMemory::field<uint32_t>(plane,0x11C)&0x1FFF)+1;
-		const auto htotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
+		const auto rawHtotal=(Display13FBMemory::field<uint16_t>(path,0x13A)&0x3FFF)+1;
+		// G19: dual-link WM canonical is (4060, mode clock);
+		// donor path htotal and
+		// adjustPixelClock semantics are unknown for this panel and
+		// would silently fork plan/linetime/latch. Raw stays in
+		// inputs[20] so diag shows the donor value beside canonical.
+		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+			callbackXE->adlnOutputWiring.dsi,pipe,c.transcoders.dsi0Pipe,
+			dsiLifecycleTarget(fb,path),
+			binding.status==TGLFBBinding::Status::Complete && binding.pipe==0 && binding.ddi==0);
+		const auto htotal=dualWM ? callbackXE->dsiProfile.wmHtotal() : rawHtotal;
 		inputs[14]=wells;inputs[15]=rangeRaw;inputs[16]=ctl;inputs[17]=ipc;inputs[18]=cursorMode;
-		inputs[19]=width;inputs[20]=htotal;inputs[21]=rgbSupported;inputs[22]=powered;
+		inputs[19]=width;inputs[20]=rawHtotal;inputs[21]=rgbSupported;inputs[22]=powered;
 		inputs[23]=Display13FBMemory::field<uint32_t>(plane,0x10C);
 		// Native cursor changes prepare watermarks for FB +0x4278 before
 		// writing the new CURCNTR. The live register can still describe the
@@ -10626,8 +11572,25 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			// Audited native pixel/scaling calculation is CPU-only. Preserve its
 			// path frequency and downscale behavior rather than assuming FHD Hz.
 			auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-			const auto pixel=adjust(c.controller,fb,path,cursor,nullptr);
+			const auto pixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+				adjust(c.controller,fb,path,cursor,nullptr);
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+			if(dualWM && !cursor &&
+			   p.status==Display13WM::Status::Complete) {
+				// G19 evidence only: 2880 shadow plan with
+				// identical inputs, plus the read-only
+				// 0x45270/0x4438C/DDB snapshot. The adopted
+				// 4060 canonical plan above is what WM setup,
+				// PipeWMSetup linetime and latch all consume.
+				const auto shadow=Display13WM::plan(width,
+					callbackXE->dsiProfile.wmShadowHtotal(),pixel,
+					range.end-range.start,c.latency,
+					(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),
+					yTiled,((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+				callbackXE->dsiGateWMShadow(p,shadow);
+				if(c.map)callbackXE->dsiGateCaptureRegs(
+					c.map->getVirtualAddress());
+			}
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
 				if(cursor) {
@@ -10672,11 +11635,17 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			if(!root->getProperty(property))root->setProperty(property,inputs,sizeof(inputs));
 		}
 	}
+	if(gateTarget && p.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMSetup,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMSetup,static_cast<uint32_t>(p.status),gateTarget);
 }
 void XE::wrapAlderLakeNPlaneWMSetup(OSObject *plane,OSObject *path) {adlnWMSetup(plane,path,false);}
 void XE::wrapDisplay13CursorWMSetup(OSObject *plane,OSObject *path) {adlnWMSetup(plane,path,true);}
 
 void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject *path,void *params) {
+	if(callbackXE->dsiGateDual() && fb &&
+	   fb->getMetaClass()->getClassSize()>=0x4B90 &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMSetup,
+	       dsiGateStrictTarget(fb,path)))return;
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint64_t record[8] {};IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,Display13FBMemory::boundPipe(c.pipe,fb))) {IOLockUnlock(c.lock);return;}
@@ -10697,9 +11666,17 @@ void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject 
 		// true excludes the primary plane's extra downscale multiplier, as in
 		// the original pipe calculation (distinct from plane WM computation).
 		auto crtc=params ? params : reinterpret_cast<uint8_t *>(path)+0x128;
-		const auto htotal=((Display13FBMemory::field<uint32_t>(crtc,0x10)>>16)&0x3FFF)+1;
+		// G19 dual-link canonical pair (see adlnWMSetup). This entry can
+		// run before binding completes, so identity is the config record
+		// (config[0]==0) plus pipe field 0, not a Complete binding.
+		const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+			callbackXE->adlnOutputWiring.dsi,Display13FBMemory::field<uint32_t>(path,0x3640),
+			c.transcoders.dsi0Pipe,dsiLifecycleTarget(fb,path),config && config[0]==0);
+		const auto htotal=dualWM ? callbackXE->dsiProfile.wmHtotal() :
+			((Display13FBMemory::field<uint32_t>(crtc,0x10)>>16)&0x3FFF)+1;
 		auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-		const auto pixel=adjust(controller,fb,path,true,crtc);
+		const auto pixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+			adjust(controller,fb,path,true,crtc);
 		const auto value=Display13WM::pipeLineTime(htotal,pixel);
 		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(crtc)+0x84)=value;
 		if(!value)adlnFault(c.watermarkFaulted,__LINE__);
@@ -10779,6 +11756,51 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	// lock while waiting to acquire it, or across native trigger/armUpdate.
 	IORecursiveLockLock(mutex);
 	adlnWMSetup(plane,path,cursor);
+	// G13: WM program (true register writes) is L3. At L2 the plan
+	// above is the evidence; return benignly with no fault latch.
+	// G14 strict target; flush only after the FB mutex is dropped.
+	const bool gateTarget=dsiGateStrictTarget(fb,path);
+	// 61b single-use program permit: window active, same
+	// thread, strict target, no-fault subset. Consumption
+	// skips only the L3 gate interception (no L3 record is
+	// forged, complete/fail below are suppressed); every
+	// other admission condition in this function still
+	// applies verbatim.
+	bool programPermitUsed=false;
+	if(gateTarget && !cursor &&
+	   __atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) &&
+	   reinterpret_cast<uintptr_t>(current_thread())==
+	       __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) &&
+	   __atomic_load_n(&g20Window.programPermit,
+	       __ATOMIC_RELAXED)) {
+		bool sound=false;
+		if(c.lock) {
+			IOLockLock(c.lock);
+			sound=!callbackXE->dsiStopAttempted &&
+			    !dsiFixedMode.changingThread &&
+			    !dsiFixedMode.presentationFault &&
+			    !c.bridge.state.suspended &&
+			    Display13WM::Writeback::armPermitFaultSound(
+			        c.memoryFaulted,c.clockFaulted,
+			        c.bridge.state.faulted,c.dbuf.faulted,
+			        c.watermarkFaulted,false) &&
+			    c.pipe[0].memoryFramebuffer==fb &&
+			    !c.pipe[0].destroyingPath &&
+			    c.transcoders.dsi0Pipe==0;
+			IOLockUnlock(c.lock);
+		}
+		if(sound) {
+			__atomic_store_n(&g20Window.programPermit,0U,
+			    __ATOMIC_RELAXED);
+			++g20Window.programPermitConsumed;
+			programPermitUsed=true;
+		} else g20Window.permitRejectMask|=4U;
+	}
+	if(!programPermitUsed && callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::WMProgram,gateTarget)) {
+		IORecursiveLockUnlock(mutex);
+		callbackXE->flushDSIGateReceipt();return;
+	}
 	uint64_t record[16] {},inputs[24] {};Display13WM::Program r;uint32_t surface=0,queueIndex=0;bool queued=false;
 	IOLockLock(c.lock);
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
@@ -10869,6 +11891,9 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	auto key=cursor ? "N97FBCursorWMEnableFirstInputs" : "N97FBPrimaryWMEnableFirstInputs";
 	inputs[21]=static_cast<uint32_t>(r.status);
 	if(!root->getProperty(key))root->setProperty(key,inputs,sizeof(inputs));
+	if(!programPermitUsed && gateTarget && r.status==Display13WM::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::WMProgram,gateTarget);
+	else if(!programPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::WMProgram,static_cast<uint32_t>(r.status),gateTarget);
+	callbackXE->flushDSIGateReceipt();
 }
 void XE::wrapAlderLakeNPlaneWMEnable(OSObject *plane,bool arm) {adlnWMEnable(plane,arm,false);}
 void XE::wrapDisplay13CursorWMEnable(OSObject *plane,bool arm) {adlnWMEnable(plane,arm,true);}
@@ -10909,16 +11934,43 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		void delayUs(unsigned us) {IOSleep(us/1000);}
 	} io {c.map};
 	auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-	const auto pipePixel=adjust(c.controller,fb,path,true,nullptr);
+	const bool dualWM=Display13WM::dualLinkWM(callbackXE->dsiProfile.transport,
+		callbackXE->adlnOutputWiring.dsi,pipe,c.transcoders.dsi0Pipe,
+		dsiLifecycleTarget(fb,path),binding.pipe==0 && binding.ddi==0);
+	const auto pipePixel=dualWM ? uint64_t(callbackXE->dsiProfile.mode.clockKHz)*1000 :
+		adjust(c.controller,fb,path,true,nullptr);
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
+	// 61a inherited-clock inputs, dual-link pipe0 only: the
+	// firmware CDCLK snapshot (G15 trace slot0, captured after
+	// allocate; no clock write admitted before it) applies
+	// only while the current clock still equals it, and pipe
+	// underruns since boot are read under the IRQ lock.
+	// Unavailable stays 0/UINT64_MAX and inheritance does not
+	// apply; a target clock different from the snapshot also
+	// cannot inherit (evaluateClockFits compares targetHz).
+	uint64_t firmwareNativeHz=0,underruns=UINT64_MAX;
+	if(dualWM && pipe==0 && callbackXE &&
+			(callbackXE->dsiG15Trace[79]&2ULL) &&
+			callbackXE->dsiG15Trace[53]==nativeHz)
+		firmwareNativeHz=nativeHz;
+	if(display13FBIRQ.lock) {
+		const auto saved=IOSimpleLockLockDisableInterrupt(display13FBIRQ.lock);
+		underruns=display13FBIRQ.state.underruns[pipe];
+		IOSimpleLockUnlockEnableInterrupt(display13FBIRQ.lock,saved);
+	}
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
-		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
+		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders,
+		dualWM ? 1440U : 0U,firmwareNativeHz,underruns
 	};
-	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
+	const auto clock=Display13WM::evaluateClockFits(expected,targetHz);
+	result.clockDonorFits=clock.donorFits;
+	result.clockInherited=clock.inherited;
+	result.clockFitsPass=clock.pass;
+	if(!clock.pass) {result.status=Display13WM::Status::Input;return result;}
 	return Display13WM::latch(io,expected);
 }
 
@@ -10975,14 +12027,110 @@ static bool adlnObserveScanoutPixels(unsigned pipe,uint64_t (&q)[88]) {
 void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
     if(!callbackXE->adlnOutputWiring.dsi){display13WMArmUpdate(fb);return;}
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+    bool handled=false;
     {
         DSIModeScope scope(fb);if(!scope.lock)return;
         if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
-            // armUpdate flushes native packets even without pending WM work.
-            // Keep FB serialization from admission through flush/sendPush.
-            if(dsiNativeUpdateAllowed(fb))display13WMArmUpdate(fb);
-            return;
+            handled=true;
+            // G13: armUpdate org flush/latch is L3. G14 strict
+            // target identity for gate recording/interception.
+            const bool gateTarget=dsiGateStrictTarget(fb,
+                Display13FBMemory::singlePath<OSObject *>(fb));
+            // Stage60c single-use G20 arm permit. Candidate:
+            // window active, arming thread, permit issued,
+            // strict target identity. Consumption additionally
+            // requires (Zhipu hardening 1) the always-true
+            // subset of dsiNativeUpdateAllowed -- no faults,
+            // no mode switch/stop in flight, fb/path/controller
+            // identity consistent; only the post-Accepted
+            // conditions (resourcesReady, modeReady, port
+            // association) are bypassed -- and (hardening 2)
+            // a queue recheck under the FB mutex DSIModeScope
+            // already holds: still exactly our one packet.
+            // Any failure leaves the permit unconsumed and
+            // falls through to the existing blocked path.
+            bool permitUsed=false;
+            if(gateTarget &&
+               __atomic_load_n(&g20Window.active,
+                   __ATOMIC_ACQUIRE) &&
+               reinterpret_cast<uintptr_t>(current_thread())==
+                   __atomic_load_n(&g20Window.thread,
+                       __ATOMIC_RELAXED) &&
+               __atomic_load_n(&g20Window.armPermit,
+                   __ATOMIC_RELAXED)) {
+                auto &c=display13FBPower;
+                const auto path=
+                    Display13FBMemory::singlePath<OSObject *>(fb);
+                bool sound=false;
+                if(c.lock && path &&
+                   path->getMetaClass()->getClassSize()>=0x3730) {
+                    IOLockLock(c.lock);
+                    sound=!callbackXE->dsiStopAttempted &&
+                        !dsiFixedMode.changingThread &&
+                        !dsiFixedMode.presentationFault &&
+                        !c.memoryFaulted && !c.clockFaulted &&
+                        !c.bridge.state.faulted &&
+                        !c.bridge.state.suspended &&
+                        Display13WM::Writeback::
+                            armPermitFaultSound(c.memoryFaulted,
+                                c.clockFaulted,
+                                c.bridge.state.faulted,
+                                c.dbuf.faulted,
+                                c.watermarkFaulted,
+                                g20Window.tolerateWatermarkFault) &&
+                        c.pipe[0].memoryFramebuffer==fb &&
+                        !c.pipe[0].destroyingPath &&
+                        c.transcoders.dsi0Pipe==0 &&
+                        Display13FBMemory::field<IOService *>(
+                            fb,0x1D0)==c.controller &&
+                        Display13FBMemory::field<IOService *>(
+                            path,0x32B0)==fb &&
+                        Display13FBMemory::field<uint32_t>(
+                            path,0x3640)==0 &&
+                        Display13FBMemory::field<uint32_t>(
+                            path,0x3644)==2;
+                    IOLockUnlock(c.lock);
+                }
+                if(!sound)g20Window.permitRejectMask|=1U;
+                const bool queueSound=sound &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x35F0)==1 &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F0)==g20Window.allowedReg &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F4)==g20Window.allowedValue &&
+                    Display13FBMemory::field<uint32_t>(
+                        path,0x32F8)==0x13;
+                if(sound && !queueSound)
+                    g20Window.permitRejectMask|=2U;
+                if(queueSound) {
+                    __atomic_store_n(&g20Window.armPermit,0U,
+                        __ATOMIC_RELAXED);
+                    ++g20Window.armPermitConsumed;
+                    g20Window.nativeBypassed=1;
+                    permitUsed=true;
+                    display13WMArmUpdate(fb);
+                }
+            }
+            if(permitUsed) {
+                // No dsiGateComplete: highestEntered stays L2.
+            } else if(callbackXE->dsiGateDual() &&
+               !callbackXE->dsiGateEnter(XELP::DSI::Gate::ArmUpdate,
+                   gateTarget)) {
+                // Blocked: fall through to scope exit + flush.
+            } else if(dsiNativeUpdateAllowed(fb)) {
+                // armUpdate flushes native packets even without
+                // pending WM work. Keep FB serialization from
+                // admission through flush/sendPush.
+                display13WMArmUpdate(fb);
+                callbackXE->dsiGateComplete(XELP::DSI::Gate::ArmUpdate,
+                    gateTarget);
+            }
         }
+    }
+    if(handled) {
+        // G14 flush point: DSIModeScope level dropped.
+        callbackXE->flushDSIGateReceipt();return;
     }
     // Preserve the original external body's locking and callback boundaries.
     display13WMArmUpdate(fb);
@@ -11645,10 +12793,77 @@ void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
     if(ready)restoreDisplay13Ports(controller);
 }
 
+// 62/G22 single-use DBUFWrite permit consumption, same rules
+// as the 61b program/arm permits: window active, same thread,
+// strict target, exact plane identity and (primary) exact
+// start/end/wait, plus the no-fault identity subset under the
+// owner lock. Consumption skips only the L3 gate interception
+// (no L3 record is forged, complete/fail are suppressed);
+// every admission condition inside the wraps still applies
+// verbatim. A refused candidate leaves the permit unconsumed
+// and falls through to the existing blocked path.
+bool XE::g22DbufPermitConsume(bool cursor,OSObject *plane,
+        IOService *fb,uint32_t start,uint32_t end,bool wait,
+        bool gateTarget) {
+    auto &c=display13FBPower;
+    if(!gateTarget || !plane || !fb ||
+       !__atomic_load_n(&g20Window.active,__ATOMIC_ACQUIRE) ||
+       reinterpret_cast<uintptr_t>(current_thread())!=
+           __atomic_load_n(&g20Window.thread,__ATOMIC_RELAXED) ||
+       reinterpret_cast<uintptr_t>(plane)!=g20Window.dbufPlane ||
+       (!cursor && !Display13WM::Writeback::
+           dbufPermitPrimaryTarget(start,end,wait)) ||
+       !__atomic_load_n(cursor ? &g20Window.dbufPermitCursor :
+           &g20Window.dbufPermitPrimary,__ATOMIC_RELAXED))
+        return false;
+    bool sound=false;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        sound=!callbackXE->dsiStopAttempted &&
+            !dsiFixedMode.changingThread &&
+            !dsiFixedMode.presentationFault &&
+            !c.bridge.state.suspended &&
+            Display13WM::Writeback::armPermitFaultSound(
+                c.memoryFaulted,c.clockFaulted,
+                c.bridge.state.faulted,c.dbuf.faulted,
+                c.watermarkFaulted,false) &&
+            callbackXE->display13FBDBUFHooksReady &&
+            (!cursor ||
+             callbackXE->display13FBWatermarkHooksReady) &&
+            c.engineEnabled && c.dbuf.begun &&
+            !c.dbuf.updating &&
+            c.pipe[0].memoryFramebuffer==fb &&
+            !c.pipe[0].destroyingPath &&
+            !c.pipe[0].wmProgramming &&
+            !c.pipe[0].wmCommitting &&
+            c.transcoders.dsi0Pipe==0;
+        IOLockUnlock(c.lock);
+    }
+    if(!sound) {
+        g20Window.permitRejectMask|=cursor ? 16U : 8U;
+        return false;
+    }
+    __atomic_store_n(cursor ? &g20Window.dbufPermitCursor :
+        &g20Window.dbufPermitPrimary,0U,__ATOMIC_RELAXED);
+    ++g20Window.dbufPermitConsumed;
+    if(cursor)++g20Window.dbufCursorConsumed;
+    else ++g20Window.dbufPrimaryConsumed;
+    return true;
+}
+
 void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,bool wait) {
 	auto &c=display13FBPower;if(!c.lock)return;
 	auto fb=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ? Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
 	if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+	// G13: DBUF true writes are L3 (layout alone is L2, below).
+	// G14 strict target identity only.
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::field<OSObject *>(plane,0x70));
+	const bool dbufPermitUsed=g22DbufPermitConsume(false,plane,fb,
+		start,end,wait,gateTarget);
+	if(!dbufPermitUsed && callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
+		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);
 	uint64_t record[20] {};IOLockLock(c.lock);
@@ -11691,6 +12906,8 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
     record[18]=Display13DBUF::mbusBase(c.dbuf,pipe);record[19]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBPrimaryDBUF",pipe,record,sizeof(record));
+	if(!dbufPermitUsed && gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(!dbufPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value) {
@@ -11701,6 +12918,15 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 	IOLockLock(c.lock);auto fb=c.pipe[pipe].memoryFramebuffer;if(fb)fb->retain();IOLockUnlock(c.lock);
 	if(!fb)return;
 	if(fb->getMetaClass()->getClassSize()<0x4B90) {fb->release();return;}
+	// G14: the register alone does not prove the DSI target; gate
+	// on the retained FB's strict identity (pipe0 + bound/boot
+	// identity), and record complete/fail under the same verdict.
+	const bool gateTarget=!pipe && dsiGateStrictTarget(fb,
+		Display13FBMemory::singlePath<OSObject *>(fb));
+	if(callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget)) {
+		fb->release();return;
+	}
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex) {fb->release();return;}
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();return;}
@@ -11732,12 +12958,21 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();
 	adlnPublishMemory("N97FBPlanarDBUFWrite",pipe,record,sizeof(record));
 	adlnPublishMemory("N97FBPlanarDBUFFirstWrite",pipe,record,sizeof(record),true);
+	if(gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
 	auto &c=display13FBPower;if(!c.lock || !plane || plane->getMetaClass()->getClassSize()<0x1C8)return;
 	auto fb=Display13FBMemory::field<IOService *>(plane,0x68);
 	if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+	const bool gateTarget=dsiGateStrictTarget(fb,
+		Display13FBMemory::field<OSObject *>(plane,0x70));
+	const bool dbufPermitUsed=g22DbufPermitConsume(true,plane,fb,
+		0,0,false,gateTarget);
+	if(!dbufPermitUsed && callbackXE->dsiGateDual() &&
+	   !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFWrite,gateTarget))
+		return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;uint64_t record[16] {};
@@ -11771,6 +13006,8 @@ void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
     record[14]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);record[15]=Display13DBUF::mbusBase(c.dbuf,pipe);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBCursorDBUF",pipe,record,sizeof(record));
+	if(!dbufPermitUsed && gateTarget && status==Display13DBUF::Status::Complete)callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFWrite,gateTarget);
+	else if(!dbufPermitUsed && gateTarget)callbackXE->dsiGateFail(XELP::DSI::Gate::DBUFWrite,static_cast<uint32_t>(status),gateTarget);
 }
 
 void XE::adlnSetupDBUF(IOService *controller,bool optimized) {
@@ -11802,6 +13039,11 @@ void XE::adlnSetupDBUF(IOService *controller,bool optimized) {
 void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,bool optimized) {
 	auto &c=display13FBPower;if(!c.lock || !controller || controller!=c.controller)return;
 	if(pipe>=3 || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+	// G13: DBUF layout computation is L2 for the DSI pipe.
+	// G14 strict target identity only.
+	const bool gateLayout=!pipe && callbackXE->dsiGateDual() &&
+		dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
+	if(gateLayout && !callbackXE->dsiGateEnter(XELP::DSI::Gate::DBUFLayout,gateLayout))return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
@@ -11836,6 +13078,25 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
         relativePrimary=Display13DBUF::toHardware(c.dbuf,pipe,layout.primary);
         if(!Display13DBUF::valid(relativePrimary))layout.status=Display13DBUF::Status::Range;
     }
+    if(layout.status==Display13DBUF::Status::Complete && gateLayout &&
+       callbackXE->dsiGateEffectiveLevel()<3 &&
+       !callbackXE->dsiGateBackingReleased()) {
+		// G13 L2: the layout is the evidence. Stop before the primary/
+		// cursor DBUF true writes, WM program and armUpdate (all L3)
+		// without latching a DBUF fault on the unallocated state.
+		record[0]=2;record[1]=optimized;
+		record[2]=static_cast<uint32_t>(layout.status);record[3]=associated;
+		record[4]=layout.active;
+		record[5]=layout.primary.start;record[6]=layout.primary.end;
+		record[7]=layout.cursor.start;record[8]=layout.cursor.end;
+		record[9]=c.dbuf.consumers;record[10]=c.dbuf.unretired;
+		record[11]=c.dbuf.requested;record[12]=c.dbuf.powered;
+		record[16]=pipe;record[17]=binding.ddi;record[19]=c.dbuf.faulted;
+		IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
+		adlnPublishMemory("N97FBDBUFLayout",pipe,record,sizeof(record));
+		callbackXE->dsiGateComplete(XELP::DSI::Gate::DBUFLayout,gateLayout);
+		return;
+	}
 	if(layout.status==Display13DBUF::Status::Complete) {
 		// Cover the gap between DDB transactions, WM setup, and armUpdate.
 		// The framebuffer mutex excludes native writers; pending blocks final
@@ -16441,6 +17702,61 @@ bool XE::wrapTGLAcceleratorRegister(IOService *that) {
   controller ? Display13FBMemory::field<uint32_t>(controller,0xDF8) : 0,display13FBGTT.initialized,display13FBGTT.faulted,display13FBPower.memoryFaulted};
  IORegistryEntry::getRegistryRoot()->setProperty("N97SharedRegisterCheck",before,sizeof(before));
  IORegistryEntry::getRegistryRoot()->setProperty("N97SharedRegisterPrerequisites",ready);
+ // G23b read-only collection: provider identity, sequence
+ // number and the 11 register conditions, overlaid into the
+ // G23 receipt at flush. Condition bits: 0 controllerSame,
+ // 1 callback, 2 classSize, 3 providerSame, 4 field0xC0
+ // empty, 5 nativePrefix, 6 gttInitialized, 7 !gttFaulted,
+ // 8 !memoryFaulted, 9 no prior owner, 10 ready.
+ {
+  auto &g=g23Collect;
+  __atomic_store_n(&g.registerSeq,g23CollectNextSeq(),
+   __ATOMIC_RELEASE);
+  __atomic_add_fetch(&g.registerAttempts,1U,__ATOMIC_ACQ_REL);
+  g.ready=ready;
+  g.providerSame=controller &&
+   controller->getProvider()==that->getProvider();
+  g.memoryFaulted=display13FBPower.memoryFaulted;
+  g.gttInitialized=display13FBGTT.initialized;
+  g.fieldC0Present=controller &&
+   Display13FBMemory::field<uintptr_t>(controller,0xC0)!=0;
+  g.ownerPresent=adlnSharedOwner!=nullptr;
+  g.sharedRegistered=
+   __atomic_load_n(&adlnSharedRegistered,__ATOMIC_ACQUIRE);
+  g.nativePrefix=controller ?
+   Display13FBMemory::field<uint32_t>(controller,0xDF8) : 0;
+  g.controllerClassSize=controller ?
+   uint32_t(controller->getMetaClass()->getClassSize()) : 0;
+  g.acceleratorClassSize=
+   uint32_t(that->getMetaClass()->getClassSize());
+  auto ctrlProvider=controller ? controller->getProvider() :
+   nullptr;
+  auto accelProvider=that->getProvider();
+  g.controllerProviderSize=ctrlProvider ?
+   uint32_t(ctrlProvider->getMetaClass()->getClassSize()) : 0;
+  g.acceleratorProviderSize=accelProvider ?
+   uint32_t(accelProvider->getMetaClass()->getClassSize()) : 0;
+  g23CaptureClassName(g.names[0],ctrlProvider);
+  g23CaptureClassName(g.names[1],accelProvider);
+  g23CaptureClassName(g.names[2],controller);
+  g23CaptureClassName(g.names[3],that);
+  uint32_t mask=0;
+  if(controller==callbackXE->tglObservationController)mask|=1U<<0;
+  if(adlnSharedCallback)mask|=1U<<1;
+  if(that->getMetaClass()->getClassSize()>=0x1400)mask|=1U<<2;
+  if(g.providerSame)mask|=1U<<3;
+  if(!g.fieldC0Present)mask|=1U<<4;
+  if(g.nativePrefix>=xelpMemory.minimumReservation())mask|=1U<<5;
+  if(g.gttInitialized)mask|=1U<<6;
+  if(!display13FBGTT.faulted)mask|=1U<<7;
+  if(!g.memoryFaulted)mask|=1U<<8;
+  if(!g.ownerPresent)mask|=1U<<9;
+  if(ready)mask|=1U<<10;
+  g.conditionMask=mask;
+  __atomic_fetch_or(&g.captured,3U,__ATOMIC_RELEASE);
+  if(callbackXE)__atomic_store_n(&callbackXE->dsiGateDirty,1U,
+   __ATOMIC_RELEASE);
+ }
 	 if(!ready)return false;
 	 __atomic_store_n(&adlnSharedOwner,that,__ATOMIC_RELEASE);
 	}
@@ -19605,10 +20921,12 @@ uint32_t XE::wrapTGLAGDCRegister(void *controller, void *request) {
 	tglTrace(5, id, false, a, b, 0, 0);
 	const auto r = FunctionCast(wrapTGLAGDCRegister, callbackXE->orgTGLAGDCRegister)(controller, request);
 	tglTrace(5, id, true, a, b, r, 0);
+	callbackXE->dsiG64AgdcRecord(true,0,r);
 	return r;
 }
 
 uint32_t XE::wrapTGLConnectionAttr(void *fb, int connection, uint32_t attribute, unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,3);
 	auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglTrace(6, id, false, attribute, connection, 0, 0);
 	const auto r = FunctionCast(wrapTGLConnectionAttr, callbackXE->orgTGLConnectionAttr)(fb, connection, attribute, value);
@@ -19664,6 +20982,7 @@ uint32_t XE::wrapTGLStreamRequest(void *controller, void *request, void *output)
 }
 
 uint32_t XE::wrapTGLFBEnable(void *fb) {
+    G64EntryGuard g64Entry(callbackXE,15);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(12, id, false, 0, 0, 0, 0);
@@ -19674,6 +20993,7 @@ uint32_t XE::wrapTGLFBEnable(void *fb) {
 }
 
 uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value) {
+    G64EntryGuard g64Entry(callbackXE,6);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(13, id, false, attribute, 0, 0, 0);
@@ -19684,12 +21004,14 @@ uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value
 }
 
 uint32_t XE::wrapTGLFBSetAttr(void *fb, uint32_t attribute, unsigned long value) {
+    G64EntryGuard g64Entry(callbackXE,4);
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
 	tglSnapshotFB(fb);
 	tglTrace(14, id, false, attribute, 0, 0, value);
 	const auto r = FunctionCast(wrapTGLFBSetAttr, callbackXE->orgTGLFBSetAttr)(fb, attribute, value);
 	tglTrace(14, id, true, attribute, 0, r, value);
 	tglSnapshotFB(fb);
+	callbackXE->dsiG64SetAttrRecord(1,attribute,value,r);
 	return r;
 }
 
@@ -20900,6 +22222,14 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
     }
     const auto ddi=(*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548))[0];
     XELPComboClock::Port route(s->adlsDisplaySelected?(ddi?ddi-2:0):ddi);
+    // G9 dual-link: PHY1 is the panel's second DSI link, not a native
+    // output. Ownership is recorded only on PHY0, so without this guard
+    // a native PHY1 clock transaction would reprogram its mux/PLL.
+    const bool dualDSI=s->display13FramebufferRequested && s->dsiProfile.valid() &&
+        s->dsiProfile.transport==1;
+    if(dualDSI && route.phy==1) {
+        comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+    }
     XELPComboClock::ClockSnapshot snapshot;
     snapshot.layout=s->adlsDisplaySelected?XELPComboClock::Layout::ADLS:
         s->display13FramebufferRequested?XELPComboClock::Layout::Display13:XELPComboClock::Layout::TGL;
@@ -20923,13 +22253,17 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
         const bool retained=io.parked ? XELP::DSI::Restart::retainedStopped(
             io,source,t.allocation,owner,s->dsiRuntimePower.host) :
             (XELP::DSI::sourceUnchanged(io,source) &&
-             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot));
+             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot,dualDSI));
         if(source.identity.pipe!=display13FBPower.transcoders.dsi0Pipe ||
            !retained) {
             comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
         }
     }
     const auto otherConfig=other && other!=port ? *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(other)+0x548):nullptr;
+    // G9: never share the dual-link second link's PLL with a native port.
+    if(dualDSI && enable && otherConfig && otherConfig[0]==1) {
+        comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+    }
     const auto choice=enable && otherConfig ? t.allocation.share(XELPComboClock::Port(otherConfig[0]),snapshot):
         t.allocation.choose(route,snapshot,enable);
     if(!choice.valid || route.phy>=snapshot.slots() || t.allocation.external[route.phy]) {
@@ -21657,6 +22991,7 @@ void XE::wrapTGLColorMode(void *controller, void *fb, void *path, uint32_t mode,
 	tglObserveScanout(fb, plane, 5, true, args);
 }
 uint32_t XE::wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void *info) {
+    G64EntryGuard g64Entry(callbackXE,2);
 	const auto result = FunctionCast(wrapTGLPixelInfo, callbackXE->orgTGLPixelInfo)(fb, mode, depth, aperture, info);
 	uint64_t r[32] {}, uptime;
 	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r);
@@ -21676,6 +23011,7 @@ uint32_t XE::wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void 
 	return result;
 }
 IOMemoryDescriptor *XE::wrapTGLAperture(void *fb, int aperture) {
+    G64EntryGuard g64Entry(callbackXE,1);
 	auto r = FunctionCast(wrapTGLAperture, callbackXE->orgTGLAperture)(fb, aperture);
 	uint64_t record[6] {}, uptime;
 	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, record);
