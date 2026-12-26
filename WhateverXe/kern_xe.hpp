@@ -441,6 +441,17 @@ private:
         dsiG64SlotWord {},dsiG64RegWord {},
         dsiG64PubIntent {},dsiG64PubIntentMs {},
         dsiG64PubStage {},dsiG64MarkerPrints {};
+    // Stage64n: first-seen names of the first two "other"
+    // controller children (oth=2 identity), NVRAM milestone
+    // mask (bit set only after a successful write) and the
+    // previous milestone attempt code (0 none 1 ok 2 no
+    // /options entry 3 not IODTNVRAM 4 setProperty false
+    // 5 alloc failed), carried into the next receipt so a
+    // failed write is never silent.
+    char dsiG64OthNames[2][32] {};
+    volatile uint32_t dsiG64OthNameCount {};
+    volatile uint32_t dsiG64NvramWrittenMask {};
+    volatile uint32_t dsiG64NvramLastAttempt {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -506,6 +517,7 @@ private:
     void dsiG64AgdcRecord(bool isRegister,uint32_t event,
         uint32_t result);
     void dsiG64SampleServices();
+    void dsiG64WriteNvramMilestone(uint64_t pub,uint64_t sec);
     void dsiG64PublishFB();
     struct G64EntryGuard {
         XE *xe;uint32_t id;
