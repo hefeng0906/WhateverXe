@@ -6783,6 +6783,18 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 	const bool valid=display13FBAssociations(controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(controller)) &&
 		path->getMetaClass()->getClassSize()>=0x3730;
 	const auto pipe=valid ? Display13FBMemory::field<uint32_t>(path,0x3640) : 3;
+	// Stage67: native VBL state word (controller+0xE14+4*pipe;
+	// bit0 transaction, bit2 always-on, bit3 user interrupt).
+	// logFBState logs "Flip called without enabling VBL" when it
+	// is 0. Donor hwConfigureVBLInterrupt never writes it; only
+	// hwSetInterruptForTransaction/AlwaysOn/hwSetInterruptState
+	// do, and none had run before the first stage66 flip.
+	const auto vblStateWord=[&]() -> uint32_t {
+		return pipe<3 ? Display13FBMemory::field<uint32_t>(
+			controller,0xE14+4*pipe) : 0;
+	};
+	const uint32_t vblStateBefore=vblStateWord();
+	bool vblSyncApplied=false;
 	if(c.quiescing || (pipe<3 && (c.blockedPipes&(1U<<pipe)))) {
 		++c.configureVBLSuppressed;
 		c.status=Display13FBIRQ::Status::Power;adlnIRQCache(controller,io);
@@ -6813,9 +6825,45 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 			c.status=Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
 		}
 		if(!c.state.faulted)c.status=Display13FBIRQ::vblank(io,c.state,pipe,enabled);
+		// Stage67 (gate7 only): a direct call (getLock=true, from
+		// FB init/enablePipe/disableDisplay) that really toggled
+		// the hardware VBL bit also syncs state bit0, mirroring
+		// hwSetInterruptForTransaction's enable/disable. Calls
+		// with getLock=false already have their state managed by
+		// that caller under this same lock; never touch it there.
+		// adlnIRQCache below already mirrors the IER/IMR cache
+		// from the registers, as the donor org does.
+		if(callbackXE->dsiGateVblSyncReleased() && getLock &&
+		   c.status==Display13FBIRQ::Status::Complete) {
+			auto word=reinterpret_cast<uint32_t *>(
+				reinterpret_cast<uint8_t *>(controller)+0xE14+4*pipe);
+			if(enabled)*word|=1U;else *word&=~1U;
+			vblSyncApplied=true;
+			__atomic_add_fetch(&callbackXE->dsiG67VblSyncCount,1,
+				__ATOMIC_RELAXED);
+		}
 	}
 	else {++c.configureVBLSuppressed;c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);}
 	adlnIRQCache(controller,io);
+	{
+		uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+		absolutetime_to_nanoseconds(ticks,&ns);
+		const uint64_t packed=uint64_t(enabled)|
+			(uint64_t(getLock)<<1)|(uint64_t(pipe&3)<<2)|
+			(uint64_t(valid)<<4)|(uint64_t(vblSyncApplied)<<5)|
+			(uint64_t(vblStateBefore&0xFF)<<8)|
+			(uint64_t(vblStateWord()&0xFF)<<16)|
+			(uint64_t(static_cast<uint32_t>(c.status)&0xFF)<<24)|
+			((ns/1000000&0xFFFFFFFFULL)<<32);
+		__atomic_store_n(&callbackXE->dsiG67VblLast,packed,
+			__ATOMIC_RELAXED);
+		for(unsigned i=0;i<3;++i)
+			__atomic_store_n(&callbackXE->dsiG67VblHist[i],
+				__atomic_load_n(&callbackXE->dsiG67VblHist[i+1],
+					__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+		__atomic_store_n(&callbackXE->dsiG67VblHist[3],packed,
+			__ATOMIC_RELAXED);
+	}
 	if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
 }
 bool XE::wrapDisplay13FBProcessIRQ(IOService *controller) {

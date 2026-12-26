@@ -21,7 +21,7 @@
 //
 // accepted=true is the irreversible point: after it there is no 15MB
 // fallback. Levels are cumulative, selected by boolean boot flags
-// -wex-dsi-gate0..gate6 ("allow advancing to level N"; several flags
+// -wex-dsi-gate0..gate7 ("allow advancing to level N"; several flags
 // take the minimum; no flag defaults to level 2). The gate is
 // effective only for transport==1: single-link behavior is verbatim
 // unchanged and records nothing.
@@ -140,24 +140,38 @@ constexpr uint32_t requiredLevel(Action action) {
 // the full L5 set plus FlipOrg only, so flipTransaction runs the
 // org body; cursor/gamma/csc transactions stay no-op successes
 // (their wrappers return before the FlipOrg check) and are a
-// later rung. LevelCap stays 2, so ClockSet/ScanoutSetup remain
-// intercepted exactly as at L2 at every permit; CDCLK/select()
-// are untouched. gate3 configures no release at all.
+// later rung. Stage67 permit: configured exactly L7
+// (-wex-dsi-gate7) releases the full L6 set plus the VBL state
+// sync in wrapDisplay13FBConfigureVBL (direct getLock=true calls
+// also set/clear the native controller VBL state word bit0 at
+// +0xE14+4*pipe, the word logFBState checks before flip; donor
+// disassembly 2026-12-26: hwConfigureVBLInterrupt itself only
+// writes the IER/IMR cache+registers, the state word is written
+// only by hwSetInterruptForTransaction bit0 / AlwaysOn bit2 /
+// hwSetInterruptState bit3, none of which had run before the
+// first 66 flip). LevelCap stays 2, so ClockSet/ScanoutSetup
+// remain intercepted exactly as at L2 at every permit;
+// CDCLK/select() are untouched. gate3 configures no release.
 constexpr uint32_t LevelCap=2;
 constexpr bool acceptedReleased(uint32_t configured) {
-    return configured==4 || configured==5 || configured==6;
+    return configured==4 || configured==5 || configured==6 ||
+        configured==7;
 }
 constexpr bool backingReleased(uint32_t configured) {
-    return configured==5 || configured==6;
+    return configured==5 || configured==6 || configured==7;
 }
 constexpr bool flipReleased(uint32_t configured) {
-    return configured==6;
+    return configured==6 || configured==7;
+}
+constexpr bool vblSyncReleased(uint32_t configured) {
+    return configured==7;
 }
 constexpr bool permitAction(uint32_t configured,Action action) {
     if(configured==4)return action==Accepted || action==ModeNoop;
     if(configured==5)return action==Accepted || action==Backing ||
         action==DBUFWrite || action==WMProgram || action==ArmUpdate;
-    if(configured==6)return action==Accepted || action==Backing ||
+    if(configured==6 || configured==7)
+        return action==Accepted || action==Backing ||
         action==DBUFWrite || action==WMProgram || action==ArmUpdate ||
         action==FlipOrg;
     return false;
@@ -168,13 +182,13 @@ constexpr uint32_t effectiveLevel(uint32_t configured) {
 constexpr bool capped(uint32_t configured) {return configured>LevelCap;}
 // present[N] = -wex-dsi-gateN was on the boot line. The minimum
 // present level wins; no flag defaults to level 2.
-constexpr uint32_t parseLevel(const bool present[7]) {
-    for(uint32_t level=0;level<7;++level)if(present[level])return level;
+constexpr uint32_t parseLevel(const bool present[8]) {
+    for(uint32_t level=0;level<8;++level)if(present[level])return level;
     return 2;
 }
-constexpr uint64_t flagBitmap(const bool present[7]) {
+constexpr uint64_t flagBitmap(const bool present[8]) {
     uint64_t bits=0;
-    for(uint32_t level=0;level<7;++level)if(present[level])bits|=1ULL<<level;
+    for(uint32_t level=0;level<8;++level)if(present[level])bits|=1ULL<<level;
     return bits;
 }
 // Admission for one caller. A Target action from a non-target caller
@@ -190,7 +204,7 @@ constexpr bool allows(uint32_t configured,bool dual,Action action,
 }
 constexpr unsigned ReceiptWords=16,ExtWords=80;
 inline void configure(uint64_t receipt[16],uint64_t ext[80],
-                      uint32_t configured,const bool present[7]) {
+                      uint32_t configured,const bool present[8]) {
     for(unsigned i=0;i<16;++i)receipt[i]=0;
     for(unsigned i=0;i<80;++i)ext[i]=0;
     receipt[0]=1;

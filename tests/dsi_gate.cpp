@@ -9,16 +9,16 @@
 #include "kern_dsi_gate.hpp"
 using namespace XELP::DSI::Gate;
 
-static void present(bool flags[7],int level) {
-    for(int i=0;i<7;++i)flags[i]=i==level;
+static void present(bool flags[8],int level) {
+    for(int i=0;i<8;++i)flags[i]=i==level;
 }
 
 int main() {
-    bool flags[7];
+    bool flags[8];
     // Parse: no flag defaults to 2, one flag selects it, several
     // flags take the minimum.
     present(flags,-1);assert(parseLevel(flags)==2);
-    for(int level=0;level<7;++level) {
+    for(int level=0;level<8;++level) {
         present(flags,level);assert(parseLevel(flags)==uint32_t(level));
     }
     present(flags,5);flags[3]=true;flags[6]=true;
@@ -51,7 +51,7 @@ int main() {
     // G14 hard cap: configured above L2 executes exactly as L2.
     assert(effectiveLevel(0)==0 && effectiveLevel(1)==1 &&
            effectiveLevel(2)==2);
-    for(uint32_t level=3;level<7;++level) {
+    for(uint32_t level=3;level<8;++level) {
         assert(effectiveLevel(level)==2 && capped(level));
     }
     assert(!capped(0) && !capped(1) && !capped(2));
@@ -68,7 +68,7 @@ int main() {
     // ModeNoop, ClockSet, ScanoutSetup and FlipOrg stay held.
     // Stage66: configured exactly L6 admits the full L5 set plus
     // FlipOrg only; ModeNoop, ClockSet and ScanoutSetup stay held.
-    for(uint32_t level=0;level<7;++level)
+    for(uint32_t level=0;level<8;++level)
         for(auto action:all)
             assert(allows(level,true,action)==
                    (effectiveLevel(level)>=requiredLevel(action) ||
@@ -76,11 +76,16 @@ int main() {
     for(auto action:all)
         assert(allows(3,true,action)==allows(2,true,action));
     assert(acceptedReleased(4) && acceptedReleased(5) &&
-           acceptedReleased(6) && !acceptedReleased(3));
+           acceptedReleased(6) && acceptedReleased(7) &&
+           !acceptedReleased(3));
     assert(backingReleased(5) && backingReleased(6) &&
-           !backingReleased(4) && !backingReleased(3));
-    assert(flipReleased(6) && !flipReleased(5) &&
-           !flipReleased(4) && !flipReleased(3));
+           backingReleased(7) && !backingReleased(4) &&
+           !backingReleased(3));
+    assert(flipReleased(6) && flipReleased(7) &&
+           !flipReleased(5) && !flipReleased(4) &&
+           !flipReleased(3));
+    assert(vblSyncReleased(7) && !vblSyncReleased(6) &&
+           !vblSyncReleased(5));
     for(auto action:{WMProgram,ArmUpdate,DBUFWrite,ClockSet,
                      ScanoutSetup,Backing,FlipOrg})
         assert(!allows(4,true,action));
@@ -90,13 +95,17 @@ int main() {
     for(auto action:{ModeNoop,ClockSet,ScanoutSetup,FlipOrg})
         assert(!allows(5,true,action));
     for(auto action:{Accepted,Backing,DBUFWrite,WMProgram,ArmUpdate,
-                     FlipOrg})
+                     FlipOrg}) {
         assert(allows(6,true,action));
-    for(auto action:{ModeNoop,ClockSet,ScanoutSetup})
+        assert(allows(7,true,action));
+    }
+    for(auto action:{ModeNoop,ClockSet,ScanoutSetup}) {
         assert(!allows(6,true,action));
+        assert(!allows(7,true,action));
+    }
     // Peer Target actions are always admitted; shared actions are
     // gated regardless of the target verdict.
-    for(uint32_t level=0;level<7;++level)
+    for(uint32_t level=0;level<8;++level)
         for(auto action:all) {
             if(scope(action)==Scope::Target)
                 assert(allows(level,true,action,false));
@@ -105,7 +114,7 @@ int main() {
                        allows(level,true,action,true));
         }
     // Single-link: everything admitted at every level (verbatim).
-    for(uint32_t level=0;level<7;++level)
+    for(uint32_t level=0;level<8;++level)
         for(auto action:all) {
             assert(allows(level,false,action));
             assert(allows(level,false,action,false));

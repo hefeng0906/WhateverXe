@@ -202,7 +202,7 @@ private:
     uint64_t dsiBindReceipt[48] {};
     void publishDSIBindReceipt();
     // G13 graded gate (kern_dsi_gate.hpp): configured level from
-    // -wex-dsi-gate0..gate6, default 2, effective only when
+    // -wex-dsi-gate0..gate7, default 2, effective only when
     // dsiProfile.transport==1. G14 hard-caps the effective level at
     // L2. Receipts are member storage (16 + 80 words, no stack
     // growth) published as WEXDSIGateReceipt/WEXDSIGateReceipt2.
@@ -338,6 +338,11 @@ private:
     bool dsiGateFlipReleased() const {
         return XELP::DSI::Gate::flipReleased(dsiGateLevel);
     }
+    // Stage67: direct ConfigureVBL calls also sync the native
+    // controller VBL state word (see kern_dsi_gate.hpp).
+    bool dsiGateVblSyncReleased() const {
+        return XELP::DSI::Gate::vblSyncReleased(dsiGateLevel);
+    }
     // G64 receipt (WEXDSIG64Receipt, 128 words; v9, stage64l
     // control: layout identical to 64k, publishFB disabled):
     // [0]=5 [1]=configured|effective<<8|released<<16|noaccel<<24
@@ -396,6 +401,13 @@ private:
     // if not in service plane and provider is null attach to
     // controller, then registerService. Never detach, never
     // re-parent a FB that already has another provider.
+    // Stage67 overlay (VBL state sync; reuses the dead 64j/64k
+    // publishFB words [122..127], publishFB has been off since
+    // 64l and intent stayed 0): [122]=sync applied count
+    // [123]=last ConfigureVBL packed (enabled|getLock<<1|
+    // pipe<<2|valid<<4|sync<<5|stateBefore<<8|stateAfter<<16|
+    // status<<24|ms32<<32) [124..127]=last 4 packed, oldest
+    // first. State = controller+0xE14+4*pipe low byte.
     // Stage64k overlay (capture only; 64j photos had no WEX
     // line because attach/register run inside the publisher
     // tick and a hang there stops the alive group while
@@ -446,7 +458,9 @@ private:
         dsiG64PubPhase {},dsiG64PubPhaseMs {},
         dsiG64SlotWord {},dsiG64RegWord {},
         dsiG64PubIntent {},dsiG64PubIntentMs {},
-        dsiG64PubStage {},dsiG64MarkerPrints {};
+        dsiG64PubStage {},dsiG64MarkerPrints {},
+        dsiG67VblSyncCount {},dsiG67VblLast {},
+        dsiG67VblHist[4] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
