@@ -90,11 +90,14 @@ uint32_t nativePower(IOService*,uint32_t);
 unsigned streamCalls=0;OSObject *expectedPath=nullptr;
 uint32_t nativeStream(IOService*,IOService*,OSObject*,const void*);
 bool dsiGateStrictTarget(IOService*,OSObject*){return true;}
+void clock_get_uptime(uint64_t *v){*v=60000000000ULL;}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *v){*v=t;}
 struct XE {
  // G14 gate stub: dual=false admits everything (pre-G13 behavior);
  // the gate contract itself is covered by tests/dsi_gate.cpp.
  uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
  uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ uint64_t dsiG69ModeSeq{},dsiG69ModeHist[24]{},dsiG69ModeBranch{};
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
