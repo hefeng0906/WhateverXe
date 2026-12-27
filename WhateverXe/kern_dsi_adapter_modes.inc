@@ -686,7 +686,7 @@ uint32_t XE::wrapDSISetDisplayMode(IOService *fb,int32_t mode,int32_t depth) {
         absolutetime_to_nanoseconds(ticks,&ns);
         const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
             Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
-        uint64_t *e=&callbackXE->dsiG69ModeHist[(seq%8)*3];
+        volatile uint64_t *e=&callbackXE->dsiG69ModeHist[(seq%8)*3];
         __atomic_store_n(&e[0],uint64_t(static_cast<uint32_t>(mode))|(uint64_t(static_cast<uint32_t>(depth))<<32),__ATOMIC_RELAXED);
         __atomic_store_n(&e[1],uint64_t(result)|(__atomic_load_n(&callbackXE->dsiG69ModeBranch,__ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
         __atomic_store_n(&e[2],((ns/1000000)&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);

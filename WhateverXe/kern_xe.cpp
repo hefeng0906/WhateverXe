@@ -6971,7 +6971,7 @@ IOReturn XE::wrapDisplay13FBRegisterInterrupt(IOService *fb,uint32_t type,void (
 		const uint64_t seq=__atomic_add_fetch(&callbackXE->dsiG69RegSeq,1,__ATOMIC_RELAXED)-1;
 		const uint32_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
 			Display13FBMemory::field<uint32_t>(fb,0x1DC) : 0xFFFFFFFFU;
-		uint64_t *e=&callbackXE->dsiG69RegHist[(seq%24)*4];
+		volatile uint64_t *e=&callbackXE->dsiG69RegHist[(seq%24)*4];
 		__atomic_store_n(&e[0],uint64_t(type)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
 		__atomic_store_n(&e[1],uint64_t(static_cast<uint32_t>(result))|((dsiG68NowMs()&0xFFFFFFFFULL)<<32),__ATOMIC_RELAXED);
 		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(handler)))|(uint64_t(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)))<<32),__ATOMIC_RELAXED);
@@ -6998,7 +6998,7 @@ IOReturn XE::wrapDisplay13FBSetInterruptState(IOService *fb,void *handle,uint32_
 			const auto ctl=Display13FBMemory::field<uintptr_t>(fb,0x1D0);
 			if(ctl && handle)offset=reinterpret_cast<uintptr_t>(handle)-ctl;
 		}
-		uint64_t *e=&callbackXE->dsiG69SetStateHist[(seq%8)*3];
+		volatile uint64_t *e=&callbackXE->dsiG69SetStateHist[(seq%8)*3];
 		__atomic_store_n(&e[0],(offset&0xFFFFFFFFULL)|(uint64_t(fbIdx)<<32),__ATOMIC_RELAXED);
 		__atomic_store_n(&e[1],(dsiG68NowMs()&0xFFFFFFFFULL)|(uint64_t(state)<<32),__ATOMIC_RELAXED);
 		__atomic_store_n(&e[2],uint64_t(static_cast<uint32_t>(result))|(seq<<32),__ATOMIC_RELAXED);
