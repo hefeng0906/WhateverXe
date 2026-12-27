@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX74InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX75InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -482,12 +482,16 @@ private:
         // dsiG70BootCacheLast packs firstFail|class<<8|call<<16
         // at updateDSIBootCache commit (see boot.inc).
         dsiG70PubSeq {},dsiG70PubHist[14] {},
-        dsiG70BootCacheLast {};
+        dsiG70BootCacheLast {},
+        dsiG75FlipSeq {};
     // Stage69 invoke receipt staging (192 words): member storage
     // so flushDSIGateReceipt stays inside its stack budget (a
     // 192-word local alone is 1536 bytes). Written and published
     // only under dsiGatePublishLock, like the other stagings.
     uint64_t dsiG69InvokeStaging[192] {};
+    // Stage75 plane snapshot (record-only): slot0 first admitted
+    // flip, slot1 latest power-of-two seq; layout in lifecycle.
+    uint64_t dsiG75Plane[64] {},dsiG75PlaneStaging[64] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -505,6 +509,7 @@ private:
     void dsiGateTxnEntry(uint32_t kind,IOService *fb);
     void dsiGateTxnExit(uint32_t kind,uint32_t result);
     void dsiGateTxnOrg(uint32_t kind);
+    void dsiG75Capture(unsigned slot,bool post);
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop

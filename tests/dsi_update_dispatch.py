@@ -75,7 +75,7 @@ void adlnFault(bool &f,unsigned){f=true;}
 unsigned imageCalls=0,stateCalls=0,expectedWriters=1;bool nestedCursor=false;
 uint32_t nativeImage(IOService*,IOService*,void*);
 uint32_t nativeState(IOService*,IOService*,int32_t,int32_t,bool,bool);
-unsigned txCalls[5]{},txAnchor=0,paramAnchor=0;bool nestedTx=false;
+unsigned txCalls[5]{},txAnchor=0;unsigned char paramAnchor[64]{};bool nestedTx=false;
 constexpr uint64_t txOptions=0xFEDCBA9876543210ULL;
 uint32_t nativeFlip(IOService*,void*,uint64_t,void*);
 uint32_t nativeGamma(IOService*,void*,void*);
@@ -98,6 +98,8 @@ struct XE {
  uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
  uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
  uint64_t dsiG69ModeSeq{},dsiG69ModeHist[24]{},dsiG69ModeBranch{};
+ uint64_t dsiG75FlipSeq{},dsiG75Plane[64]{};uint32_t dsiGateDirty{};
+ void dsiG75Capture(unsigned,bool){}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}

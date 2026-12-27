@@ -149,6 +149,42 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
     return beginDSINativeWriterKind(Display13FBMemory::field<IOService *>(fb,0x1D0),fb,2,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 }
 
+
+// Stage75 record-only plane/DSI snapshot around admitted org flips.
+// slot0=first, slot1=latest power-of-two seq. Layout dsiG75Plane:
+// [0]=1 [1]=validMask|captures<<8 [2..3]=slot0 meta
+// (seq|result<<32, ms|flags<<32) [4..17]=slot0 pre packed pairs
+// [18..31]=slot0 post [32..33]=slot1 meta [34..47]=slot1 pre
+// [48..61]=slot1 post [62..63]=spare. Register order (28):
+// CTL STRIDE POS SIZE SURF OFFSET SURFLIVE COLOR CURSOR PIPECONF
+// PIPECONF_A PIPECONF_C SRCSZ FRAMECOUNT FUNC_A SECONDARY_A
+// FRMCTL_A TRANSPORT_A LINK_A FUNC_C SECONDARY_C FRMCTL_C
+// TRANSPORT_C LINK_C SPLITTER SPLITTER1 UTILPIN UTILPIN2.
+// C-bank regs are A+0x800 derived (74 verified command bank).
+__attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
+    auto *xe=this;
+    static const uint32_t regs[28]={0x70180,0x70188,0x7018C,0x70190,
+        0x7019C,0x701A4,0x701AC,0x701CC,0x70080,0x70008,0x7B008,
+        0x7B808,0x6001C,0x70040,0x6B400,0x6B404,0x6B034,0x6B030,
+        0x6B094,0x6BC00,0x6BC04,0x6B834,0x6B830,0x6B894,0x78000,
+        0x78004,0x48400,0x48408};
+    Display13FBBootIO io{xe->display13FBPower.map};
+    const bool wells=io.readable(0x45404) &&
+        (io.read(0x45404)&0x403)==0x403;
+    uint64_t *dst=&xe->dsiG75Plane[slot?34:4]+(post?14:0);
+    for(unsigned i=0;i<28;i+=2) {
+        const uint32_t a=wells&&io.readable(regs[i])?io.read(regs[i]):UINT32_MAX;
+        const uint32_t b=wells&&io.readable(regs[i+1])?io.read(regs[i+1]):UINT32_MAX;
+        __atomic_store_n(&dst[i/2],uint64_t(a)|(uint64_t(b)<<32),__ATOMIC_RELAXED);
+    }
+    if(wells) {
+        uint64_t v=__atomic_load_n(&xe->dsiG75Plane[1],__ATOMIC_RELAXED);
+        v|=1ULL<<(slot*2+(post?1:0));
+        __atomic_store_n(&xe->dsiG75Plane[1],v,__ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     G64EntryGuard g64Entry(callbackXE,14);
     // G14 entry evidence before dispatch (incl. FB0): an org call
@@ -165,7 +201,23 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     if(!dsiGateFlipOrg(fb))return finish(kIOReturnNotReady);
     const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return finish(kIOReturnNotReady);}
     callbackXE->dsiGateTxnOrg(0);
+    const uint64_t g75Seq=dsiModeTarget(fb) ?
+        __atomic_add_fetch(&callbackXE->dsiG75FlipSeq,1,__ATOMIC_RELAXED) : 0;
+    const bool g75Cap=g75Seq==1 || (g75Seq>=64 && !(g75Seq&(g75Seq-1)));
+    const unsigned g75Slot=g75Seq==1?0:1;
+    if(g75Cap)callbackXE->dsiG75Capture(g75Slot,false);
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
+    if(g75Cap) {
+        callbackXE->dsiG75Capture(g75Slot,true);
+        uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks,&ns);
+        const uint64_t fl=params?Display13FBMemory::field<uint32_t>(params,0x34):0;
+        uint64_t *meta=&callbackXE->dsiG75Plane[g75Slot?32:2];
+        __atomic_store_n(&meta[0],g75Seq|(uint64_t(result)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&meta[1],(ns/1000000)|(fl<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&callbackXE->dsiG75Plane[0],1,__ATOMIC_RELAXED);
+        __atomic_store_n(&callbackXE->dsiGateDirty,1U,__ATOMIC_RELEASE);
+    }
     endDSINativeWriter(token);
     const uint64_t flags=params ? Display13FBMemory::field<uint32_t>(params,0x34) : 0;
     recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return finish(result);
