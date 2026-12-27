@@ -328,7 +328,11 @@ void XE::publishDSIBacklight() {
         b.profPrecision,b.profPwmHz,b.profBrightness,b.profMinimum,
         b.profController,b.profTransport,
         b.reqSeen,b.reqRejected,b.lastReqValue,b.lastReqBranch,b.ownedFailMask,
-        b.bksvSeen,b.lastBksvValue,b.lastBksvResult,0,0};
+        b.bksvSeen,b.lastBksvValue,b.lastBksvResult,
+        uint64_t(b.dcsAttempts)|(uint64_t(b.dcsLevel)<<32),
+        uint64_t(b.dcsOutcome)|(uint64_t(b.dcsErrorA)<<8)|
+        (uint64_t(b.dcsErrorC)<<16)|(uint64_t(b.dcsCreditsA)<<24)|
+        (uint64_t(b.dcsCreditsC)<<40)};
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 }
@@ -344,6 +348,58 @@ uint32_t XE::saveDSIBrightness(IOService *fb,uintptr_t value) {
         Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller && c.pipe[0].memoryFramebuffer==fb;
     if(owned)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE5C)=static_cast<uint32_t>(value);
     IOLockUnlock(c.lock);return owned?kIOReturnSuccess:kIOReturnNotReady;
+}
+
+
+// Stage74: dual-port DCS brightness. VBT Block52 dl_dcs_backlight
+// ports=A+C, Block43 precision=12 (max4095), BACKLIGHT_ON sends
+// fe00 then 51 0555 (type0x39, BE16) A then C. Caller holds
+// c.lock and proved owned/awake/outputHeld; success of bklt is
+// unchanged, DCS outcome only recorded. C command bank is A+0x800
+// (icl_dsi_regs; function 0x6BC00/link 0x6B894 in boot audit).
+// Precheck both ports empty before any write: no half-brightness.
+void XE::sendDSIDCSBrightness() {
+    auto &c=display13FBPower;auto &b=dsiBacklight;
+    ++b.dcsAttempts;b.dcsOutcome=0;b.dcsErrorA=0;b.dcsErrorC=0;
+    b.dcsLevel=XELP::DSI::Backlight::dcsLevelFor(b.requested);
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+        bool ready() {
+            if(!readable(0x45404))return false;
+            const auto wells=read(0x45404);
+            return wells!=UINT32_MAX && (wells&0x403)==0x403;
+        }
+        void write(uint32_t reg,uint32_t value) {
+            if(reg==0x6B100 || reg==0x6B104 || reg==0x6B900 || reg==0x6B904)
+                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
+        }
+        void delayUs(unsigned us){IODelay(us);}
+    } io{c.map};
+    XELP::DSI::CommandPort<IO> portA{io,0},portC{io,0x800};
+    uint32_t creditsA=0,creditsC=0,lpA=0,lpC=0;
+    const bool emptyA=io.ready() && portA.credits(creditsA) &&
+        portA.read(0x6B0D8,lpA) && (creditsA&0x1FFF)==0x1040 &&
+        !(lpA&((1U<<17)|(1U<<16)|1U));
+    const bool emptyC=io.ready() && portC.credits(creditsC) &&
+        portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
+        !(lpC&((1U<<17)|(1U<<16)|1U));
+    b.dcsCreditsA=creditsA;b.dcsCreditsC=creditsC;
+    b.dcsLpA=lpA;b.dcsLpC=lpC;
+    if(emptyA)b.dcsOutcome|=1;if(emptyC)b.dcsOutcome|=2;
+    if(!emptyA || !emptyC)return;
+    XELP::DSI::Host hostA{true},hostC{true};
+    const unsigned budget=50000;
+    const uint8_t page[]={0xFE,0x00};
+    const uint8_t bright[]={0x51,uint8_t(b.dcsLevel>>8),uint8_t(b.dcsLevel)};
+    if(hostA.send(portA,0x15,{page,sizeof(page)},budget))b.dcsOutcome|=4;
+    if(hostC.send(portC,0x15,{page,sizeof(page)},budget))b.dcsOutcome|=8;
+    if(hostA.send(portA,0x39,{bright,sizeof(bright)},budget))b.dcsOutcome|=16;
+    if(hostC.send(portC,0x39,{bright,sizeof(bright)},budget))b.dcsOutcome|=32;
+    if(hostA.drain(portA,budget))b.dcsOutcome|=64;
+    if(hostC.drain(portC,budget))b.dcsOutcome|=128;
+    b.dcsErrorA=static_cast<uint32_t>(hostA.error);
+    b.dcsErrorC=static_cast<uint32_t>(hostC.error);
+    portA.credits(b.dcsCreditsA);portC.credits(b.dcsCreditsC);
 }
 
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
@@ -400,6 +456,8 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
+    if(complete && !deferred && dsiBacklight.profTransport==1)
+        sendDSIDCSBrightness();
     // The donor getter returns this 16-bit requested value with range 0..65535.
     if(complete)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
     IOLockUnlock(c.lock);publishDSIBacklight();

@@ -5,7 +5,7 @@
 #include "kern_dsi_host.hpp"
 namespace XELP { namespace DSI {
 template<class IO> struct CommandPort {
-    IO &io;
+    IO &io;uint32_t base {};
     bool failed {};uint32_t writes {};
     bool cancelled(){return failed || !io.ready();}
     bool read(uint32_t reg,uint32_t &value) {
@@ -16,13 +16,13 @@ template<class IO> struct CommandPort {
         if(cancelled() || !io.readable(reg)){failed=true;return;}
         io.write(reg,value);++writes;
     }
-    bool credits(uint32_t &value){return read(0x6B0D0,value);}
+    bool credits(uint32_t &value){return read(0x6B0D0+base,value);}
     bool lpBusy(bool &busy) {
-        uint32_t value=0;if(!read(0x6B0D8,value) || (value&((1U<<16)|1U)))return false;
+        uint32_t value=0;if(!read(0x6B0D8+base,value) || (value&((1U<<16)|1U)))return false;
         busy=value&(1U<<17);return true;
     }
-    void payload(uint32_t value){write(0x6B104,value);}
-    void header(uint32_t value){write(0x6B100,value);}
+    void payload(uint32_t value){write(0x6B104+base,value);}
+    void header(uint32_t value){write(0x6B100+base,value);}
     void delayUs(unsigned us){io.delayUs(us);}
 };
 }}

@@ -28,6 +28,19 @@ struct Backlight {
     uint32_t reqSeen {},reqRejected {},lastReqValue {},lastReqBranch {};
     uint32_t ownedFailMask {};
     uint32_t bksvSeen {},lastBksvValue {},lastBksvResult {};
+    // Stage74 DCS 0x51 receipt: attempts,last 12-bit level,
+    // outcome bits 1 precheckA 2 precheckC 4 feA 8 feC
+    // 16 dcsA 32 dcsC 64 drainA 128 drainC, host errors.
+    uint32_t dcsAttempts {},dcsLevel {},dcsOutcome {},dcsErrorA {},dcsErrorC {};
+    uint32_t dcsCreditsA {},dcsCreditsC {},dcsLpA {},dcsLpC {};
+    // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
+    // is the floor for any positive request (4081 maps to
+    // 255, too dim to judge); zero stays zero.
+    static uint32_t dcsLevelFor(uint32_t requested) {
+        if(!requested)return 0;
+        const auto mapped=uint32_t((uint64_t(requested)*4095+32767)/65535);
+        return mapped<0x0555?0x0555:mapped;
+    }
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
         ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;
         profPrecision=p.precision;profPwmHz=p.pwmHz;
