@@ -35,11 +35,13 @@ int main() {
         if(which==0)profile.controller=1;if(which==1)profile.precision=16;
         assert(!invalid.capture(profile,which==2?0:0x80000000,which==3?0:480,which==4?481:154));
     }
-    // Stage72 record-only: dual-link profile (precision=0/pwmHz=0)
-    // capture fails on precision alone; inputs/profile recorded.
-    Backlight dual;auto dp=p;dp.precision=0;dp.pwmHz=0;dp.transport=1;
-    assert(!dual.capture(dp,0x80000000,480,154) && !dual.initialized);
-    assert(dual.captureAttempts==1 && dual.captureFailMask==8);
+    // Stage73: dual-link precision=0 waived (transport=1 only);
+    // capture seeds requested from duty/period. Single-link
+    // precision!=8 still fails (multi below).
+    Backlight dual;auto dp=p;dp.precision=0;dp.pwmHz=0;dp.transport=1;dp.minimum=0;
+    assert(dual.capture(dp,0x80000000,480,154) && dual.initialized);
+    assert(dual.requested==21026 && dual.minimum==0);
+    assert(dual.captureAttempts==1 && dual.captureFailMask==0);
     assert(dual.lastCtl==0x80000000 && dual.lastPeriod==480 && dual.lastDuty==154);
     assert(dual.profPrecision==0 && dual.profPwmHz==0 && dual.profTransport==1);
     Backlight multi;auto mp=p;mp.precision=0;

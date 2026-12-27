@@ -11,10 +11,11 @@ struct Backlight {
     PanelPWM pwm;
     uint32_t control {},minimum {},requested {},applied {},requests {},writes {};
     bool initialized {},faulted {};
-    // Stage72 record-only: capture inputs/failure mask and brightness
-    // request outcome. Dual-link profile (precision=0/pwmHz=0, DCS
-    // backlight) makes capture fail by construction; record which
-    // conditions failed instead of inferring from initialized=0.
+    // Stage73: dual-link profile has precision=0/pwmHz=0 by
+    // construction (72 readout: capture failMask=8 precision only,
+    // PWM ctl enabled/period/duty live), so the precision gate is
+    // waived for transport=1 only; single-link criteria unchanged.
+    // Capture then seeds requested from duty/period as before.
     // Bits: 1 already,2 profile invalid,4 controller,8 precision!=8,
     // 16 ctl unreadable,32 ctl disabled,64 period zero,
     // 128 period unreadable,256 duty>period.
@@ -33,7 +34,7 @@ struct Backlight {
         profBrightness=p.brightness;profMinimum=p.minimum;
         profController=p.controller;profTransport=p.transport;
         captureFailMask=(initialized?1U:0)|(!p.valid()?2U:0)|
-            (p.controller?4U:0)|(p.precision!=8?8U:0)|
+            (p.controller?4U:0)|(p.transport!=1 && p.precision!=8?8U:0)|
             (ctl==UINT32_MAX?16U:0)|(!(ctl&(1U<<31))?32U:0)|
             (!period?64U:0)|(period==UINT32_MAX?128U:0)|
             (duty>period?256U:0);
