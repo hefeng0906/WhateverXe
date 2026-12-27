@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX76InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX77InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -616,6 +616,7 @@ private:
     XELP::DSI::Backlight dsiBacklight;
     uint32_t setDSIBrightness(IOService *,uintptr_t);
     void sendDSIDCSBrightness();
+    void sendDSIPanelReassert();
     uint32_t saveDSIBrightness(IOService *,uintptr_t);
     void publishDSIBacklight();
     static void recordDSIBrightness(IOService *,unsigned,uintptr_t,uint32_t);

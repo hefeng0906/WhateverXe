@@ -418,7 +418,11 @@ void XE::publishDSIBacklight() {
         uint64_t(b.dcsAttempts)|(uint64_t(b.dcsLevel)<<32),
         uint64_t(b.dcsOutcome)|(uint64_t(b.dcsErrorA)<<8)|
         (uint64_t(b.dcsErrorC)<<16)|(uint64_t(b.dcsCreditsA)<<24)|
-        (uint64_t(b.dcsCreditsC)<<40)};
+        (uint64_t(b.dcsCreditsC)<<40),
+        // Stage77 extension [32..33]: panel reassert attempts/outcome,
+        // host errors A/C.
+        uint64_t(b.panelAttempts)|(uint64_t(b.panelOutcome)<<32),
+        uint64_t(b.panelErrorA)|(uint64_t(b.panelErrorC)<<32)};
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 }
@@ -488,6 +492,61 @@ void XE::sendDSIDCSBrightness() {
     portA.credits(b.dcsCreditsA);portC.credits(b.dcsCreditsC);
 }
 
+// Stage77: dual-port panel-state reassert. Stage76 proved C-port
+// periodic补位 persistent yet still black; backlight/DCS/Plane/
+// FRMCTL all closed. VBT INIT tail dual-sent 53 20, 35 00, 29 in
+// GOP era, but panel state after macOS takeover was never
+// verified (drain proves FIFO empty, not panel acceptance), and
+// the gate9 power path never calls org (state2 already-2 noop,
+// else Unsupported; stop/power sequences need test boot-args),
+// so nothing in-tree sends 0x28/0x10 to close the panel.
+// Reassert once after a complete bklt: 53=0x20 (type0x15) ->
+// 35 00 (type0x15) -> 29 (type0x05), A then C per step, same
+// precheck-both-empty zero-write morphology as stage74.
+// Caller holds c.lock; outcome only recorded, bklt unchanged.
+void XE::sendDSIPanelReassert() {
+    auto &c=display13FBPower;auto &b=dsiBacklight;
+    ++b.panelAttempts;b.panelOutcome=0;b.panelErrorA=0;b.panelErrorC=0;
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+        bool ready() {
+            if(!readable(0x45404))return false;
+            const auto wells=read(0x45404);
+            return wells!=UINT32_MAX && (wells&0x403)==0x403;
+        }
+        void write(uint32_t reg,uint32_t value) {
+            if(reg==0x6B100 || reg==0x6B104 || reg==0x6B900 || reg==0x6B904)
+                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
+        }
+        void delayUs(unsigned us){IODelay(us);}
+    } io{c.map};
+    XELP::DSI::CommandPort<IO> portA{io,0},portC{io,0x800};
+    uint32_t creditsA=0,creditsC=0,lpA=0,lpC=0;
+    const bool emptyA=io.ready() && portA.credits(creditsA) &&
+        portA.read(0x6B0D8,lpA) && (creditsA&0x1FFF)==0x1040 &&
+        !(lpA&((1U<<17)|(1U<<16)|1U));
+    const bool emptyC=io.ready() && portC.credits(creditsC) &&
+        portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
+        !(lpC&((1U<<17)|(1U<<16)|1U));
+    if(emptyA)b.panelOutcome|=1;if(emptyC)b.panelOutcome|=2;
+    if(!emptyA || !emptyC)return;
+    XELP::DSI::Host hostA{true},hostC{true};
+    const unsigned budget=50000;
+    const uint8_t ctrl[]={0x53,0x20};
+    const uint8_t tear[]={0x35,0x00};
+    const uint8_t on[]={0x29};
+    if(hostA.send(portA,0x15,{ctrl,sizeof(ctrl)},budget))b.panelOutcome|=4;
+    if(hostC.send(portC,0x15,{ctrl,sizeof(ctrl)},budget))b.panelOutcome|=8;
+    if(hostA.send(portA,0x15,{tear,sizeof(tear)},budget))b.panelOutcome|=16;
+    if(hostC.send(portC,0x15,{tear,sizeof(tear)},budget))b.panelOutcome|=32;
+    if(hostA.send(portA,0x05,{on,sizeof(on)},budget))b.panelOutcome|=64;
+    if(hostC.send(portC,0x05,{on,sizeof(on)},budget))b.panelOutcome|=128;
+    if(hostA.drain(portA,budget))b.panelOutcome|=256;
+    if(hostC.drain(portC,budget))b.panelOutcome|=512;
+    b.panelErrorA=static_cast<uint32_t>(hostA.error);
+    b.panelErrorC=static_cast<uint32_t>(hostC.error);
+}
+
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
 // update only software; the panel-on sequence applies PWM before its enable GPIO.
 uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
@@ -542,8 +601,10 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
-    if(complete && !deferred && dsiBacklight.profTransport==1)
+    if(complete && !deferred && dsiBacklight.profTransport==1) {
         sendDSIDCSBrightness();
+        if(dsiBacklight.panelOutcome!=0x3FF)sendDSIPanelReassert();
+    }
     // The donor getter returns this 16-bit requested value with range 0..65535.
     if(complete)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
     IOLockUnlock(c.lock);publishDSIBacklight();

@@ -37,6 +37,7 @@ struct XE {
  unsigned published=0;void publishDSIBacklight(){assert(!depth);++published;}
  bool dsiNativeUpdateAllowed(IOService*){assert(!depth);return awake;}
  unsigned dcsSent=0;void sendDSIDCSBrightness(){++dcsSent;}
+ unsigned panelSent=0;void sendDSIPanelReassert(){++panelSent;dsiBacklight.panelOutcome=0x3FF;}
  uint32_t setDSIBrightness(IOService*,uintptr_t);
  uint32_t saveDSIBrightness(IOService*,uintptr_t);
 };

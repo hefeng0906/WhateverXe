@@ -33,6 +33,10 @@ struct Backlight {
     // 16 dcsA 32 dcsC 64 drainA 128 drainC, host errors.
     uint32_t dcsAttempts {},dcsLevel {},dcsOutcome {},dcsErrorA {},dcsErrorC {};
     uint32_t dcsCreditsA {},dcsCreditsC {},dcsLpA {},dcsLpC {};
+    // Stage77 panel reassert receipt: outcome bits 1 preA 2 preC
+    // 4 53A 8 53C 16 35A 32 35C 64 29A 128 29C 256 drainA
+    // 512 drainC; 0x3FF = full success, stops retrying.
+    uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
     // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
     // is the floor for any positive request (4081 maps to
     // 255, too dim to judge); zero stays zero.
