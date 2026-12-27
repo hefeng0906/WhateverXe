@@ -18,6 +18,14 @@ struct Result {
     Display13WM::Program wm;Display13WM::Latch latch;
     // 61a clock criterion receipt (donor/inherited/pass).
     bool clockDonorFits {},clockInherited {},clockFitsPass {};
+    // 71 Source-segment first failure (pure record): group
+    // 1 source, 2 matches, 3 DDB, 4 ipc, 5 readable/begin.
+    uint32_t sourceFailGroup {},sourceFailReg {},
+        sourceFailExpected {},sourceFailObserved {};
+};
+// First failing word of a Source-segment check.
+struct SourceFailure {
+    uint32_t reg {},expected {},observed {};
 };
 // Plane register layout verified against i915
 // skl_universal_plane_regs.h (skl+ universal, unchanged on
@@ -56,21 +64,59 @@ template<class IO> bool word(IO &io,uint32_t reg,uint32_t mask,uint32_t expected
     if(!io.readable(reg))return false;const auto v=io.read(reg);
     return v!=UINT32_MAX && (v&mask)==expected;
 }
-template<class IO> bool matches(IO &io,const Plane &p,bool live) {
-    uint32_t v[7];values(p,v);
-    for(unsigned i=0;i<7;++i)if(!word(io,Registers[i],UINT32_MAX,v[i]))return false;
-    return !live || word(io,0x701AC,UINT32_MAX,p.surface);
+template<class IO> bool wordFail(IO &io,uint32_t reg,uint32_t mask,
+                                 uint32_t expected,SourceFailure *failure) {
+    if(!io.readable(reg)) {
+        if(failure)*failure={reg,expected,UINT32_MAX};
+        return false;
+    }
+    const auto v=io.read(reg);
+    if(v==UINT32_MAX || (v&mask)!=expected) {
+        if(failure)*failure={reg,expected,v};
+        return false;
+    }
+    return true;
 }
-template<class IO> bool source(IO &io,const Readout &link,bool stoppingCursor=false) {
-    if(link.identity.pipe!=0 || !sourceUnchanged(io,link) || !word(io,0x42084,1U<<30,1U<<30) ||
-       !word(io,0x6001C,UINT32_MAX,((effectiveHtotal(link)&65535)<<16)|(link.vtotal&65535)) ||
-       !word(io,0x6B010,UINT32_MAX,link.vtotal) || !word(io,0x6B028,UINT32_MAX,0) ||
-       !word(io,0x60400,1U<<31,0) || !word(io,0x7B808,0xC0000000U,0) ||
-       (!stoppingCursor && !word(io,0x70080,63,0)) ||
-       !word(io,0x78000,0xF0300000U,0) || !word(io,0x78004,0x80008000U,0))return false;
-    for(unsigned p=1;p<7;++p)if(!word(io,0x70180+0x100*p,1U<<31,0))return false;
-    for(unsigned s=0;s<2;++s)if(!word(io,0x68180+0x100*s,1U<<31,0))return false;
-    for(unsigned d=0;d<3;++d)if(!word(io,0x70B08+0x100*d,0x80000001U,0))return false;
+template<class IO> bool matches(IO &io,const Plane &p,bool live,
+                                SourceFailure *failure=nullptr) {
+    uint32_t v[7];values(p,v);
+    for(unsigned i=0;i<7;++i)
+        if(!wordFail(io,Registers[i],UINT32_MAX,v[i],failure))return false;
+    return !live || wordFail(io,0x701AC,UINT32_MAX,p.surface,failure);
+}
+// 71: transport-aware. Dual-link (kind 1) splitter/DSC
+// registers carry the bootPeers/readout values by design;
+// requiring them zero (single-link rule) made source()
+// mathematically false on the dual-link panel. Single-link
+// checks are unchanged, in the same order.
+template<class IO> bool source(IO &io,const Readout &link,
+                               bool stoppingCursor=false,
+                               SourceFailure *failure=nullptr) {
+    const bool dual=link.transportKind==1;
+    if(link.identity.pipe!=0 || link.transportKind>1 ||
+       !sourceUnchanged(io,link)) {
+        if(failure)*failure={0,link.transportKind,link.identity.pipe};
+        return false;
+    }
+    if(!wordFail(io,0x42084,1U<<30,1U<<30,failure) ||
+       !wordFail(io,0x6001C,UINT32_MAX,
+           ((effectiveHtotal(link)&65535)<<16)|(link.vtotal&65535),failure) ||
+       !wordFail(io,0x6B010,UINT32_MAX,link.vtotal,failure) ||
+       !wordFail(io,0x6B028,UINT32_MAX,0,failure) ||
+       !wordFail(io,0x60400,1U<<31,0,failure) ||
+       !(dual ? wordFail(io,0x7B808,UINT32_MAX,0xC0000000U,failure)
+              : wordFail(io,0x7B808,0xC0000000U,0,failure)) ||
+       (!stoppingCursor && !wordFail(io,0x70080,63,0,failure)) ||
+       !(dual ? wordFail(io,0x78000,UINT32_MAX,link.splitter,failure)
+              : wordFail(io,0x78000,0xF0300000U,0,failure)) ||
+       !(dual ? wordFail(io,0x78004,UINT32_MAX,link.splitter1,failure)
+              : wordFail(io,0x78004,0x80008000U,0,failure)))return false;
+    for(unsigned p=1;p<7;++p)
+        if(!wordFail(io,0x70180+0x100*p,1U<<31,0,failure))return false;
+    for(unsigned s=0;s<2;++s)
+        if(!wordFail(io,0x68180+0x100*s,1U<<31,0,failure))return false;
+    for(unsigned d=0;d<3;++d)
+        if(!wordFail(io,0x70B08+0x100*d,0x80000001U,0,failure))return false;
     return true;
 }
 // IO::ready revalidates the adapter's actual object/backing/resource binding.
@@ -104,11 +150,27 @@ template<class IO> Result change(IO &io,Session &session,const Readout &link,con
     if(!Display13DBUF::valid(ddb) || Display13DBUF::encoded(ddb)!=wm.primaryDDB ||
        ddb.end-ddb.start!=wm.primary->allocation)return r;
     r.status=Status::Source;
-    if(!source(io,link) || !matches(io,current,true) ||
-       !word(io,0x7027C,UINT32_MAX,wm.primaryDDB) || !word(io,0x7017C,UINT32_MAX,wm.cursorDDB) ||
-       !word(io,0x45004,UINT32_MAX,wm.ipc))return r;
-    for(auto reg:Registers)if(!io.readable(reg))return r;
-    if(!io.readable(0x45270) || !io.ready() || !session.beginSurface(backing.handle))return r;
+    // 71: record the first failing Source group/word only;
+    // check order and outcomes are unchanged.
+    SourceFailure failure;
+    const auto sourceFail=[&](uint32_t group) {
+        r.sourceFailGroup=group;r.sourceFailReg=failure.reg;
+        r.sourceFailExpected=failure.expected;
+        r.sourceFailObserved=failure.observed;return r;
+    };
+    if(!source(io,link,false,&failure))return sourceFail(1);
+    if(!matches(io,current,true,&failure))return sourceFail(2);
+    if(!wordFail(io,0x7027C,UINT32_MAX,wm.primaryDDB,&failure) ||
+       !wordFail(io,0x7017C,UINT32_MAX,wm.cursorDDB,&failure))
+        return sourceFail(3);
+    if(!wordFail(io,0x45004,UINT32_MAX,wm.ipc,&failure))
+        return sourceFail(4);
+    for(auto reg:Registers)if(!io.readable(reg)) {
+        failure={reg,0,UINT32_MAX};return sourceFail(5);
+    }
+    if(!io.readable(0x45270) || !io.ready() || !session.beginSurface(backing.handle)) {
+        failure={0x45270,0,UINT32_MAX};return sourceFail(5);
+    }
     r.ticket=session.ticket();
     const auto fail=[&]() {session.abort(r.ticket,SessionError::Switch);return r;};
     r.status=Status::Watermark;

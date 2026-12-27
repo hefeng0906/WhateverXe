@@ -108,6 +108,33 @@ int main(int argc,char **argv){
   const auto r=f.run();assert(r.status!=Surface::Status::Complete && f.session.state==SessionState::Faulted);
   assert(f.session.currentBacking==200 && f.session.pendingBacking==201 && !f.session.takeRetiredBacking());
  }
+ {Sim io;io.regs[0x7B808]=0xC0000000;io.regs[0x6BC00]=0x80030006;
+  io.regs[0x6B894]=1;io.regs[0x6B030]=0x18160300;io.regs[0x6B404]=0x10;
+  io.regs[0x6B034]=0x20000000;io.regs[0x78000]=0x80000500;
+  io.regs[0x78004]=0x80008500;io.regs[0x48400]=0x80080000;
+  io.regs[0x48408]=0xC0000000;io.regs[0x164280]=0x01E07005;
+  io.regs[0x16428C]=0x00F001F0;io.regs[0x164290]=0x1A84;
+  io.regs[0x6B000]=0x059F04FF;io.regs[0x6B008]=0x02530251;
+  io.regs[0x6B00C]=0x0681063F;io.regs[0x6B014]=0x06570653;
+  const auto dual=decodeReadout(
+   [&](uint32_t r,uint32_t &v){v=io.read(r);return true;},38400,1);
+  assert(dual.complete() && dual.transportKind==1);
+  io.regs[0x42084]=1U<<30;
+  io.regs[0x6001C]=((effectiveHtotal(dual)&65535)<<16)|(dual.vtotal&65535);
+  io.regs[0x6B010]=dual.vtotal;
+  assert(Surface::source(io,dual));
+  auto single=dual;single.transportKind=0;
+  assert(!Surface::source(io,single)); // single rule rejects dual values
+  Surface::SourceFailure failure;io.regs[0x78000]=0;
+  assert(!Surface::source(io,dual,false,&failure));
+  assert(!failure.reg); // splitter drift caught by sourceUnchanged first
+  io.regs[0x78000]=dual.splitter;io.regs[0x60400]=1U<<31;
+  assert(!Surface::source(io,dual,false,&failure));
+  assert(failure.reg==0x60400 && !failure.expected && failure.observed==(1U<<31));
+ }
+ {Fixture f;f.io.regs[0x7027C]^=1;const auto r=f.run();
+  assert(r.status==Surface::Status::Source && r.sourceFailGroup==3 && r.sourceFailReg==0x7027C);
+ }
  if(argc==2)native(argv[1]);
  puts("PASS DSI surface: fixed native Y geometry, real WM programming/latch, link preservation, live/frame proof, failed writes/latch retain both backings");
 }

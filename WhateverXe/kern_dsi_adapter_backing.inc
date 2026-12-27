@@ -308,7 +308,9 @@ bool XE::switchDSINativeSurface() {
        o.thread!=reinterpret_cast<uintptr_t>(current_thread()) || dsiSession.state!=SessionState::Unbound)return false;
     // 61a: v3 adds [18]=clock donor|inherited<<1|pass<<2 and
     // [19]=firmware snapshot nativeHz (0 if inheritance N/A).
-    uint64_t receipt[20] {3,1};
+    // 71: v4 adds [20..23]=Source first-failure
+    // group/reg/expected/observed (pure record).
+    uint64_t receipt[24] {4,1};
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISurface",receipt,sizeof(receipt));
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);
     IOLockLock(c.lock);
@@ -398,6 +400,9 @@ bool XE::switchDSINativeSurface() {
     receipt[12]=static_cast<uint32_t>(result.wm.status);receipt[13]=static_cast<uint32_t>(result.latch.status);
     receipt[14]=static_cast<uint32_t>(dsiSession.state);receipt[15]=o.armed;
     receipt[16]=result.latch.frameBefore;receipt[17]=result.latch.frameAfter;
+    receipt[20]=result.sourceFailGroup;receipt[21]=result.sourceFailReg;
+    receipt[22]=result.sourceFailExpected;
+    receipt[23]=result.sourceFailObserved;
     receipt[18]=uint64_t(result.clockDonorFits)|
         (uint64_t(result.clockInherited)<<1)|
         (uint64_t(result.clockFitsPass)<<2);
@@ -479,7 +484,7 @@ bool XE::publishDSINativeBacking() {
 }
 
 // Stage70 record-only publish sub-branch ring (7 entries x 2 words,
-// published in WEX70InvokeReceipt[176..191]; see boot.inc flush).
+// published in WEX71InvokeReceipt[176..191]; see boot.inc flush).
 // w0: code bits0-7, condition bitmap bits8-31, fbIdx bits32-39
 // (0xFF = unknown), modeSeq low24 bits40-63 (the in-flight
 // setDisplayMode's mode-ring seq: dsiG69ModeSeq is only bumped at
