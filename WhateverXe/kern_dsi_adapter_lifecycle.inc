@@ -191,8 +191,8 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
 // only and clears 0x6B034), so GOP likely never configured C,
 // but guarding at every admitted flip also covers a later
 // clearer. Write only when wells up, A periodic set, and C is
-// otherwise clean ((c&~1)==0): set bit29 only, bit0 is RO
-// FRAME_IN_PROGRESS. Record in PlaneReceipt spare [62][63]:
+// otherwise clean ((c&~1)==0): RMW set bit29 only, preserving
+// bit0 FRAME_IN_PROGRESS. Record in PlaneReceipt spare [62][63]:
 // [62]=firstPre|firstPost<<32, [63]=writes|checks<<32.
 __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
     struct IO:Display13FBBootIO {
@@ -208,7 +208,7 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
     uint64_t rec=__atomic_load_n(&dsiG75Plane[63],__ATOMIC_RELAXED);
     __atomic_store_n(&dsiG75Plane[63],rec+(1ULL<<32),__ATOMIC_RELAXED);
     if((a&~1U)!=0x20000000U || (c&~1U)!=0)return;
-    io.write(0x6B834,0x20000000U);
+    io.write(0x6B834,c|0x20000000U);
     const uint32_t post=io.read(0x6B834);
     if(!__atomic_load_n(&dsiG75Plane[62],__ATOMIC_RELAXED))
         __atomic_store_n(&dsiG75Plane[62],
