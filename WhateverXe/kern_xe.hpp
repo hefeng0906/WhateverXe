@@ -477,6 +477,11 @@ private:
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
         dsiG69ModeSeq {},dsiG69ModeHist[24] {},
         dsiG69ModeBranch {};
+    // Stage69 invoke receipt staging (192 words): member storage
+    // so flushDSIGateReceipt stays inside its stack budget (a
+    // 192-word local alone is 1536 bytes). Written and published
+    // only under dsiGatePublishLock, like the other stagings.
+    uint64_t dsiG69InvokeStaging[192] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a

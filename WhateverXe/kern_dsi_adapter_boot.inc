@@ -325,7 +325,12 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         // [30]=modeSeq [31]=modeBranchLast
         // [32..127]=register ring 24x4 [128..151]=setState
         // ring 8x3 [152..175]=mode ring 8x3.
-        uint64_t inv[192] {};inv[0]=2;
+        // Member staging under dsiGatePublishLock (held for the
+        // whole flush): a 192-word local would blow the stack
+        // budget. Zeroed each flush to keep the local's semantics
+        // (unfilled words, incl. [176..191], publish as 0).
+        uint64_t *inv=dsiG69InvokeStaging;
+        memset(inv,0,sizeof(dsiG69InvokeStaging));inv[0]=2;
         inv[1]=__atomic_load_n(&dsiG68FlipInvoke,__ATOMIC_RELAXED);
         inv[2]=__atomic_load_n(&dsiG68VblInvoke,__ATOMIC_RELAXED);
         inv[3]=__atomic_load_n(&dsiG68FlipLastPipe,__ATOMIC_RELAXED);
@@ -402,7 +407,8 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             }
             inv[16+i]=word;
         }
-        root->setProperty("WEX69InvokeReceipt",inv,sizeof(inv));
+        root->setProperty("WEX69InvokeReceipt",inv,
+            sizeof(dsiG69InvokeStaging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
