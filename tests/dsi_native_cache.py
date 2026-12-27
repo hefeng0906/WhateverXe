@@ -102,6 +102,7 @@ struct XE {
  uint32_t dsiUpdateCacheClass=0;volatile uint32_t dsiUpdateCacheReceiptLock=0;
  uint64_t dsiUpdateCachePublish[3][112]{};volatile uint32_t dsiUpdateCachePublishLock=0;
  uint64_t dsiUpdateCacheScratch[112]{};
+ uint64_t dsiG70BootCacheLast{}; // stage70 publish-ring aux source
  NativeCache::Detail dsiUpdateCacheDetail;NativeCache::View dsiUpdateCacheView;
  void publishDSIUpdateCacheReceipt(unsigned mask);
  Display13OutputWiring adlnOutputWiring;alignas(8) uint8_t adlnPlatform[0x1C0]{};

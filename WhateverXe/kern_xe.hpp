@@ -471,12 +471,18 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX69InvokeReceipt): register
-        // ring 24x4 words, setState ring 8x3, mode ring 8x3.
+        // Stage69 record expansion (WEX70InvokeReceipt in stage70):
+        // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
         dsiG69ModeSeq {},dsiG69ModeHist[24] {},
-        dsiG69ModeBranch {};
+        dsiG69ModeBranch {},
+        // Stage70 publish sub-branch ring 7x2 words, published in
+        // the invoke receipt's formerly idle words [176..191];
+        // dsiG70BootCacheLast packs firstFail|class<<8|call<<16
+        // at updateDSIBootCache commit (see boot.inc).
+        dsiG70PubSeq {},dsiG70PubHist[14] {},
+        dsiG70BootCacheLast {};
     // Stage69 invoke receipt staging (192 words): member storage
     // so flushDSIGateReceipt stays inside its stack budget (a
     // 192-word local alone is 1536 bytes). Written and published
@@ -756,6 +762,11 @@ private:
     mach_vm_address_t dsiComputeGeometry {},dsiModeCPU[4] {};
     bool publishDSINativeBacking();
     bool publishDSINativeMode(IOService *);
+    // Stage70 record-only: append one publish sub-branch entry
+    // (code/bitmap/aux) to dsiG70PubHist. Atomic stores only, no
+    // lock, no setProperty; flush publishes. See backing.inc.
+    void dsiG70RecordPublish(IOService *fb,uint64_t code,
+                             uint64_t bitmap,uint64_t aux);
     uint32_t setDSIPresentation(IOService *,uint32_t,const XELP::DSI::AppleAdapter::Timing &,uint32_t depth=0);
     bool releaseDSILogical(IOService *);
     bool probeDSIModeGeometry(IOService *);

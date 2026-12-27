@@ -478,36 +478,105 @@ bool XE::publishDSINativeBacking() {
     return ready;
 }
 
+// Stage70 record-only publish sub-branch ring (7 entries x 2 words,
+// published in WEX70InvokeReceipt[176..191]; see boot.inc flush).
+// w0: code bits0-7, condition bitmap bits8-31, fbIdx bits32-39
+// (0xFF = unknown), modeSeq low24 bits40-63 (the in-flight
+// setDisplayMode's mode-ring seq: dsiG69ModeSeq is only bumped at
+// wrap exit, so the value read here names this call's mode entry).
+// w1: uptime ms bits0-31, aux bits32-63. Codes (first failure in
+// the original short-circuit order): 1 gate refused, 2 published
+// target false, 3 coherent false, 4 a dsiModeCPU leaf missing,
+// 5 modeReady entry but updateAllowed false, 6 ready group false,
+// 7 bootCache false, 8 EFITilingMode nonzero, 9 allocateLogical
+// nonzero, 10 logical buffer left at fb+0x4340, 11 modeReady
+// criteria false, 12 DBUF recheck false, 13 success (including the
+// modeReady-entry allowed return). Bitmaps (1 = condition holds,
+// only evaluated bits set): codes 1-4 bit0 published, bit1
+// coherent, bits2/3/4 CPU0/1/2, bit5 gateTarget; code6 the 13
+// ready conditions in expression order; code11 the 10 criteria;
+// code12 the 11 DBUF recheck conditions; other codes 0. Aux:
+// code7 firstFail|class<<8|call<<16, codes 8/9 the result code,
+// code10 (fb+0x4338 & 0xFFFF) | (fb+0x4340 nonzero)<<16, else 0.
+// Atomic stores only: no lock, no setProperty, no behavior change.
+void XE::dsiG70RecordPublish(IOService *fb,uint64_t code,
+                             uint64_t bitmap,uint64_t aux) {
+    uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);
+    const uint64_t fbIdx=fb && fb->getMetaClass()->getClassSize()>=0x1E0 ?
+        Display13FBMemory::field<uint32_t>(fb,0x1DC)&0xFF : 0xFF;
+    const uint64_t seq=__atomic_add_fetch(&dsiG70PubSeq,1,__ATOMIC_RELAXED)-1;
+    volatile uint64_t *e=&dsiG70PubHist[(seq%7)*2];
+    __atomic_store_n(&e[0],(code&0xFF)|((bitmap&0xFFFFFF)<<8)|(fbIdx<<32)|
+        ((__atomic_load_n(&dsiG69ModeSeq,__ATOMIC_RELAXED)&0xFFFFFF)<<40),
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&e[1],((ns/1000000)&0xFFFFFFFFULL)|((aux&0xFFFFFFFFULL)<<32),
+        __ATOMIC_RELAXED);
+}
+
 // The FB mutex spans native mode completion. These donor CPU leaves preserve
 // transaction/notification semantics; the ordinary DDI modesetter is bypassed
 // because the DSI link and the new primary plane are already running.
+// Stage70 adds only the record-only sub-branch ring above: every
+// condition is evaluated at its original short-circuit position
+// (coherent included), group bitmaps reuse each condition's single
+// evaluation, and dereferences the short circuit used to skip
+// (controller/fb fields) are guarded instead of dereferenced.
 bool XE::publishDSINativeMode(IOService *fb) {
     const bool gateTarget=fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
         dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb));
-    if(!dsiGateEnter(XELP::DSI::Gate::Backing,gateTarget))return false;
+    uint64_t bitmap=gateTarget?1ULL<<5:0,aux=0,pubCode=8;
+    if(!dsiGateEnter(XELP::DSI::Gate::Backing,gateTarget)) {
+        dsiG70RecordPublish(fb,1,bitmap,0);return false;
+    }
     auto &o=dsiPendingBacking;auto &c=display13FBPower;
-    if(!dsiPublishedTarget(fb) || !dsiModeCoherent(fb) || !dsiModeCPU[0] || !dsiModeCPU[1] || !dsiModeCPU[2])return false;
-    if(o.modeReady)return dsiNativeUpdateAllowed(fb);
+    if(!dsiPublishedTarget(fb)) {dsiG70RecordPublish(fb,2,bitmap,0);return false;}
+    bitmap|=1ULL<<0;
+    if(!dsiModeCoherent(fb)) {dsiG70RecordPublish(fb,3,bitmap,0);return false;}
+    bitmap|=1ULL<<1;
+    if(!dsiModeCPU[0]) {dsiG70RecordPublish(fb,4,bitmap,0);return false;}
+    bitmap|=1ULL<<2;
+    if(!dsiModeCPU[1]) {dsiG70RecordPublish(fb,4,bitmap,0);return false;}
+    bitmap|=1ULL<<3;
+    if(!dsiModeCPU[2]) {dsiG70RecordPublish(fb,4,bitmap,0);return false;}
+    if(o.modeReady) {
+        const bool allowed=dsiNativeUpdateAllowed(fb);
+        dsiG70RecordPublish(fb,allowed?13:5,0,0);return allowed;
+    }
     uint64_t receipt[12] {1,1};
     IOLockLock(c.lock);auto controller=static_cast<IOService *>(c.controller);
     auto path=Display13FBMemory::singlePath<OSObject *>(fb);
-    const bool ready=!dsiStopAttempted && dsiResourcesReady && !c.memoryFaulted && !c.clockFaulted &&
-        !c.bridge.state.faulted && !c.dbuf.faulted && !c.watermarkFaulted && !c.dsiNativeWriters && dsiArmedBackingOwned(fb,path) &&
-        dsiSession.state==XELP::DSI::SessionState::Streaming &&
-        !Display13FBMemory::field<OSObject *>(controller,0xD0) &&
-        !Display13FBMemory::field<uintptr_t>(fb,0x4340) && Display13FBMemory::field<uint32_t>(fb,0x4338)==1;
+    bitmap=(!dsiStopAttempted?1ULL<<0:0)|(dsiResourcesReady?1ULL<<1:0)|
+        (!c.memoryFaulted?1ULL<<2:0)|(!c.clockFaulted?1ULL<<3:0)|
+        (!c.bridge.state.faulted?1ULL<<4:0)|(!c.dbuf.faulted?1ULL<<5:0)|
+        (!c.watermarkFaulted?1ULL<<6:0)|(!c.dsiNativeWriters?1ULL<<7:0)|
+        (dsiArmedBackingOwned(fb,path)?1ULL<<8:0)|
+        (dsiSession.state==XELP::DSI::SessionState::Streaming?1ULL<<9:0)|
+        (controller && !Display13FBMemory::field<OSObject *>(controller,0xD0)?1ULL<<10:0)|
+        (fb && !Display13FBMemory::field<uintptr_t>(fb,0x4340)?1ULL<<11:0)|
+        (fb && Display13FBMemory::field<uint32_t>(fb,0x4338)==1?1ULL<<12:0);
+    const bool ready=bitmap==0x1FFF;
     IOLockUnlock(c.lock);
     receipt[2]=ready;receipt[3]=ready && updateDSIBootCache(controller,fb,path);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicMode",receipt,sizeof(receipt));
-    if(!receipt[2] || !receipt[3])return false;
+    if(!receipt[2] || !receipt[3]) {
+        if(receipt[2])aux=__atomic_load_n(&dsiG70BootCacheLast,__ATOMIC_RELAXED);
+        dsiG70RecordPublish(fb,receipt[2]?7:6,receipt[2]?0:bitmap,aux);
+        return false;
+    }
     uint32_t tile=2;
     receipt[2]=o.accelerator->callPlatformFunction("EFITilingMode",true,&tile,nullptr,nullptr,nullptr);
+    if(receipt[2])aux=receipt[2];
     if(!receipt[2]) {
         *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(controller)+0xE53)=0;
         *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4250)=XELP::DSI::AppleAdapter::FixedModeID;
         *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4254)=0;
         receipt[3]=reinterpret_cast<uint32_t (*)(IOService *)>(dsiModeCPU[0])(fb);
-        if(!receipt[3] && !Display13FBMemory::field<uintptr_t>(fb,0x4340)) {
+        if(receipt[3]) {pubCode=9;aux=receipt[3];}
+        else if(Display13FBMemory::field<uintptr_t>(fb,0x4340)) {
+            pubCode=10;
+            aux=(Display13FBMemory::field<uint32_t>(fb,0x4338)&0xFFFF)|(1ULL<<16);
+        } else {
             reinterpret_cast<void (*)(IOService *,uint32_t)>(dsiModeCPU[1])(fb,0);
             reinterpret_cast<void (*)(IOService *)>(dsiModeCPU[2])(fb);
             IOLockLock(c.lock);
@@ -515,9 +584,13 @@ bool XE::publishDSINativeMode(IOService *fb) {
             receipt[5]=Display13FBMemory::field<uint32_t>(fb,0x4008);
             receipt[6]=Display13FBMemory::field<uint32_t>(fb,0x400C);
             receipt[7]=Display13FBMemory::field<uint32_t>(fb,0x4200);
-            o.modeReady=!receipt[4] && receipt[5]==UINT32_MAX && receipt[6]==UINT32_MAX && receipt[7]==1 &&
-                !c.memoryFaulted && !c.clockFaulted && !c.bridge.state.faulted && !dsiStopAttempted &&
-                dsiArmedBackingOwned(fb,path) && dsiPublishedTarget(fb);
+            bitmap=(!receipt[4]?1ULL<<0:0)|(receipt[5]==UINT32_MAX?1ULL<<1:0)|
+                (receipt[6]==UINT32_MAX?1ULL<<2:0)|(receipt[7]==1?1ULL<<3:0)|
+                (!c.memoryFaulted?1ULL<<4:0)|(!c.clockFaulted?1ULL<<5:0)|
+                (!c.bridge.state.faulted?1ULL<<6:0)|(!dsiStopAttempted?1ULL<<7:0)|
+                (dsiArmedBackingOwned(fb,path)?1ULL<<8:0)|
+                (dsiPublishedTarget(fb)?1ULL<<9:0);
+            o.modeReady=bitmap==0x3FF;pubCode=o.modeReady?12:11;
             receipt[8]=o.modeReady;receipt[9]=Display13FBMemory::field<uint32_t>(fb,0x402C);
             receipt[10]=Display13FBMemory::field<uint32_t>(fb,0x4334);receipt[11]=Display13FBMemory::field<uint32_t>(fb,0x4314);
             IOLockUnlock(c.lock);
@@ -534,11 +607,15 @@ bool XE::publishDSINativeMode(IOService *fb) {
         adlnSetupDBUFPipe(controller,fb,0,false);
         IOLockLock(c.lock);
         const auto &allocation=c.dbuf.pipe[0];const auto &pipe=c.pipe[0];
-        o.modeReady=!c.dbuf.faulted && !c.watermarkFaulted && !c.memoryFaulted && !c.clockFaulted &&
-            !c.bridge.state.faulted && !dsiStopAttempted && !pipe.wmPending &&
-            allocation.primary.start==40 && allocation.primary.end==2048 &&
-            allocation.cursor.start==0 && allocation.cursor.end==40 &&
-            pipe.wmLatch.status==Display13WM::Status::Complete && dsiPublishedTarget(fb);
+        bitmap=(!c.dbuf.faulted?1ULL<<0:0)|(!c.watermarkFaulted?1ULL<<1:0)|
+            (!c.memoryFaulted?1ULL<<2:0)|(!c.clockFaulted?1ULL<<3:0)|
+            (!c.bridge.state.faulted?1ULL<<4:0)|(!dsiStopAttempted?1ULL<<5:0)|
+            (!pipe.wmPending?1ULL<<6:0)|
+            (allocation.primary.start==40 && allocation.primary.end==2048?1ULL<<7:0)|
+            (allocation.cursor.start==0 && allocation.cursor.end==40?1ULL<<8:0)|
+            (pipe.wmLatch.status==Display13WM::Status::Complete?1ULL<<9:0)|
+            (dsiPublishedTarget(fb)?1ULL<<10:0);
+        o.modeReady=bitmap==0x7FF;if(o.modeReady)pubCode=13;
         uint64_t layout[] {1,allocation.primary.start,allocation.primary.end,allocation.cursor.start,allocation.cursor.end,
             pipe.wmPending,static_cast<uint32_t>(pipe.wmLatch.status),static_cast<uint32_t>(pipe.wmLatch.check),
             c.watermarkFaulted,c.dbuf.faulted,pipe.watermarkClockHz,o.modeReady};
@@ -549,6 +626,7 @@ bool XE::publishDSINativeMode(IOService *fb) {
     receipt[1]=2;IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicMode",receipt,sizeof(receipt));
     if(o.modeReady)dsiGateComplete(XELP::DSI::Gate::Backing,gateTarget);
     else dsiGateFail(XELP::DSI::Gate::Backing,1,gateTarget);
+    dsiG70RecordPublish(fb,pubCode,pubCode==11 || pubCode==12?bitmap:0,aux);
     return o.modeReady;
 }
 

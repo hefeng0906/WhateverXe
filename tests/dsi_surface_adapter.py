@@ -109,6 +109,10 @@ struct XE {
   c.dbuf.pipe[0].primary={40,2048};c.dbuf.pipe[0].cursor={0,40};c.pipe[0].wmPending=0;
   c.pipe[0].wmLatch.status=Display13WM::Status::Complete;c.pipe[0].watermarkClockHz=358400000;
  }
+ uint64_t dsiG70PubSeq{},dsiG70PubHist[14]{},dsiG70BootCacheLast{};
+ void dsiG70RecordPublish(IOService*,uint64_t code,uint64_t bitmap,uint64_t aux){
+  const uint64_t seq=dsiG70PubSeq++;uint64_t *e=&dsiG70PubHist[(seq%7)*2];
+  e[0]=(code&0xFF)|((bitmap&0xFFFFFF)<<8);e[1]=(aux&0xFFFFFFFFULL)<<32;}
  bool publishDSINativeBacking();bool publishDSINativeMode(IOService*);
  bool releaseDSILogical(IOService *fb){return !Display13FBMemory::field<uintptr_t>(fb,0x4340);}
  bool switchDSINativeSurface();bool dsiArmedBackingOwned(IOService*,OSObject*);bool retireDSINativeBacking(IOService*,OSObject*);
@@ -175,6 +179,8 @@ int main(){
   assert(published==(failure==0 || failure>=3) && slotReturns==1);
   const bool ready=c.xe.publishDSINativeMode(&c.fb);
   assert(ready==(failure==0));assert(cpuInitial==(failure==0 || failure==4) && cpuCaps==(failure==0 || failure==4));
+  assert(c.xe.dsiG70PubSeq==1);
+  assert((c.xe.dsiG70PubHist[0]&0xFF)==(failure==0?13:failure==1?2:failure==2?7:failure==3?9:12));
   if(!failure)assert(dsiPublishedTarget(&c.fb) && dsiPendingBacking.modeReady && Display13FBMemory::field<uint32_t>(&c.fb,0x4330)==c.record.gpu);
   locks.clear();
  }
