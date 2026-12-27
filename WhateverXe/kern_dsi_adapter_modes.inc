@@ -546,6 +546,18 @@ uint32_t XE::setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::App
         o.presentation=requested;o.activeMode=mode;o.presentationReady=true;
         *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4250)=mode;
         __atomic_store_n(&dsiG69ModeBranch,14ULL,__ATOMIC_RELAXED);
+        // Stage72 record-only: same-geometry shortcut previously left
+        // no WEXDSIPresentation (apply path writes version 1), so its
+        // absence read as failure. Version 2 receipt, same 16 words:
+        // [5]depth [6]oldDepth [7]fb+4250 [8]fb+4254 [9]fb+4338
+        // [10]fb+4340!=0 [11]fb+4348!=0 [12]presentationReady
+        // [13]activeMode [14]path+F8 [15]path+FC. No state change.
+        uint64_t receipt[16] {2,mode,requested.scalerFlags,oldMode,old.scalerFlags,
+            depth,oldDepth,field<uint32_t>(fb,0x4250),field<uint32_t>(fb,0x4254),
+            field<uint32_t>(fb,0x4338),field<uintptr_t>(fb,0x4340)!=0,
+            field<uintptr_t>(fb,0x4348)!=0,o.presentationReady,o.activeMode,
+            field<uint32_t>(path,0xF8),field<uint32_t>(path,0xFC)};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPresentation",receipt,sizeof(receipt));
         return kIOReturnSuccess;
     }
     IOLockLock(c.lock);

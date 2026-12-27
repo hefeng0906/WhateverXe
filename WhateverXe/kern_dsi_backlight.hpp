@@ -11,9 +11,33 @@ struct Backlight {
     PanelPWM pwm;
     uint32_t control {},minimum {},requested {},applied {},requests {},writes {};
     bool initialized {},faulted {};
+    // Stage72 record-only: capture inputs/failure mask and brightness
+    // request outcome. Dual-link profile (precision=0/pwmHz=0, DCS
+    // backlight) makes capture fail by construction; record which
+    // conditions failed instead of inferring from initialized=0.
+    // Bits: 1 already,2 profile invalid,4 controller,8 precision!=8,
+    // 16 ctl unreadable,32 ctl disabled,64 period zero,
+    // 128 period unreadable,256 duty>period.
+    uint32_t captureAttempts {},captureFailMask {};
+    uint32_t lastCtl {},lastPeriod {},lastDuty {};
+    uint32_t profPrecision {},profPwmHz {},profBrightness {};
+    uint32_t profMinimum {},profController {},profTransport {};
+    // setDSIBrightness outcome: branch 0 ok,1 value,2 lock/target,
+    // 3 not owned (ownedFailMask),4 not accepted,5 apply incomplete.
+    uint32_t reqSeen {},reqRejected {},lastReqValue {},lastReqBranch {};
+    uint32_t ownedFailMask {};
+    uint32_t bksvSeen {},lastBksvValue {},lastBksvResult {};
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
-        if(initialized || !p.valid() || p.controller || p.precision!=8 ||
-           ctl==UINT32_MAX || !(ctl&(1U<<31)) || !period || period==UINT32_MAX || duty>period)return false;
+        ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;
+        profPrecision=p.precision;profPwmHz=p.pwmHz;
+        profBrightness=p.brightness;profMinimum=p.minimum;
+        profController=p.controller;profTransport=p.transport;
+        captureFailMask=(initialized?1U:0)|(!p.valid()?2U:0)|
+            (p.controller?4U:0)|(p.precision!=8?8U:0)|
+            (ctl==UINT32_MAX?16U:0)|(!(ctl&(1U<<31))?32U:0)|
+            (!period?64U:0)|(period==UINT32_MAX?128U:0)|
+            (duty>period?256U:0);
+        if(captureFailMask)return false;
         pwm={period,ctl&(1U<<29)};control=ctl;
         const auto vbtMin=p.minimum>64?64:p.minimum;
         minimum=uint32_t((uint64_t(period)*vbtMin+127)/255);

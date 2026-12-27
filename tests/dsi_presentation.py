@@ -172,6 +172,10 @@ int main(){
  assert(!xe.setDSIPresentation(&fb,8,scaled) && allocations==3 && frees==2);
  assert(field<uint32_t>(&fb,0x430C)==2880 && field<Record *>(&fb,0x4340)->bytes==18662400);
  assert(!xe.setDSIPresentation(&fb,9,scaled) && allocations==3 && frees==2);
+ // Stage72: same-geometry shortcut writes WEXDSIPresentation v2.
+ assert(receiptCopy[0]==2 && receiptCopy[1]==9 && receiptCopy[3]==8);
+ assert(receiptCopy[5]==0 && receiptCopy[6]==0 && receiptCopy[7]==9);
+ assert(receiptCopy[12]==1 && receiptCopy[13]==9);
  assert(!xe.setDSIPresentation(&fb,3,turn) && allocations==4 && frees==3);
  assert(!xe.setDSIPresentation(&fb,4,o.timing) && !o.logical && frees==4 && field<uint32_t>(&fb,0x4338)==1);
  failAllocation=true;assert(xe.setDSIPresentation(&fb,5,turn)==kIOReturnNotReady);

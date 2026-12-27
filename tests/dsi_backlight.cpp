@@ -35,7 +35,18 @@ int main() {
         if(which==0)profile.controller=1;if(which==1)profile.precision=16;
         assert(!invalid.capture(profile,which==2?0:0x80000000,which==3?0:480,which==4?481:154));
     }
+    // Stage72 record-only: dual-link profile (precision=0/pwmHz=0)
+    // capture fails on precision alone; inputs/profile recorded.
+    Backlight dual;auto dp=p;dp.precision=0;dp.pwmHz=0;dp.transport=1;
+    assert(!dual.capture(dp,0x80000000,480,154) && !dual.initialized);
+    assert(dual.captureAttempts==1 && dual.captureFailMask==8);
+    assert(dual.lastCtl==0x80000000 && dual.lastPeriod==480 && dual.lastDuty==154);
+    assert(dual.profPrecision==0 && dual.profPwmHz==0 && dual.profTransport==1);
+    Backlight multi;auto mp=p;mp.precision=0;
+    assert(!multi.capture(mp,0,0,1) && multi.captureFailMask==(8|32|64|256));
+    assert(b.captureAttempts==2 && b.captureFailMask==1);
     Backlight wide;assert(wide.capture(p,0x80000000,1000000,500000));
+    assert(wide.captureFailMask==0 && wide.profPrecision==8);
     assert(wide.request(65535) && wide.target()==1000000);
     puts("PASS DSI backlight: Apple range, VBT floor, zero duty, deferred request, 64-bit scaling, ownership/readback failure");
 }

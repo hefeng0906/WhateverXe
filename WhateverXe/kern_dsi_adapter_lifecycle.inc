@@ -259,6 +259,7 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
     }();
     recordDSIClient(fb,7,attribute,result);
     recordDSIAttribute(fb,7,attribute,value,result);
+    if(attribute==0x626B7376)recordDSIBrightness(fb,7,value,result);
     callbackXE->dsiG64SetAttrRecord(0,attribute,value,result);
     return result;
 }
@@ -283,11 +284,51 @@ void XE::recordDSIAttribute(IOService *fb,unsigned event,uint32_t attribute,uint
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIAttributeHistory",history,sizeof(history));
 }
 
+// Stage72 record-only: dedicated bklt/bksv ring. AttributeHistory
+// already records both, but it is a shared 16-entry ring (evictable)
+// and drops requests that fail its target/controller checks; this
+// 8-entry ring records every bklt (event 8) / bksv (event 7) request
+// reaching the wrappers, with controller+0xE58/E5C when readable
+// (UINT64_MAX otherwise). Rows: seq,event,value,result,E58,E5C.
+void XE::recordDSIBrightness(IOService *fb,unsigned event,uintptr_t value,uint32_t result) {
+    auto s=callbackXE;auto &c=display13FBPower;
+    if(!s->adlnOutputWiring.dsi)return;
+    static uint64_t history[2+8*6] {1,0};
+    uint64_t e58=UINT64_MAX,e5c=UINT64_MAX;
+    if(fb && fb->getMetaClass()->getClassSize()>=0x4B90) {
+        auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+        if(controller && controller==c.controller && controller==s->adlnTopologyController) {
+            e58=Display13FBMemory::field<uint32_t>(controller,0xE58);
+            e5c=Display13FBMemory::field<uint32_t>(controller,0xE5C);
+        }
+    }
+    if(c.lock)IOLockLock(c.lock);
+    const auto sequence=++history[1];auto row=history+2+((sequence-1)%8)*6;
+    row[0]=sequence;row[1]=event;row[2]=value<=UINT32_MAX?value:UINT64_MAX;
+    row[3]=result;row[4]=e58;row[5]=e5c;
+    if(event==7) {
+        ++s->dsiBacklight.bksvSeen;
+        s->dsiBacklight.lastBksvValue=value<=UINT32_MAX?uint32_t(value):UINT32_MAX;
+        s->dsiBacklight.lastBksvResult=result;
+    }
+    if(c.lock)IOLockUnlock(c.lock);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBrightnessHistory",history,sizeof(history));
+    if(event==7)s->publishDSIBacklight();
+}
+
 void XE::publishDSIBacklight() {
     auto &c=display13FBPower;if(!c.lock)return;
     IOLockLock(c.lock);const auto &b=dsiBacklight;
-    uint64_t receipt[]={1,b.initialized,b.faulted,b.requested,b.applied,b.pwm.period,b.minimum,
-        b.control,b.requests,b.writes,dsiRuntimePower.sleeping};
+    // Stage72 v2 extension [11..31]: capture attempts/failMask,
+    // bind ctl/period/duty, profile precision/pwmHz/brightness/
+    // minimum/controller/transport, bklt request outcome, bksv.
+    uint64_t receipt[]={2,b.initialized,b.faulted,b.requested,b.applied,b.pwm.period,b.minimum,
+        b.control,b.requests,b.writes,dsiRuntimePower.sleeping,
+        b.captureAttempts,b.captureFailMask,b.lastCtl,b.lastPeriod,b.lastDuty,
+        b.profPrecision,b.profPwmHz,b.profBrightness,b.profMinimum,
+        b.profController,b.profTransport,
+        b.reqSeen,b.reqRejected,b.lastReqValue,b.lastReqBranch,b.ownedFailMask,
+        b.bksvSeen,b.lastBksvValue,b.lastBksvResult,0,0};
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 }
@@ -309,8 +350,18 @@ uint32_t XE::saveDSIBrightness(IOService *fb,uintptr_t value) {
 // update only software; the panel-on sequence applies PWM before its enable GPIO.
 uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     auto &c=display13FBPower;
-    if(value>XELP::DSI::Backlight::Maximum)return kIOReturnBadArgument;
-    if(!c.lock || !dsiModeTarget(fb))return kIOReturnNotReady;
+    ++dsiBacklight.reqSeen;
+    dsiBacklight.lastReqValue=value<=UINT32_MAX?uint32_t(value):UINT32_MAX;
+    if(value>XELP::DSI::Backlight::Maximum) {
+        ++dsiBacklight.reqRejected;dsiBacklight.lastReqBranch=1;
+        if(c.lock)publishDSIBacklight();
+        return kIOReturnBadArgument;
+    }
+    if(!c.lock || !dsiModeTarget(fb)) {
+        ++dsiBacklight.reqRejected;dsiBacklight.lastReqBranch=2;
+        if(c.lock)publishDSIBacklight();
+        return kIOReturnNotReady;
+    }
     const bool awake=dsiNativeUpdateAllowed(fb);
     IOLockLock(c.lock);
     const bool owned=dsiResourcesReady && dsiBacklight.initialized && !dsiRuntimePower.failed &&
@@ -331,6 +382,24 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     } io{c.map,owned && awake && !dsiStopAttempted};
     const bool accepted=owned && (deferred || (io.ready() && c.bridge.outputHeld(io,0,0))) && dsiBacklight.request(value);
     const bool complete=accepted && (deferred || dsiBacklight.apply(io));
+    // Stage72 record-only outcome. ownedFailMask bits: 1 resources,
+    // 2 initialized,4 runtimeFailed,8 backlightFaulted,16 memory,
+    // 32 clock,64 watermark,128 bridgeFaulted,256 bridgeSuspended,
+    // 512 dbuf,1024 fbMismatch,2048 destroying,4096 controller,
+    // 8192 topology,16384 writerMapping.
+    dsiBacklight.ownedFailMask=owned?0:
+        (!dsiResourcesReady?1U:0)|(!dsiBacklight.initialized?2U:0)|
+        (dsiRuntimePower.failed?4U:0)|(dsiBacklight.faulted?8U:0)|
+        (c.memoryFaulted?16U:0)|(c.clockFaulted?32U:0)|
+        (c.watermarkFaulted?64U:0)|(c.bridge.state.faulted?128U:0)|
+        (c.bridge.state.suspended?256U:0)|(c.dbuf.faulted?512U:0)|
+        (c.pipe[0].memoryFramebuffer!=fb?1024U:0)|
+        (c.pipe[0].destroyingPath?2048U:0)|
+        (Display13FBMemory::field<IOService *>(fb,0x1D0)!=c.controller?4096U:0)|
+        (c.controller!=adlnTopologyController?8192U:0)|
+        (!adlnWriterMappingBound()?16384U:0);
+    dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
+    if(!complete)++dsiBacklight.reqRejected;
     // The donor getter returns this 16-bit requested value with range 0..65535.
     if(complete)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
     IOLockUnlock(c.lock);publishDSIBacklight();
@@ -357,6 +426,7 @@ uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint
     }();
     recordDSIClient(fb,8,attribute,result);
     recordDSIAttribute(fb,8,attribute,value,result);
+    if(attribute==0x626B6C74)recordDSIBrightness(fb,8,value,result);
     return result;
 }
 
