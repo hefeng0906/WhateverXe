@@ -185,6 +185,39 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
+// Stage76: C-port FRMCTL periodic guard. Stage75 measured
+// FRMCTL_A=0x20000001 vs FRMCTL_C=0x00000001 in all samples;
+// no source path writes 0x6B834 (restart plan is single-link
+// only and clears 0x6B034), so GOP likely never configured C,
+// but guarding at every admitted flip also covers a later
+// clearer. Write only when wells up, A periodic set, and C is
+// otherwise clean ((c&~1)==0): set bit29 only, bit0 is RO
+// FRAME_IN_PROGRESS. Record in PlaneReceipt spare [62][63]:
+// [62]=firstPre|firstPost<<32, [63]=writes|checks<<32.
+__attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+        void write(uint32_t reg,uint32_t value) {
+            if(reg==0x6B834)
+                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
+        }
+    } io{display13FBPower.map};
+    if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403 ||
+       !io.readable(0x6B034) || !io.readable(0x6B834))return;
+    const uint32_t a=io.read(0x6B034),c=io.read(0x6B834);
+    uint64_t rec=__atomic_load_n(&dsiG75Plane[63],__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG75Plane[63],rec+(1ULL<<32),__ATOMIC_RELAXED);
+    if((a&~1U)!=0x20000000U || (c&~1U)!=0)return;
+    io.write(0x6B834,0x20000000U);
+    const uint32_t post=io.read(0x6B834);
+    if(!__atomic_load_n(&dsiG75Plane[62],__ATOMIC_RELAXED))
+        __atomic_store_n(&dsiG75Plane[62],
+            uint64_t(c)|(uint64_t(post)<<32),__ATOMIC_RELAXED);
+    rec=__atomic_load_n(&dsiG75Plane[63],__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG75Plane[63],rec+1,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     G64EntryGuard g64Entry(callbackXE,14);
     // G14 entry evidence before dispatch (incl. FB0): an org call
@@ -206,6 +239,7 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const bool g75Cap=g75Seq==1 || (g75Seq>=64 && !(g75Seq&(g75Seq-1)));
     const unsigned g75Slot=g75Seq==1?0:1;
     if(g75Cap)callbackXE->dsiG75Capture(g75Slot,false);
+    if(g75Seq)callbackXE->dsiG76FrmctlGuard();
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     if(g75Cap) {
         callbackXE->dsiG75Capture(g75Slot,true);

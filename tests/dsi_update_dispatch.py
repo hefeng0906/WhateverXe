@@ -100,6 +100,7 @@ struct XE {
  uint64_t dsiG69ModeSeq{},dsiG69ModeHist[24]{},dsiG69ModeBranch{};
  uint64_t dsiG75FlipSeq{},dsiG75Plane[64]{};uint32_t dsiGateDirty{};
  void dsiG75Capture(unsigned,bool){}
+ void dsiG76FrmctlGuard(){}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
