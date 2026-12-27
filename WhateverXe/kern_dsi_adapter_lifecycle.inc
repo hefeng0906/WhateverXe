@@ -168,7 +168,7 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
         0x7B808,0x6001C,0x70040,0x6B400,0x6B404,0x6B034,0x6B030,
         0x6B094,0x6BC00,0x6BC04,0x6B834,0x6B830,0x6B894,0x78000,
         0x78004,0x48400,0x48408};
-    Display13FBBootIO io{xe->display13FBPower.map};
+    Display13FBBootIO io{display13FBPower.map};
     const bool wells=io.readable(0x45404) &&
         (io.read(0x45404)&0x403)==0x403;
     uint64_t *dst=&xe->dsiG75Plane[slot?34:4]+(post?14:0);
