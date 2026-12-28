@@ -629,6 +629,112 @@ void XE::sendDSIPanelReassert() {
     b.panelErrorC=static_cast<uint32_t>(hostC.error);
 }
 
+
+// Stage80: dual-port DCS BTA read audit. DSC/TE/PPS closed
+// (79 pipe PPS consistent, DSCA/C zero by design ver>=12);
+// drain only proved FIFO empty, panel acceptance unproven.
+// i915 icl_dsi_regs: RXCTL 0x6B0D4/0x6B8D4 (bit16 read
+// unloads DW, bits15..10 triggers, [7:0] RX payload DW),
+// INTR_IDENT 0x6B074/0x6B874 bit30 RX data/BTA terminated.
+// i915 host transfer has no rx path, RX data register is
+// unpublished; snapshot candidate bank 0x6B108..0x6B124
+// before/after each read so response data is captured
+// wherever it lands. Read DT 0x06 LP, cmd in param byte;
+// first set max return size 2 (DT 0x37). Precheck both
+// ports empty + RX DW==0, any fail zero sends. Caller holds
+// c.lock; outcome only recorded, bklt unchanged. Receipt
+// WEX80BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
+// [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
+// [5]=same C pwait/hstx [6]=C lprx/ta
+// per cmd i,port q at [7+(i*2+q)*4]: rxctl|intr<<32,
+// 108|10C<<32, 110|114<<32, 118|11C<<32 (post-read).
+// [55]=post creditsA|C<<32 [56]=post lpA|C<<32.
+__attribute__((noinline)) void XE::sendDSIBtaRead() {
+    auto &c=display13FBPower;auto &b=dsiBacklight;
+    ++b.btaAttempts;b.btaOutcome=0;
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+        bool ready() {
+            if(!readable(0x45404))return false;
+            const auto wells=read(0x45404);
+            return wells!=UINT32_MAX && (wells&0x403)==0x403;
+        }
+        void write(uint32_t reg,uint32_t value) {
+            if(reg==0x6B100 || reg==0x6B900)
+                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
+        }
+        void delayUs(unsigned us){IODelay(us);}
+    } io{c.map};
+    XELP::DSI::CommandPort<IO> portA{io,0},portC{io,0x800};
+    auto rd=[&](uint32_t reg)->uint32_t{
+        uint32_t v=UINT32_MAX;
+        if(io.ready() && io.readable(reg))v=io.read(reg);
+        return v;
+    };
+    uint32_t creditsA=0,creditsC=0,lpA=0,lpC=0;
+    const uint32_t rxA=rd(0x6B0D4),rxC=rd(0x6B8D4);
+    const bool emptyA=io.ready() && portA.credits(creditsA) &&
+        portA.read(0x6B0D8,lpA) && (creditsA&0x1FFF)==0x1040 &&
+        !(lpA&((1U<<17)|(1U<<16)|1U)) && rxA!=UINT32_MAX && !(rxA&0xFF);
+    const bool emptyC=io.ready() && portC.credits(creditsC) &&
+        portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
+        !(lpC&((1U<<17)|(1U<<16)|1U)) && rxC!=UINT32_MAX && !(rxC&0xFF);
+    if(emptyA)b.btaOutcome|=1;if(emptyC)b.btaOutcome|=2;
+    dsiG80Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
+    dsiG80Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
+    dsiG80Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
+    dsiG80Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
+    dsiG80Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
+    dsiG80Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
+    dsiG80Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    if(!emptyA || !emptyC)return;
+    XELP::DSI::CommandPort<IO> *ports[2]={&portA,&portC};
+    const uint32_t base[2]={0,0x800};
+    // Set maximum return packet size = 2 bytes, A then C.
+    for(unsigned q=0;q<2;++q) {
+        ports[q]->header((1U<<30)|(2U<<8)|0x37);
+        for(unsigned us=0;us<5000;us+=10) {
+            uint32_t cr=0;if(ports[q]->credits(cr) && (cr&0x1FFF)==0x1040)break;
+            IODelay(10);
+        }
+        uint32_t cr=0;
+        if(ports[q]->credits(cr) && (cr&0x1FFF)==0x1040)
+            b.btaOutcome|=q?8:4;
+    }
+    const uint8_t cmds[6]={0x0A,0x0B,0x0C,0x0D,0x0E,0x52};
+    for(unsigned i=0;i<6;++i) for(unsigned q=0;q<2;++q) {
+        const uint32_t bs=base[q];
+        ports[q]->header((1U<<30)|(uint32_t(cmds[i])<<8)|0x06);
+        uint32_t rx=0,intr=0;
+        for(unsigned us=0;us<5000;us+=10) {
+            rx=rd(0x6B0D4+bs);intr=rd(0x6B074+bs);
+            if((rx&0xFF) || (intr&(1U<<30)))break;
+            IODelay(10);
+        }
+        if(rx&0xFF)b.btaOutcome|=q?32:16;
+        uint64_t *dst=&dsiG80Bta[7+(i*2+q)*4];
+        dst[0]=uint64_t(rx)|(uint64_t(intr)<<32);
+        dst[1]=uint64_t(rd(0x6B108+bs))|(uint64_t(rd(0x6B10C+bs))<<32);
+        dst[2]=uint64_t(rd(0x6B110+bs))|(uint64_t(rd(0x6B114+bs))<<32);
+        dst[3]=uint64_t(rd(0x6B118+bs))|(uint64_t(rd(0x6B11C+bs))<<32);
+        // Let LP settle before next packet on either port.
+        for(unsigned us=0;us<5000;us+=10) {
+            uint32_t lp=0;
+            if(ports[q]->read(0x6B0D8+bs,lp) && !(lp&(1U<<17)))break;
+            IODelay(10);
+        }
+    }
+    uint32_t crA=0,crC=0,lp2A=0,lp2C=0;
+    portA.credits(crA);portC.credits(crC);
+    portA.read(0x6B0D8,lp2A);portC.read(0x6B8D8,lp2C);
+    if((crA&0x1FFF)==0x1040 && !(lp2A&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=64;
+    if((crC&0x1FFF)==0x1040 && !(lp2C&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=128;
+    dsiG80Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
+    dsiG80Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
+    dsiG80Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+}
+
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
 // update only software; the panel-on sequence applies PWM before its enable GPIO.
 uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
@@ -686,6 +792,8 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     if(complete && !deferred && dsiBacklight.profTransport==1) {
         sendDSIDCSBrightness();
         if(dsiBacklight.panelOutcome!=0x3FF)sendDSIPanelReassert();
+        if(dsiBacklight.btaAttempts<3 &&
+           !(dsiBacklight.btaOutcome&0x30))sendDSIBtaRead();
     }
     // The donor getter returns this 16-bit requested value with range 0..65535.
     if(complete)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;

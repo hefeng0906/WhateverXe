@@ -37,6 +37,9 @@ struct Backlight {
     // 4 53A 8 53C 16 35A 32 35C 64 29A 128 29C 256 drainA
     // 512 drainC; 0x3FF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
+    // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
+    // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
+    uint32_t btaAttempts {},btaOutcome {};
     // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
     // is the floor for any positive request (4081 maps to
     // 255, too dim to judge); zero stays zero.
