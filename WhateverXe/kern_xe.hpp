@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX77InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX78InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -492,6 +492,9 @@ private:
     // Stage75 plane snapshot (record-only): slot0 first admitted
     // flip, slot1 latest power-of-two seq; layout in lifecycle.
     uint64_t dsiG75Plane[64] {},dsiG75PlaneStaging[64] {};
+    // Stage78 DSC/TE snapshot (record-only, zero writes):
+    // layout in lifecycle dsiG78Capture.
+    uint64_t dsiG78Dsc[64] {},dsiG78DscStaging[64] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -511,6 +514,8 @@ private:
     void dsiGateTxnOrg(uint32_t kind);
     void dsiG75Capture(unsigned slot,bool post);
     void dsiG76FrmctlGuard();
+    void dsiG78Capture(unsigned slot,uint64_t seq);
+    void dsiG78TeSample();
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop

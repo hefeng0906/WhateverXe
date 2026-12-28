@@ -218,6 +218,81 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
+// Stage78 record-only DSC/TE audit (zero writes). DSC/PPS were
+// GOP-configured under adopt-preserve and never sampled at flip
+// time; TE has no register definition, so count FRMCTL bit0
+// (FRAME_IN_PROGRESS) and util-pin changes per admitted flip.
+// Layout dsiG78Dsc: [0]=1 [1]=validMask|captures<<8
+// [2..3]=first meta (seq, ms) [4..23]=first 40 regs packed
+// pairs [24..25]=latest meta [26..45]=latest regs
+// [46]=TE samples [47]=FRMCTL_A bit0 transitions
+// [48]=FRMCTL_C bit0 transitions [49]=util 0x48408 changes
+// [50]=lastA|lastC<<8|lastUtil<<16|valid<<24 (util=bit0)
+// [51]=last util full value. Register order (40): DSS ctl1/ctl2
+// pipe0/1/2 (0x78000,78004,78200,78204,78400,78404), PPS pipe0
+// 0x78020..0x7805C step4 (16), PPS pipe1 0x78220..0x7825C (16,
+// pipe1 base derived +0x200 like DSS), FRMCTL_A, FRMCTL_C.
+// Captured pre-guard at seq1 and power-of-two seqs, same points
+// as stage75; wells/readable guarded, misses read UINT32_MAX.
+__attribute__((noinline)) void XE::dsiG78Capture(unsigned slot,uint64_t seq) {
+    Display13FBBootIO io{display13FBPower.map};
+    const bool wells=io.readable(0x45404) &&
+        (io.read(0x45404)&0x403)==0x403;
+    uint64_t *dst=&dsiG78Dsc[slot?26:4];
+    for(unsigned i=0;i<40;i++) {
+        uint32_t reg;
+        if(i<6)reg=0x78000+(i/2)*0x200+(i%2)*4;
+        else if(i<22)reg=0x78020+(i-6)*4;
+        else if(i<38)reg=0x78220+(i-22)*4;
+        else reg=i==38?0x6B034:0x6B834;
+        const uint32_t v=wells&&io.readable(reg)?io.read(reg):UINT32_MAX;
+        uint64_t w=__atomic_load_n(&dst[i/2],__ATOMIC_RELAXED);
+        w=i%2?(w&0xFFFFFFFFULL)|(uint64_t(v)<<32)
+             :(w&0xFFFFFFFF00000000ULL)|v;
+        __atomic_store_n(&dst[i/2],w,__ATOMIC_RELAXED);
+    }
+    uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);
+    uint64_t *meta=&dsiG78Dsc[slot?24:2];
+    __atomic_store_n(&meta[0],seq,__ATOMIC_RELAXED);
+    __atomic_store_n(&meta[1],ns/1000000,__ATOMIC_RELAXED);
+    if(wells) {
+        uint64_t v=__atomic_load_n(&dsiG78Dsc[1],__ATOMIC_RELAXED);
+        v=(v|(1ULL<<slot))+0x100;
+        __atomic_store_n(&dsiG78Dsc[1],v,__ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&dsiG78Dsc[0],1,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
+// Per admitted flip, pre-org: TE proxy sampling. Only counted
+// when wells up and all three regs readable; first valid sample
+// latches state without counting transitions.
+__attribute__((noinline)) void XE::dsiG78TeSample() {
+    Display13FBBootIO io{display13FBPower.map};
+    if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403 ||
+       !io.readable(0x6B034) || !io.readable(0x6B834) ||
+       !io.readable(0x48408))return;
+    const uint32_t a=io.read(0x6B034)&1,c=io.read(0x6B834)&1;
+    const uint32_t util=io.read(0x48408);
+    const uint64_t last=__atomic_load_n(&dsiG78Dsc[50],__ATOMIC_RELAXED);
+    if(last>>24) {
+        if(a!=(last&0xFF))
+            __atomic_add_fetch(&dsiG78Dsc[47],1,__ATOMIC_RELAXED);
+        if(c!=((last>>8)&0xFF))
+            __atomic_add_fetch(&dsiG78Dsc[48],1,__ATOMIC_RELAXED);
+        if(util!=uint32_t(__atomic_load_n(&dsiG78Dsc[51],__ATOMIC_RELAXED)))
+            __atomic_add_fetch(&dsiG78Dsc[49],1,__ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&dsiG78Dsc[50],
+        a|(uint64_t(c)<<8)|(uint64_t(util&1)<<16)|(1ULL<<24),
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG78Dsc[51],util,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&dsiG78Dsc[46],1,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiG78Dsc[0],1,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     G64EntryGuard g64Entry(callbackXE,14);
     // G14 entry evidence before dispatch (incl. FB0): an org call
@@ -239,6 +314,8 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const bool g75Cap=g75Seq==1 || (g75Seq>=64 && !(g75Seq&(g75Seq-1)));
     const unsigned g75Slot=g75Seq==1?0:1;
     if(g75Cap)callbackXE->dsiG75Capture(g75Slot,false);
+    if(g75Cap)callbackXE->dsiG78Capture(g75Slot,g75Seq);
+    if(g75Seq)callbackXE->dsiG78TeSample();
     if(g75Seq)callbackXE->dsiG76FrmctlGuard();
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     if(g75Cap) {
