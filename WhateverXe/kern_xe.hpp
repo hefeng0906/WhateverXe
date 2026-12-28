@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX80InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX82InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -496,7 +496,7 @@ private:
     // layout in lifecycle dsiG79Capture.
     uint64_t dsiG79Dsc[128] {},dsiG79DscStaging[128] {};
     // Stage80 BTA read receipt 64 words; layout in lifecycle.
-    uint64_t dsiG80Bta[64] {},dsiG80BtaStaging[64] {};
+    uint64_t dsiG82Bta[64] {},dsiG82BtaStaging[64] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a

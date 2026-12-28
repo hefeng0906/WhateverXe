@@ -614,17 +614,29 @@ void XE::sendDSIPanelReassert() {
     if(!emptyA || !emptyC)return;
     XELP::DSI::Host hostA{true},hostC{true};
     const unsigned budget=50000;
+    // Stage82: full VBT INIT tail. Stage77 reasserted only
+    // 53/35/29 and stayed black; direct vbt.bin decode shows
+    // 53 20 -> 35 00 -> 44 04c4 -> 11 sleep-out -> 150ms ->
+    // 29. If the panel fell into sleep during takeover a lone
+    // 29 is ignored. Same precheck zero-write morphology.
     const uint8_t ctrl[]={0x53,0x20};
     const uint8_t tear[]={0x35,0x00};
+    const uint8_t scan[]={0x44,0x04,0xC4};
+    const uint8_t wake[]={0x11};
     const uint8_t on[]={0x29};
     if(hostA.send(portA,0x15,{ctrl,sizeof(ctrl)},budget))b.panelOutcome|=4;
     if(hostC.send(portC,0x15,{ctrl,sizeof(ctrl)},budget))b.panelOutcome|=8;
     if(hostA.send(portA,0x15,{tear,sizeof(tear)},budget))b.panelOutcome|=16;
     if(hostC.send(portC,0x15,{tear,sizeof(tear)},budget))b.panelOutcome|=32;
-    if(hostA.send(portA,0x05,{on,sizeof(on)},budget))b.panelOutcome|=64;
-    if(hostC.send(portC,0x05,{on,sizeof(on)},budget))b.panelOutcome|=128;
-    if(hostA.drain(portA,budget))b.panelOutcome|=256;
-    if(hostC.drain(portC,budget))b.panelOutcome|=512;
+    if(hostA.send(portA,0x39,{scan,sizeof(scan)},budget))b.panelOutcome|=64;
+    if(hostC.send(portC,0x39,{scan,sizeof(scan)},budget))b.panelOutcome|=128;
+    if(hostA.send(portA,0x05,{wake,sizeof(wake)},budget))b.panelOutcome|=256;
+    if(hostC.send(portC,0x05,{wake,sizeof(wake)},budget))b.panelOutcome|=512;
+    IODelay(150000);
+    if(hostA.send(portA,0x05,{on,sizeof(on)},budget))b.panelOutcome|=1024;
+    if(hostC.send(portC,0x05,{on,sizeof(on)},budget))b.panelOutcome|=2048;
+    if(hostA.drain(portA,budget))b.panelOutcome|=4096;
+    if(hostC.drain(portC,budget))b.panelOutcome|=8192;
     b.panelErrorA=static_cast<uint32_t>(hostA.error);
     b.panelErrorC=static_cast<uint32_t>(hostC.error);
 }
@@ -643,7 +655,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX80BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX82BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -681,13 +693,13 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
         portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
         !(lpC&((1U<<17)|(1U<<16)|1U)) && rxC!=UINT32_MAX && !(rxC&0xFF);
     if(emptyA)b.btaOutcome|=1;if(emptyC)b.btaOutcome|=2;
-    dsiG80Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
-    dsiG80Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
-    dsiG80Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
-    dsiG80Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
-    dsiG80Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
-    dsiG80Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
-    dsiG80Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG82Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
+    dsiG82Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
+    dsiG82Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
+    dsiG82Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
+    dsiG82Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
+    dsiG82Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
+    dsiG82Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
     if(!emptyA || !emptyC)return;
     XELP::DSI::CommandPort<IO> *ports[2]={&portA,&portC};
     const uint32_t base[2]={0,0x800};
@@ -713,7 +725,7 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
             IODelay(10);
         }
         if(rx&0xFF)b.btaOutcome|=q?32:16;
-        uint64_t *dst=&dsiG80Bta[7+(i*2+q)*4];
+        uint64_t *dst=&dsiG82Bta[7+(i*2+q)*4];
         dst[0]=uint64_t(rx)|(uint64_t(intr)<<32);
         dst[1]=uint64_t(rd(0x6B108+bs))|(uint64_t(rd(0x6B10C+bs))<<32);
         dst[2]=uint64_t(rd(0x6B110+bs))|(uint64_t(rd(0x6B114+bs))<<32);
@@ -730,9 +742,9 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
     portA.read(0x6B0D8,lp2A);portC.read(0x6B8D8,lp2C);
     if((crA&0x1FFF)==0x1040 && !(lp2A&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=64;
     if((crC&0x1FFF)==0x1040 && !(lp2C&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=128;
-    dsiG80Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
-    dsiG80Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
-    dsiG80Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG82Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
+    dsiG82Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
+    dsiG82Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
 }
 
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
@@ -791,8 +803,8 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     if(!complete)++dsiBacklight.reqRejected;
     if(complete && !deferred && dsiBacklight.profTransport==1) {
         sendDSIDCSBrightness();
-        if(dsiBacklight.panelOutcome!=0x3FF)sendDSIPanelReassert();
-        if(dsiBacklight.btaAttempts<3 &&
+        if(dsiBacklight.panelOutcome!=0x3FFF)sendDSIPanelReassert();
+        if(!dsiBacklight.profBtaDisabled && dsiBacklight.btaAttempts<3 &&
            !(dsiBacklight.btaOutcome&0x30))sendDSIBtaRead();
     }
     // The donor getter returns this 16-bit requested value with range 0..65535.

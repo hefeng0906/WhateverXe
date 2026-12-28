@@ -23,6 +23,7 @@ struct Backlight {
     uint32_t lastCtl {},lastPeriod {},lastDuty {};
     uint32_t profPrecision {},profPwmHz {},profBrightness {};
     uint32_t profMinimum {},profController {},profTransport {};
+    bool profBtaDisabled {};
     // setDSIBrightness outcome: branch 0 ok,1 value,2 lock/target,
     // 3 not owned (ownedFailMask),4 not accepted,5 apply incomplete.
     uint32_t reqSeen {},reqRejected {},lastReqValue {},lastReqBranch {};
@@ -33,9 +34,10 @@ struct Backlight {
     // 16 dcsA 32 dcsC 64 drainA 128 drainC, host errors.
     uint32_t dcsAttempts {},dcsLevel {},dcsOutcome {},dcsErrorA {},dcsErrorC {};
     uint32_t dcsCreditsA {},dcsCreditsC {},dcsLpA {},dcsLpC {};
-    // Stage77 panel reassert receipt: outcome bits 1 preA 2 preC
-    // 4 53A 8 53C 16 35A 32 35C 64 29A 128 29C 256 drainA
-    // 512 drainC; 0x3FF = full success, stops retrying.
+    // Stage82 panel reassert receipt (INIT tail): outcome bits
+    // 1 preA 2 preC 4 53A 8 53C 16 35A 32 35C 64 44A 128 44C
+    // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
+    // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
     // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
@@ -53,6 +55,7 @@ struct Backlight {
         profPrecision=p.precision;profPwmHz=p.pwmHz;
         profBrightness=p.brightness;profMinimum=p.minimum;
         profController=p.controller;profTransport=p.transport;
+        profBtaDisabled=p.btaDisabled;
         captureFailMask=(initialized?1U:0)|(!p.valid()?2U:0)|
             (p.controller?4U:0)|(p.transport!=1 && p.precision!=8?8U:0)|
             (ctl==UINT32_MAX?16U:0)|(!(ctl&(1U<<31))?32U:0)|
