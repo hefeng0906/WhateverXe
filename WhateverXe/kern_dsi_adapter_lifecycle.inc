@@ -298,6 +298,85 @@ __attribute__((noinline)) void XE::dsiG79TeSample() {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
+// Stage83: HS frame-update kick. i915 icl_dsi_frame_update()
+// sets DSI_FRAME_UPDATE_REQUEST (FRMCTL bit31) on the TE port
+// only per commit; this panel's periodic enable lives on DSI0
+// (stage75), so write A port 0x6B034 only, C port read-only.
+// Same-model Linux evidence: periodic alone never starts frame
+// push until bit31 is requested at least once, while flip/TE
+// keep turning -- matches full-chain-through yet black here.
+// Called after admitted org flip success (pipe_update_end
+// timing), every flip, no polling/sleep. Guard: wells up and
+// (a&0x7FFFFFFE)==0x20000000 (mask bit31 itself and read-only
+// bit0); otherwise zero writes, reason counted. Narrow write
+// whitelist: 0x6B034 only. Receipt dsiG83Hs (32 words):
+// [0]=1 [1]=checks|writes<<32 [2]=firstPre|firstPost<<32
+// [3]=latestPre|latestPost<<32 [4]=bit31SetSeen|bit31ClearSeen<<32
+// [5]=bit0Transitions|guardFails<<32
+// [6]=frmctlC|intrA<<32 [7]=intrC|lastReason<<32
+// [8]=lastState (bit31|bit0<<8|valid<<16) [9..31]=spare.
+// bit31ClearSeen counts flips whose pre-write bit31 was 0
+// after a previous write: frame-internal self-clear evidence.
+__attribute__((noinline)) void XE::dsiG83FrameUpdate() {
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+        void write(uint32_t reg,uint32_t value) {
+            if(reg==0x6B034)
+                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
+        }
+    } io{display13FBPower.map};
+    uint64_t *r=dsiG83Hs;
+    __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED);
+    uint32_t reason=0;
+    if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403)
+        reason=1;
+    else if(!io.readable(0x6B034) || !io.readable(0x6B834) ||
+            !io.readable(0x6B074) || !io.readable(0x6B874))
+        reason=2;
+    uint32_t pre=0,post=0;
+    if(!reason) {
+        pre=io.read(0x6B034);
+        if((pre&0x7FFFFFFEU)!=0x20000000U)reason=3;
+    }
+    if(reason) {
+        __atomic_add_fetch(&r[5],1ULL<<32,__ATOMIC_RELAXED);
+        uint64_t w=__atomic_load_n(&r[7],__ATOMIC_RELAXED);
+        __atomic_store_n(&r[7],(w&0xFFFFFFFFULL)|(uint64_t(reason)<<32),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t last=__atomic_load_n(&r[8],__ATOMIC_RELAXED);
+    const uint64_t writes=__atomic_load_n(&r[1],__ATOMIC_RELAXED)>>32;
+    if(pre&0x80000000U)
+        __atomic_add_fetch(&r[4],1,__ATOMIC_RELAXED);
+    else if(writes)
+        __atomic_add_fetch(&r[4],1ULL<<32,__ATOMIC_RELAXED);
+    if((last>>16)&1) {
+        if((pre&1)!=((last>>8)&1))
+            __atomic_add_fetch(&r[5],1,__ATOMIC_RELAXED);
+    }
+    io.write(0x6B034,pre|0x80000000U);
+    post=io.read(0x6B034);
+    if(!writes)
+        __atomic_store_n(&r[2],uint64_t(pre)|(uint64_t(post)<<32),
+            __ATOMIC_RELAXED);
+    __atomic_store_n(&r[3],uint64_t(pre)|(uint64_t(post)<<32),
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&r[6],
+        uint64_t(io.read(0x6B834))|(uint64_t(io.read(0x6B074))<<32),
+        __ATOMIC_RELAXED);
+    uint64_t w7=__atomic_load_n(&r[7],__ATOMIC_RELAXED);
+    __atomic_store_n(&r[7],
+        (w7&0xFFFFFFFF00000000ULL)|io.read(0x6B874),__ATOMIC_RELAXED);
+    __atomic_store_n(&r[8],
+        ((pre>>31)&1)|(uint64_t(pre&1)<<8)|(1ULL<<16),
+        __ATOMIC_RELAXED);
+    __atomic_add_fetch(&r[1],1ULL<<32,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     G64EntryGuard g64Entry(callbackXE,14);
     // G14 entry evidence before dispatch (incl. FB0): an org call
@@ -323,6 +402,8 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     if(g75Seq)callbackXE->dsiG79TeSample();
     if(g75Seq)callbackXE->dsiG76FrmctlGuard();
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
+    if(g75Seq && result==kIOReturnSuccess)
+        callbackXE->dsiG83FrameUpdate();
     if(g75Cap) {
         callbackXE->dsiG75Capture(g75Slot,true);
         uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
@@ -655,7 +736,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX82BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX83BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -693,13 +774,13 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
         portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
         !(lpC&((1U<<17)|(1U<<16)|1U)) && rxC!=UINT32_MAX && !(rxC&0xFF);
     if(emptyA)b.btaOutcome|=1;if(emptyC)b.btaOutcome|=2;
-    dsiG82Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
-    dsiG82Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
-    dsiG82Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
-    dsiG82Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
-    dsiG82Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
-    dsiG82Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
-    dsiG82Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG83Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
+    dsiG83Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
+    dsiG83Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
+    dsiG83Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
+    dsiG83Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
+    dsiG83Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
+    dsiG83Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
     if(!emptyA || !emptyC)return;
     XELP::DSI::CommandPort<IO> *ports[2]={&portA,&portC};
     const uint32_t base[2]={0,0x800};
@@ -725,7 +806,7 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
             IODelay(10);
         }
         if(rx&0xFF)b.btaOutcome|=q?32:16;
-        uint64_t *dst=&dsiG82Bta[7+(i*2+q)*4];
+        uint64_t *dst=&dsiG83Bta[7+(i*2+q)*4];
         dst[0]=uint64_t(rx)|(uint64_t(intr)<<32);
         dst[1]=uint64_t(rd(0x6B108+bs))|(uint64_t(rd(0x6B10C+bs))<<32);
         dst[2]=uint64_t(rd(0x6B110+bs))|(uint64_t(rd(0x6B114+bs))<<32);
@@ -742,9 +823,9 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
     portA.read(0x6B0D8,lp2A);portC.read(0x6B8D8,lp2C);
     if((crA&0x1FFF)==0x1040 && !(lp2A&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=64;
     if((crC&0x1FFF)==0x1040 && !(lp2C&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=128;
-    dsiG82Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
-    dsiG82Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
-    dsiG82Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG83Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
+    dsiG83Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
+    dsiG83Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
 }
 
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
