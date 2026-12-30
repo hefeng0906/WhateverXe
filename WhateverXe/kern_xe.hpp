@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX83InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX84InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -496,10 +496,10 @@ private:
     // layout in lifecycle dsiG79Capture.
     uint64_t dsiG79Dsc[128] {},dsiG79DscStaging[128] {};
     // Stage80 BTA read receipt 64 words; layout in lifecycle.
-    uint64_t dsiG83Bta[64] {},dsiG83BtaStaging[64] {};
-    // Stage83 HS frame-update receipt 32 words; layout in
-    // lifecycle dsiG83FrameUpdate.
-    uint64_t dsiG83Hs[32] {},dsiG83HsStaging[32] {};
+    uint64_t dsiG84Bta[64] {},dsiG84BtaStaging[64] {};
+    // Stage84 dual-port HS frame-update receipt 32 words; layout in
+    // lifecycle dsiG84FrameUpdate.
+    uint64_t dsiG84Hs[32] {},dsiG84HsStaging[32] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -521,7 +521,7 @@ private:
     void dsiG76FrmctlGuard();
     void dsiG79Capture(unsigned slot,uint64_t seq);
     void dsiG79TeSample();
-    void dsiG83FrameUpdate();
+    void dsiG84FrameUpdate();
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop
