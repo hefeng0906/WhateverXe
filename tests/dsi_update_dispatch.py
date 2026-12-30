@@ -103,7 +103,8 @@ struct XE {
  void dsiG76FrmctlGuard(){}
  void dsiG79Capture(unsigned,uint64_t){}
  void dsiG79TeSample(){}
- void dsiG84FrameUpdate(){}
+ void dsiG85FrameUpdate(){}
+ void dsiG85PixelCapture(unsigned,uint64_t){}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
