@@ -91,22 +91,24 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage100 flip software-completion fallback, depth accounting
-    // (98) rate-limited full-course: every org-success flip
+    // Stage101 flip software-completion fallback, depth accounting
+    // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
     // retirement). Hardware flip bit decrements; collect() drains
     // one synthesized native completion once the oldest pending
-    // is >2 vblanks old. Inside the boot window (flipSeq<1800,
-    // 99: lit+keys alive) any depth drains; outside the window
-    // (99: white flicker + video animation, completion cadence
-    // throttling presentation) only depth>=2 drains, and the
-    // pendingVblank stamp refresh after each synthesis bounds
-    // the rate to one per >2 vblanks, avoiding 98's steady-state
-    // disturbance of WindowServer/input. A timeout held back by
-    // the depth gate counts wouldSoft (same cadence, stamp
-    // refreshed), never synthesizes.
-    // flipSeqMirror is written by the flip path (dsiG75FlipSeq).
+    // is >2 vblanks old, at any depth and any flipSeq (100's
+    // outside-boot-window depth>=2 gate starved single pending
+    // flips: video coherent for 1-2min, then incoherent once
+    // flipSeq crossed 1800). After each synthesis the stamp is
+    // refreshed to vblanks-1, so the next drain is 2 vblanks
+    // later (~30/s at 59Hz, up from 100's effective ~20/s;
+    // deliberately not 1/vblank ~59/s, 98's steady-state rate
+    // that coincided with key/mouse death). wouldSoft counts
+    // pending pens reaching the cadence threshold tick
+    // (vblanks==stamp+2) still uncompleted, i.e. held one more
+    // vblank by the cadence. flipSeqMirror is still written by
+    // the flip path but no longer gates synthesis.
     // SURF/SURFLIVE only bucket.
     uint64_t pendingDepth {},pendingVblank {},pendingArmed {},
         hwCompletions {},softCompletions {},softSurfLive {},
@@ -665,7 +667,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
             }
         }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
-        if(p==0) { // Stage100 depth-drain, rate-limited.
+        if(p==0) { // Stage101 depth-drain, cadence ~30/s.
             const uint64_t depth=__atomic_load_n(&s.pendingDepth,
                 __ATOMIC_RELAXED);
             if(depth && (raw&8)) {
@@ -673,14 +675,11 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 __atomic_sub_fetch(&s.pendingDepth,1,
                     __ATOMIC_RELAXED);
             } else if(depth && (raw&1) &&
-                s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
-                    __ATOMIC_RELAXED)+2 &&
-                __atomic_load_n(&s.flipSeqMirror,
-                    __ATOMIC_RELAXED)>=1800 && depth<2) {
-                // Outside boot window, single pending: count only.
+                s.vblanks[0]==__atomic_load_n(&s.pendingVblank,
+                    __ATOMIC_RELAXED)+2) {
+                // Cadence threshold tick: pending held one more
+                // vblank before synthesis eligibility (>stamp+2).
                 ++s.wouldSoft;
-                __atomic_store_n(&s.pendingVblank,s.vblanks[0],
-                    __ATOMIC_RELAXED);
             } else if(depth && (raw&1) &&
                 s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
                     __ATOMIC_RELAXED)+2) {
@@ -694,9 +693,11 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 else ++s.softSurfStale;
                 __atomic_sub_fetch(&s.pendingDepth,1,
                     __ATOMIC_RELAXED);
-                // Refresh oldest stamp so freshly armed flips are
-                // not drained early; backlog drains 1/vblank.
-                __atomic_store_n(&s.pendingVblank,s.vblanks[0],
+                // Refresh oldest stamp to vblanks-1: next drain
+                // 2 vblanks later (~30/s), freshly armed flips
+                // are not drained early.
+                __atomic_store_n(&s.pendingVblank,
+                    s.vblanks[0]?s.vblanks[0]-1:0,
                     __ATOMIC_RELAXED);
             }
         }
