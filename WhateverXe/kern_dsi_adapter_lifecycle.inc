@@ -940,8 +940,6 @@ void XE::publishDSIBacklight() {
         uint64_t(b.panelAttempts)|(uint64_t(b.panelOutcome)<<32),
         uint64_t(b.panelErrorA)|(uint64_t(b.panelErrorC)<<32)};
     IOLockUnlock(c.lock);
-    // Stage89b: BkltReceipt exported only by boot flush; no
-    // registry write on the WS bklt call path (89 hang audit).
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 }
 
@@ -1185,66 +1183,17 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
 
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
 // update only software; the panel-on sequence applies PWM before its enable GPIO.
-
-// Stage89: runtime brightness dry-run receipt. Boot DCS sequence
-// (74 outcome 0xFF + 82 panel 0x3FFF) still sends physically;
-// once both complete, runtime bklt updates software requested/E58
-// and returns success without dual-port DCS 0x51, isolating the
-// hot-state DCS-vs-HS conflict Gemini flagged for the grey/freeze
-// brightness menu. WEX89BkltReceipt 32 words:
-// [0]=2 (89b) [1]=calls|dryRuns<<32 [2]=physical|rejected<<32
-// [3]=lastValue|lastBranch<<32 [4]=lastFlipSeq|gammaWrites<<32
-// [5]=firstDryFlipSeq|firstDryValue<<32
-// [6]=lastDryValue|wouldBeDcsLevel<<32
-// [7]=dcsAttempts|dcsOutcome<<32 [8]=panelAttempts|panelOutcome<<32
-// [9]=requested|reqSeen<<32 [10]=ringHead|ringTotal<<32
-// [11..18]=dry ring value|flipSeq<<32 [19..31]=spare.
-void XE::dsiG89BkltRecord(uintptr_t value,uint32_t branch,bool dry,bool physical) {
-    uint64_t *r=dsiG89Bklt;
-    const uint32_t v=value<=UINT32_MAX?uint32_t(value):UINT32_MAX;
-    const uint64_t flip=__atomic_load_n(&dsiG75FlipSeq,__ATOMIC_RELAXED);
-    const uint64_t gamma=__atomic_load_n(&dsiG89Phys[1],__ATOMIC_RELAXED)>>32;
-    __atomic_store_n(&r[0],2,__ATOMIC_RELAXED);
-    __atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED);
-    if(dry)__atomic_add_fetch(&r[1],1ULL<<32,__ATOMIC_RELAXED);
-    if(physical)__atomic_add_fetch(&r[2],1,__ATOMIC_RELAXED);
-    if(branch)__atomic_add_fetch(&r[2],1ULL<<32,__ATOMIC_RELAXED);
-    __atomic_store_n(&r[3],uint64_t(v)|(uint64_t(branch)<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[4],(flip&0xFFFFFFFFULL)|(gamma<<32),__ATOMIC_RELAXED);
-    if(dry) {
-        if(!__atomic_load_n(&r[5],__ATOMIC_RELAXED))
-            __atomic_store_n(&r[5],(flip&0xFFFFFFFFULL)|(uint64_t(v)<<32),
-                __ATOMIC_RELAXED);
-        __atomic_store_n(&r[6],uint64_t(v)|
-            (uint64_t(XELP::DSI::Backlight::dcsLevelFor(v))<<32),
-            __ATOMIC_RELAXED);
-        const uint64_t head=__atomic_add_fetch(&r[10],1,__ATOMIC_RELAXED);
-        __atomic_add_fetch(&r[10],1ULL<<32,__ATOMIC_RELAXED);
-        __atomic_store_n(&r[11+((head-1)%8)],
-            uint64_t(v)|((flip&0xFFFFFFFFULL)<<32),__ATOMIC_RELAXED);
-    }
-    __atomic_store_n(&r[7],uint64_t(dsiBacklight.dcsAttempts)|
-        (uint64_t(dsiBacklight.dcsOutcome)<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[8],uint64_t(dsiBacklight.panelAttempts)|
-        (uint64_t(dsiBacklight.panelOutcome)<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[9],uint64_t(dsiBacklight.requested)|
-        (uint64_t(dsiBacklight.reqSeen)<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
-}
-
 uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     auto &c=display13FBPower;
     ++dsiBacklight.reqSeen;
     dsiBacklight.lastReqValue=value<=UINT32_MAX?uint32_t(value):UINT32_MAX;
     if(value>XELP::DSI::Backlight::Maximum) {
         ++dsiBacklight.reqRejected;dsiBacklight.lastReqBranch=1;
-        dsiG89BkltRecord(value,1,false,false);
         if(c.lock)publishDSIBacklight();
         return kIOReturnBadArgument;
     }
     if(!c.lock || !dsiModeTarget(fb)) {
         ++dsiBacklight.reqRejected;dsiBacklight.lastReqBranch=2;
-        dsiG89BkltRecord(value,2,false,false);
         if(c.lock)publishDSIBacklight();
         return kIOReturnNotReady;
     }
@@ -1286,30 +1235,23 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
-    bool dryRun=false,physical=false;
-    if(complete && !deferred && dsiBacklight.profTransport==1) {
-        // Stage89b dry-run: boot sequence done (DCS 0xFF + panel
-        // 0x3FFF) AND flipSeq>=1800 (~30s flips) -> runtime bklt
-        // software-only, no hot 0x51. Before that, physical sends
-        // keep the boot path 88-equivalent (89 WS hang audit).
-        dryRun=dsiBacklight.dcsOutcome==0xFF &&
-            dsiBacklight.panelOutcome==0x3FFF &&
-            __atomic_load_n(&dsiG75FlipSeq,__ATOMIC_RELAXED)>=1800;
-        if(!dryRun) {
-            physical=true;
-            sendDSIDCSBrightness();
-            if(dsiBacklight.panelOutcome!=0x3FFF)sendDSIPanelReassert();
-            if(!dsiBacklight.profBtaDisabled && dsiBacklight.btaAttempts<3 &&
-               !(dsiBacklight.btaOutcome&0x30))sendDSIBtaRead();
-        }
+    // Stage89c minimal dry-run (no receipt/dirty/flush): boot
+    // done (DCS 0xFF + panel 0x3FFF) and flipSeq>=1800 ->
+    // runtime bklt software-only; before that 88-equivalent.
+    const bool dryRun=complete && !deferred &&
+        dsiBacklight.profTransport==1 &&
+        dsiBacklight.dcsOutcome==0xFF &&
+        dsiBacklight.panelOutcome==0x3FFF &&
+        __atomic_load_n(&dsiG75FlipSeq,__ATOMIC_RELAXED)>=1800;
+    if(complete && !deferred && dsiBacklight.profTransport==1 && !dryRun) {
+        sendDSIDCSBrightness();
+        if(dsiBacklight.panelOutcome!=0x3FFF)sendDSIPanelReassert();
+        if(!dsiBacklight.profBtaDisabled && dsiBacklight.btaAttempts<3 &&
+           !(dsiBacklight.btaOutcome&0x30))sendDSIBtaRead();
     }
-    const uint32_t recBranch=dsiBacklight.lastReqBranch;
     // The donor getter returns this 16-bit requested value with range 0..65535.
     if(complete)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
-    IOLockUnlock(c.lock);
-    // Stage89b: record after unlock (local snapshots only).
-    dsiG89BkltRecord(value,recBranch,dryRun,physical);
-    publishDSIBacklight();
+    IOLockUnlock(c.lock);publishDSIBacklight();
     return complete?kIOReturnSuccess:kIOReturnNotReady;
 }
 

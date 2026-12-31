@@ -512,10 +512,6 @@ private:
     // Stage87 cursor org receipt 32 words; layout in lifecycle
     // wrapDSICursorImage/State + dsiG89CursorSample.
     uint64_t dsiG89Cursor[32] {},dsiG89CursorStaging[32] {};
-    // Stage89 brightness dry-run receipt 32 words; layout in
-    // lifecycle setDSIBrightness. Runtime bklt after boot DCS
-    // completion updates software only, no physical 0x51.
-    uint64_t dsiG89Bklt[32] {},dsiG89BkltStaging[32] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -541,7 +537,6 @@ private:
     void dsiG89PixelCapture(unsigned slot,uint64_t seq);
     void dsiG89ColorBypass();
     void dsiG89CursorSample(bool post);
-    void dsiG89BkltRecord(uintptr_t value,uint32_t branch,bool dry,bool physical);
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop

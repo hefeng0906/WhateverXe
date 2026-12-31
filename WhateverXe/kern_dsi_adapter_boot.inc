@@ -441,10 +441,6 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
             sizeof(dsiG89CursorStaging));
         root->setProperty("WEX89CursorReceipt",dsiG89CursorStaging,
             sizeof(dsiG89CursorStaging));
-        memcpy(dsiG89BkltStaging,dsiG89Bklt,
-            sizeof(dsiG89BkltStaging));
-        root->setProperty("WEX89BkltReceipt",dsiG89BkltStaging,
-            sizeof(dsiG89BkltStaging));
     }
     __sync_lock_release(&dsiGatePublishLock);
 }
