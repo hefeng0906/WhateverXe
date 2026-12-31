@@ -39,6 +39,7 @@ struct XE {
  unsigned dcsSent=0;void sendDSIDCSBrightness(){++dcsSent;}
  unsigned panelSent=0;void sendDSIPanelReassert(){++panelSent;dsiBacklight.panelOutcome=0x3FFF;}
  unsigned btaSent=0;void sendDSIBtaRead(){++btaSent;dsiBacklight.btaOutcome=0xFF;}
+ unsigned bkltDry=0,bkltPhys=0;void dsiG89BkltRecord(uintptr_t,uint32_t,bool dry,bool phys){bkltDry+=dry;bkltPhys+=phys;}
  uint32_t setDSIBrightness(IOService*,uintptr_t);
  uint32_t saveDSIBrightness(IOService*,uintptr_t);
 };
@@ -66,6 +67,12 @@ int main(){
  xe.dsiDDIReleased=false;c.bridge.state.suspended=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  c.bridge.state.suspended=false;xe.dsiRuntimePower.failed=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  assert(xe.setDSIBrightness(&fb,0x100000001ULL)==kIOReturnBadArgument && !depth);
+ // Stage89 dry-run: boot DCS done -> runtime bklt software-only.
+ xe.dsiRuntimePower.failed=false;awake=true;xe.dsiRuntimePower.sleeping=false;xe.dsiStopAttempted=false;xe.dsiBacklight.profTransport=1;
+ xe.dsiBacklight.dcsOutcome=0xFF;xe.dsiBacklight.panelOutcome=0x3FFF;
+ auto dcs0=xe.dcsSent;
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0 && xe.bkltDry==1);
+ assert(xe.dsiBacklight.requested==16384);
  puts("PASS actual DSI brightness adapter: active PWM, native readback, deferred value without MMIO, retired/suspended/failed rejection");
 }
 '''.replace('BODY',body)
