@@ -474,7 +474,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX87InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX88InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -499,19 +499,19 @@ private:
     // layout in lifecycle dsiG79Capture.
     uint64_t dsiG79Dsc[128] {},dsiG79DscStaging[128] {};
     // Stage80 BTA read receipt 64 words; layout in lifecycle.
-    uint64_t dsiG87Bta[64] {},dsiG87BtaStaging[64] {};
+    uint64_t dsiG88Bta[64] {},dsiG88BtaStaging[64] {};
     // Stage84 dual-port HS frame-update receipt 32 words; layout in
-    // lifecycle dsiG87FrameUpdate.
-    uint64_t dsiG87Hs[32] {},dsiG87HsStaging[32] {};
+    // lifecycle dsiG88FrameUpdate.
+    uint64_t dsiG88Hs[32] {},dsiG88HsStaging[32] {};
     // Stage85 read-only scanout pixel-sample receipt 32 words;
-    // layout in lifecycle dsiG87PixelCapture.
-    uint64_t dsiG87Pixel[32] {},dsiG87PixelStaging[32] {};
+    // layout in lifecycle dsiG88PixelCapture.
+    uint64_t dsiG88Pixel[32] {},dsiG88PixelStaging[32] {};
     // Stage87 pipe gamma/CSC bypass receipt 32 words; layout in
-    // lifecycle dsiG87ColorBypass.
-    uint64_t dsiG87Phys[32] {},dsiG87PhysStaging[32] {};
+    // lifecycle dsiG88ColorBypass.
+    uint64_t dsiG88Phys[32] {},dsiG88PhysStaging[32] {};
     // Stage87 cursor org receipt 32 words; layout in lifecycle
-    // wrapDSICursorImage/State + dsiG87CursorSample.
-    uint64_t dsiG87Cursor[32] {},dsiG87CursorStaging[32] {};
+    // wrapDSICursorImage/State + dsiG88CursorSample.
+    uint64_t dsiG88Cursor[32] {},dsiG88CursorStaging[32] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -533,10 +533,10 @@ private:
     void dsiG76FrmctlGuard();
     void dsiG79Capture(unsigned slot,uint64_t seq);
     void dsiG79TeSample();
-    void dsiG87FrameUpdate();
-    void dsiG87PixelCapture(unsigned slot,uint64_t seq);
-    void dsiG87ColorBypass();
-    void dsiG87CursorSample(bool post);
+    void dsiG88FrameUpdate();
+    void dsiG88PixelCapture(unsigned slot,uint64_t seq);
+    void dsiG88ColorBypass();
+    void dsiG88CursorSample(bool post);
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop
