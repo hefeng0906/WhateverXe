@@ -51,6 +51,7 @@ struct {IOLock *lock=nullptr;uint32_t restoreEpoch=0;IOService *controller=nullp
  struct {struct {bool faulted=false,suspended=false;}state;}bridge;struct {bool faulted=false;}dbuf;
  struct {IOService *memoryFramebuffer=nullptr;bool destroyingPath=false;}pipe[3];
  Display13Transcoder::Bindings transcoders;}display13FBPower;
+struct {struct {uint64_t vblanks[3]{};uint64_t pendingSeq=0,pendingVblank=0,pendingArmed=0;}state;}display13FBIRQ;
 struct {uint32_t clientMode=0x10000;uintptr_t changingThread=0;bool presentationFault=false;}dsiFixedMode;
 void *current_thread(){return reinterpret_cast<void *>(1);}
 uint32_t writerKindActive[4]{};void dsiWriterEnterLocked(uint32_t k,uintptr_t){++writerKindActive[k>3?3:k];}void dsiWriterExitLocked(uint32_t k){--writerKindActive[k>3?3:k];}
@@ -103,11 +104,11 @@ struct XE {
  void dsiG76FrmctlGuard(){}
  void dsiG79Capture(unsigned,uint64_t){}
  void dsiG79TeSample(){}
- void dsiG95FrameSample(){}
- void dsiG95PixelCapture(unsigned,uint64_t){}
- void dsiG95ColorBypass(){}
- uint64_t dsiG95Cursor[32]{},dsiG95Phys[32]{},dsiG95Hs[32]{};
- void dsiG95CursorSample(bool){}
+ void dsiG96FrameSample(){}
+ void dsiG96PixelCapture(unsigned,uint64_t){}
+ void dsiG96ColorBypass(){}
+ uint64_t dsiG96Cursor[32]{},dsiG96Phys[32]{},dsiG96Hs[32]{};
+ void dsiG96CursorSample(bool){}
  bool dsiGateCursorReleased()const{return XELP::DSI::Gate::cursorReleased(dsiGateLevel);}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}

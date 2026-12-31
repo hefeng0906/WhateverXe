@@ -91,6 +91,17 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
+    // Stage96 flip software-completion fallback: armed by the flip
+    // wrapper after admitted org success (pendingSeq + vblank stamp).
+    // collect() synthesizes one native flip completion when pending
+    // is >2 vblanks old, no hardware flip bit arrived, and
+    // PLANE_SURF==PLANE_SURFLIVE (hardware latched; only the
+    // completion report was lost). SURF!=SURFLIVE counts
+    // surfPendingStuck once per seq and keeps waiting.
+    uint64_t pendingSeq {},pendingVblank {},pendingArmed {},
+        hwCompletions {},softCompletions {},surfPendingStuck {},
+        stuckCountedSeq {};
+    uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
     uint32_t bits=PipeOwned&~4U;
@@ -643,6 +654,29 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
             }
         }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
+        if(p==0) { // Stage96 software-completion fallback.
+            const uint64_t pend=__atomic_load_n(&s.pendingSeq,
+                __ATOMIC_RELAXED);
+            if(pend && (raw&8)) {
+                ++s.hwCompletions;
+                __atomic_store_n(&s.pendingSeq,0,__ATOMIC_RELAXED);
+            } else if(pend && (raw&1) &&
+                s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
+                    __ATOMIC_RELAXED)+2) {
+                const uint32_t surf=io.read(0x7019C),
+                    live=io.read(0x701AC);
+                s.lastSurf=surf;s.lastSurflive=live;
+                s.lastPlaneCtl=io.read(0x70180);
+                if(surf!=UINT32_MAX && surf==live) {
+                    e.pipe|=1U<<3; // native flip completion, pipe0
+                    ++s.softCompletions;++s.flips[0];
+                    __atomic_store_n(&s.pendingSeq,0,
+                        __ATOMIC_RELAXED);
+                } else if(s.stuckCountedSeq!=pend) {
+                    s.stuckCountedSeq=pend;++s.surfPendingStuck;
+                }
+            }
+        }
         uint64_t rateEvents=(raw&1?1:0)+(raw&8?1:0);
         for(unsigned dsb=0;dsb<3;++dsb)if(raw&(1U<<(13+dsb))) {
             const auto reg=DSBInterrupt(p,dsb),value=io.read(reg),errors=value&0xE;
