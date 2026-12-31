@@ -84,6 +84,8 @@ int main() {
     assert(flipReleased(6) && flipReleased(7) &&
            flipReleased(8) && flipReleased(9) && !flipReleased(5) &&
            !flipReleased(4) && !flipReleased(3));
+    assert(cursorReleased(9) && !cursorReleased(8) &&
+           !cursorReleased(6) && !cursorReleased(2));
     assert(vblSyncReleased(7) && vblSyncReleased(8) &&
            vblSyncReleased(9) &&
            !vblSyncReleased(6) && !vblSyncReleased(5));

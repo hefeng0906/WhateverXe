@@ -183,6 +183,12 @@ constexpr bool flipReleased(uint32_t configured) {
     return configured==6 || configured==7 || configured==8 ||
         configured==9;
 }
+// Stage87: cursor org released at configured L9 only (panel lit
+// at 86; cursor wrappers were noop since gate9, pointer absent).
+// Earlier levels keep cursor held exactly as before.
+constexpr bool cursorReleased(uint32_t configured) {
+    return configured==9;
+}
 constexpr bool vblSyncReleased(uint32_t configured) {
     return configured==7 || configured==8 || configured==9;
 }

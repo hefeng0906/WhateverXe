@@ -103,9 +103,12 @@ struct XE {
  void dsiG76FrmctlGuard(){}
  void dsiG79Capture(unsigned,uint64_t){}
  void dsiG79TeSample(){}
- void dsiG86FrameUpdate(){}
- void dsiG86PixelCapture(unsigned,uint64_t){}
- void dsiG86ColorBypass(){}
+ void dsiG87FrameUpdate(){}
+ void dsiG87PixelCapture(unsigned,uint64_t){}
+ void dsiG87ColorBypass(){}
+ uint64_t dsiG87Cursor[32]{},dsiG87Phys[32]{};
+ void dsiG87CursorSample(bool){}
+ bool dsiGateCursorReleased()const{return XELP::DSI::Gate::cursorReleased(dsiGateLevel);}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
  bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
