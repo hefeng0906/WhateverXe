@@ -91,16 +91,15 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage97 flip software-completion fallback: armed by the flip
-    // wrapper after org success with its own seq (armSeq), keeping
-    // the oldest unresolved pending (new flips only count
-    // armedWhilePending). collect() synthesizes one native flip
-    // completion when pending is >4 vblanks old and no hardware
-    // flip bit arrived; PLANE_SURF/SURFLIVE no longer gate the
-    // fire, only bucket it (softSurfLive vs softSurfStale).
-    uint64_t pendingSeq {},pendingVblank {},pendingArmed {},
+    // Stage98 flip software-completion fallback, depth accounting:
+    // every org-success flip increments pendingDepth (97's single
+    // slot swallowed 21 flips while pending, starving WindowServer
+    // surface retirement). Hardware flip bit decrements; collect()
+    // drains one synthesized native completion per vblank once the
+    // oldest pending is >2 vblanks old. SURF/SURFLIVE only bucket.
+    uint64_t pendingDepth {},pendingVblank {},pendingArmed {},
         hwCompletions {},softCompletions {},softSurfLive {},
-        softSurfStale {},armedWhilePending {},armSeq {};
+        softSurfStale {},maxDepth {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
@@ -654,15 +653,16 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
             }
         }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
-        if(p==0) { // Stage97 software-completion fallback.
-            const uint64_t pend=__atomic_load_n(&s.pendingSeq,
+        if(p==0) { // Stage98 depth-drain fallback.
+            const uint64_t depth=__atomic_load_n(&s.pendingDepth,
                 __ATOMIC_RELAXED);
-            if(pend && (raw&8)) {
+            if(depth && (raw&8)) {
                 ++s.hwCompletions;
-                __atomic_store_n(&s.pendingSeq,0,__ATOMIC_RELAXED);
-            } else if(pend && (raw&1) &&
+                __atomic_sub_fetch(&s.pendingDepth,1,
+                    __ATOMIC_RELAXED);
+            } else if(depth && (raw&1) &&
                 s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
-                    __ATOMIC_RELAXED)+4) {
+                    __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
                 s.lastSurf=surf;s.lastSurflive=live;
@@ -671,7 +671,11 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 ++s.softCompletions;++s.flips[0];
                 if(surf!=UINT32_MAX && surf==live)++s.softSurfLive;
                 else ++s.softSurfStale;
-                __atomic_store_n(&s.pendingSeq,0,
+                __atomic_sub_fetch(&s.pendingDepth,1,
+                    __ATOMIC_RELAXED);
+                // Refresh oldest stamp so freshly armed flips are
+                // not drained early; backlog drains 1/vblank.
+                __atomic_store_n(&s.pendingVblank,s.vblanks[0],
                     __ATOMIC_RELAXED);
             }
         }
