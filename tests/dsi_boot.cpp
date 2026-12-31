@@ -109,19 +109,17 @@ int main(int argc,char **argv){
   assert(b.usable() && b.source.complete() && b.source.afeKHz==397550);
   assert(b.geometry.width==2560 && b.geometry.height==1600 && b.geometry.pitch==10240);
   assert(verifyBootPrefix(io,b,io.memory) && b.complete() && io.writes.empty());
-  for(auto change:std::map<uint32_t,uint32_t>{{0x6B404,0},{0x6B034,0x20000002},{0x78000,0},
+  for(auto change:std::map<uint32_t,uint32_t>{{0x6B404,0},{0x6B034,0},{0x78000,0},
    {0x7B808,0},{0x6B894,0},{0x6B000,0x059F04FE},{0x78200,0x80000500}}){
    IO bad=io;bad.ptes=0;bad.regs[change.first]=change.second;
    assert(!captureBoot(bad,AlderLakeN::readDisplay(bad,true),p,bad.memory,true).usable());
   }
  }
  // G6: CMD_FRMCTL bit0 is FRAME_IN_PROGRESS (read-only status), bit29 is
- // PERIODIC_FRAME_UPDATE_ENABLE, bit31 is the manual frame request.
- // Stage90B clears bit29 after boot and kicks bit31 manually, so any
- // combination of bits 31/29/0 certifies with zero writes; bits outside
- // that mask still fail Transport. A bit0 flip inside the PTE window no
- // longer yields a false Changed (G3), and bits 31/29/0 do not identify
- // the source.
+ // PERIODIC_FRAME_UPDATE_ENABLE. Both bit0 states certify with zero writes;
+ // periodic clear or request/null bits set still fail Transport. A bit0
+ // flip inside the PTE window no longer yields a false Changed (G3), while
+ // a bit29 change still breaks source identity.
  {
   const auto p=dualProfile();
   for(bool inProgress:{false,true}){
@@ -132,12 +130,7 @@ int main(int argc,char **argv){
    assert(verifyBootPrefix(io,b,io.memory,&r) && b.complete() && r.words[1]==1);
    assert(io.writes.empty());
   }
-  for(auto ok:{0U,1U,0x80000000U,0xA0000000U,0xA0000001U}){
-   IO io=dualIO(false);io.regs[0x6B034]=ok;
-   assert(captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true).usable());
-   assert(io.writes.empty());
-  }
-  for(auto bad:{0x10000000U,0x30000000U,0x20000002U,0x40000000U}){
+  for(auto bad:{0U,1U,0x10000000U,0x30000000U,0x80000000U,0xA0000000U,0x20000002U}){
    IO io=dualIO(false);io.regs[0x6B034]=bad;
    assert(!captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true).usable());
    assert(io.writes.empty());
@@ -150,14 +143,12 @@ int main(int argc,char **argv){
    assert(verifyBootPrefix(io,b,io.memory,&r) && b.complete());
    assert(r.words[1]==1 && !r.words[4] && io.writes.empty());
   }
-  { // source identity: bits 31/29/0 exempt, other bits not
+  { // source identity: bit0 exempt, bit29 not
    IO io=dualIO(true);
    auto b=captureBoot(io,AlderLakeN::readDisplay(io,true),p,io.memory,true);
    assert(b.usable() && sourceUnchanged(io,b.source));
    io.regs[0x6B034]=0x20000000;assert(sourceUnchanged(io,b.source));
-   io.regs[0x6B034]=0x00000001;assert(sourceUnchanged(io,b.source));
-   io.regs[0x6B034]=0x80000000;assert(sourceUnchanged(io,b.source));
-   io.regs[0x6B034]=0x20000002;assert(!sourceUnchanged(io,b.source));
+   io.regs[0x6B034]=0x00000001;assert(!sourceUnchanged(io,b.source));
    io.regs[0x6B034]=0x20000001;assert(sourceUnchanged(io,b.source));
   }
  }

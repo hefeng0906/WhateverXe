@@ -30,10 +30,8 @@ struct Readout {
             htotal==b.htotal && hsync==b.hsync && vtotal==b.vtotal && vsync==b.vsync &&
             transportKind==b.transportKind && secondary==b.secondary &&
             // CMD_FRMCTL bit0 is FRAME_IN_PROGRESS, a read-only status bit;
-            // bit31 is the transient manual request and bit29 PERIODIC_
-            // FRAME_UPDATE_ENABLE is cleared by stage90B after boot, so
-            // none of the three identifies the source.
-            ((command^b.command)&~0xA0000001U)==0 &&
+            // bit29 PERIODIC_FRAME_UPDATE_ENABLE is the configuration bit.
+            ((command^b.command)&~1U)==0 &&
             splitter==b.splitter && splitter1==b.splitter1;
     }
     bool matches(const Profile &profile,uint32_t tolerancePpm=100) const {
@@ -77,9 +75,9 @@ template<class Get> Readout decodeReadout(Get get,uint32_t referenceKHz,uint32_t
        !value(0x48400,r.utilPin) || !value(0x48408,r.utilPin2)))return r;
     r.status=ReadoutStatus::Transport;
     if(transportKind==1) {
-        // Stage90B clears periodic enable (bit29) after boot and kicks
-        // bit31 manually; accept only bits 31/29/0 in CMD_FRMCTL.
-        if((r.function&0x70000E)!=6 || r.secondary!=0x10 || (r.command&0x5FFFFFFEU) ||
+        // Mask only FRAME_IN_PROGRESS (bit0, read-only status); periodic
+        // enable (bit29) must be set and request/null bits (31/28) clear.
+        if((r.function&0x70000E)!=6 || r.secondary!=0x10 || (r.command&~1U)!=0x20000000U ||
            (r.transport&0x303F0000U)!=0x10160000U || !(r.link&1) ||
            (r.buffer&0x80000080U)!=0x80000000U ||
            r.splitter!=0x80000500U || r.splitter1!=0x80008500U)return r;
