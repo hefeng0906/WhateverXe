@@ -471,7 +471,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX85InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX86InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -496,13 +496,16 @@ private:
     // layout in lifecycle dsiG79Capture.
     uint64_t dsiG79Dsc[128] {},dsiG79DscStaging[128] {};
     // Stage80 BTA read receipt 64 words; layout in lifecycle.
-    uint64_t dsiG85Bta[64] {},dsiG85BtaStaging[64] {};
+    uint64_t dsiG86Bta[64] {},dsiG86BtaStaging[64] {};
     // Stage84 dual-port HS frame-update receipt 32 words; layout in
-    // lifecycle dsiG85FrameUpdate.
-    uint64_t dsiG85Hs[32] {},dsiG85HsStaging[32] {};
+    // lifecycle dsiG86FrameUpdate.
+    uint64_t dsiG86Hs[32] {},dsiG86HsStaging[32] {};
     // Stage85 read-only scanout pixel-sample receipt 32 words;
-    // layout in lifecycle dsiG85PixelCapture.
-    uint64_t dsiG85Pixel[32] {},dsiG85PixelStaging[32] {};
+    // layout in lifecycle dsiG86PixelCapture.
+    uint64_t dsiG86Pixel[32] {},dsiG86PixelStaging[32] {};
+    // Stage86 pipe gamma/CSC bypass receipt 32 words; layout in
+    // lifecycle dsiG86ColorBypass.
+    uint64_t dsiG86Phys[32] {},dsiG86PhysStaging[32] {};
     uint32_t dsiG64PcodeData[8] {};
     // Record + admit/intercept one gated action. target is the
     // caller's strict DSI identity verdict for Target actions; a
@@ -524,8 +527,9 @@ private:
     void dsiG76FrmctlGuard();
     void dsiG79Capture(unsigned slot,uint64_t seq);
     void dsiG79TeSample();
-    void dsiG85FrameUpdate();
-    void dsiG85PixelCapture(unsigned slot,uint64_t seq);
+    void dsiG86FrameUpdate();
+    void dsiG86PixelCapture(unsigned slot,uint64_t seq);
+    void dsiG86ColorBypass();
     // G14 vblank heartbeat window: first IRQ enable -> adopt, no
     // locks held, 1100ms (G19). Returns false when the level
     // must stop
