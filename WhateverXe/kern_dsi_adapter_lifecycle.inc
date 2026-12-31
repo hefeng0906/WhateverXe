@@ -128,25 +128,25 @@ bool XE::dsiGateFlipOrg(IOService *fb) {
         dsiGateStrictTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)));
 }
 
-// Stage87 cursor receipt dsiG89Cursor (32 words): [0]=1
+// Stage87 cursor receipt dsiG90Cursor (32 words): [0]=1
 // [1]=imgCalls|imgOrg<<32 [2]=stateCalls|stateOrg<<32
 // [3]=imgLastResult|stateLastResult<<32
 // [4]=lastX|lastY<<32 (int32 pair) [5]=visible|commit<<8|
 // noopImg<<16|noopState<<32 [6]=cursorRegPre(0x70080)|
 // cursorRegPost<<32 [7]=gammaWritesAtLastCursor|flipSeq<<32
 // [8..15]=gamma reopen flip-seq ring (latest 8, from Phys
-// gammaWrites growth sampled per flip in dsiG89ColorBypass
-// companion dsiG89GammaRing) [16]=ringHead|ringTotal<<32
+// gammaWrites growth sampled per flip in dsiG90ColorBypass
+// companion dsiG90GammaRing) [16]=ringHead|ringTotal<<32
 // Stage88 cursor kick: [17]=kickAttempts|kickWrites<<32
 // [18]=lastKickFlipSeq|lastKickStateOrg<<32
 // [19]=firstKickFlipSeq [20..31]=spare.
 // Org counts increment only on admitted org.
-__attribute__((noinline)) void XE::dsiG89CursorSample(bool post) {
+__attribute__((noinline)) void XE::dsiG90CursorSample(bool post) {
     struct IO:Display13FBBootIO {IO(IOMemoryMap *m):Display13FBBootIO{m}{}}
         io{display13FBPower.map};
     if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403 ||
        !io.readable(0x70080))return;
-    uint64_t *r=dsiG89Cursor;
+    uint64_t *r=dsiG90Cursor;
     const uint32_t v=io.read(0x70080);
     uint64_t w=__atomic_load_n(&r[6],__ATOMIC_RELAXED);
     w=post ? (w&0xFFFFFFFFULL)|(uint64_t(v)<<32)
@@ -155,7 +155,7 @@ __attribute__((noinline)) void XE::dsiG89CursorSample(bool post) {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) {
-    uint64_t *r=callbackXE->dsiG89Cursor;
+    uint64_t *r=callbackXE->dsiG90Cursor;
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     __atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED);
     if(dsiGateNoopTarget(fb) && !callbackXE->dsiGateCursorReleased()) {
@@ -164,10 +164,10 @@ uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) 
         return kIOReturnSuccess;}
     if(!dsiGateFlipOrg(fb))return kIOReturnNotReady;
     const int token=beginDSINativeWriterKind(controller,fb,0,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));if(token<0)return kIOReturnNotReady;
-    callbackXE->dsiG89CursorSample(false);
+    callbackXE->dsiG90CursorSample(false);
     __atomic_add_fetch(&r[1],1ULL<<32,__ATOMIC_RELAXED);
     const auto result=FunctionCast(wrapDSICursorImage,callbackXE->orgDSICursor[0])(controller,fb,info);
-    callbackXE->dsiG89CursorSample(true);
+    callbackXE->dsiG90CursorSample(true);
     uint64_t w=__atomic_load_n(&r[3],__ATOMIC_RELAXED);
     __atomic_store_n(&r[3],(w&0xFFFFFFFF00000000ULL)|result,__ATOMIC_RELAXED);
     __atomic_store_n(&callbackXE->dsiGateDirty,1U,__ATOMIC_RELEASE);
@@ -175,7 +175,7 @@ uint32_t XE::wrapDSICursorImage(IOService *controller,IOService *fb,void *info) 
 }
 
 uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,int32_t y,bool visible,bool commit) {
-    uint64_t *r=callbackXE->dsiG89Cursor;
+    uint64_t *r=callbackXE->dsiG90Cursor;
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     __atomic_add_fetch(&r[2],1,__ATOMIC_RELAXED);
     if(dsiGateNoopTarget(fb) && !callbackXE->dsiGateCursorReleased()) {
@@ -194,41 +194,12 @@ uint32_t XE::wrapDSICursorState(IOService *controller,IOService *fb,int32_t x,in
     w=__atomic_load_n(&r[3],__ATOMIC_RELAXED);
     __atomic_store_n(&r[3],(w&0xFFFFFFFFULL)|
         (uint64_t(result)<<32),__ATOMIC_RELAXED);
-    const uint64_t gw=__atomic_load_n(&callbackXE->dsiG89Phys[1],
+    const uint64_t gw=__atomic_load_n(&callbackXE->dsiG90Phys[1],
         __ATOMIC_RELAXED)>>32;
     __atomic_store_n(&r[7],gw|(callbackXE->dsiG75FlipSeq<<32),
         __ATOMIC_RELAXED);
-    // Stage88: cursor-surface push gap. Stage87 released cursor
-    // org (visible, CURSOR programmed) yet flicker persisted and
-    // gamma reopen was exonerated (16/591, clustered early).
-    // bit31 was only kicked after admitted flip org, so in
-    // command mode a cursor-only update waits for the next flip
-    // and tears against TE_GATE timing at move rates. Kick both
-    // ports (same dsiG89FrameUpdate guards/whitelist, no sleep/
-    // poll) after successful visible cursor-state org on the
-    // dual-link gate9 target only; peers/held gates untouched.
-    if(result==kIOReturnSuccess && visible &&
-       callbackXE->dsiGateDual() &&
-       callbackXE->dsiGateCursorReleased() && dsiModeTarget(fb)) {
-        const uint64_t writesBefore=
-            __atomic_load_n(&callbackXE->dsiG89Hs[1],
-                __ATOMIC_RELAXED)>>32;
-        const uint64_t attempts=
-            __atomic_add_fetch(&r[17],1,__ATOMIC_RELAXED)&0xFFFFFFFFULL;
-        callbackXE->dsiG89FrameUpdate();
-        const uint64_t writesAfter=
-            __atomic_load_n(&callbackXE->dsiG89Hs[1],
-                __ATOMIC_RELAXED)>>32;
-        if(writesAfter>writesBefore)
-            __atomic_add_fetch(&r[17],1ULL<<32,__ATOMIC_RELAXED);
-        const uint64_t stateOrg=
-            __atomic_load_n(&r[2],__ATOMIC_RELAXED)>>32;
-        __atomic_store_n(&r[18],callbackXE->dsiG75FlipSeq|
-            (stateOrg<<32),__ATOMIC_RELAXED);
-        if(attempts==1)
-            __atomic_store_n(&r[19],callbackXE->dsiG75FlipSeq,
-                __ATOMIC_RELAXED);
-    }
+    // Stage90A: cursor kick removed. bit29 periodic alone
+    // pushes cursor surface; kickAttempts [17] stays 0.
     __atomic_store_n(&callbackXE->dsiGateDirty,1U,__ATOMIC_RELEASE);
     endDSINativeWriter(token);return result;
 }
@@ -390,7 +361,7 @@ __attribute__((noinline)) void XE::dsiG79TeSample() {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage84: dual-port HS frame-update kick. Stage83 wrote A
+// Stage90A: dual-port FRMCTL read-only sample (was 84 kick). Stage83 wrote A
 // port only: writes=401, bit31 self-cleared 400, bit0 flipped,
 // yet black; TE latch (INTR_IDENT bit31) sits on C port only,
 // so C half-frame may never push. Stage84 keeps A write and
@@ -400,7 +371,7 @@ __attribute__((noinline)) void XE::dsiG79TeSample() {
 // readable, both ports (pre&0x7FFFFFFE)==0x20000000; any fail
 // zero writes on both ports, reason counted (1=wells,
 // 2=unreadable, 3=A shape, 4=C shape). Narrow write whitelist:
-// 0x6B034 and 0x6B834 only. Receipt dsiG89Hs (32 words):
+// 0x6B034 and 0x6B834 only. Receipt dsiG90Hs (32 words):
 // [0]=1 [1]=checks|writesA<<32
 // [2]=firstPreA|firstPostA<<32 [3]=latestPreA|latestPostA<<32
 // [4]=bit31SetA|bit31ClearA<<32 [5]=bit0TransA|guardFails<<32
@@ -411,15 +382,9 @@ __attribute__((noinline)) void XE::dsiG79TeSample() {
 // bit31|bit0<<8|valid<<16 of pre-write sample.
 // bit31Clear counts flips whose pre-write bit31 was 0 after a
 // previous write: frame-internal self-clear evidence per port.
-__attribute__((noinline)) void XE::dsiG89FrameUpdate() {
-    struct IO:Display13FBBootIO {
-        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
-        void write(uint32_t reg,uint32_t value) {
-            if(reg==0x6B034 || reg==0x6B834)
-                *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
-        }
-    } io{display13FBPower.map};
-    uint64_t *r=dsiG89Hs;
+__attribute__((noinline)) void XE::dsiG90FrameSample() {
+    Display13FBBootIO io{display13FBPower.map};
+    uint64_t *r=dsiG90Hs;
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     __atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED);
     uint32_t reason=0;
@@ -449,20 +414,18 @@ __attribute__((noinline)) void XE::dsiG89FrameUpdate() {
     const uint64_t lastC=__atomic_load_n(&r[12],__ATOMIC_RELAXED);
     if(preA&0x80000000U)
         __atomic_add_fetch(&r[4],1,__ATOMIC_RELAXED);
-    else if(writesA)
+    else
         __atomic_add_fetch(&r[4],1ULL<<32,__ATOMIC_RELAXED);
     if(preC&0x80000000U)
         __atomic_add_fetch(&r[8],1,__ATOMIC_RELAXED);
-    else if(writesC)
+    else
         __atomic_add_fetch(&r[8],1ULL<<32,__ATOMIC_RELAXED);
     if(((lastA>>16)&1) && (preA&1)!=((lastA>>8)&1))
         __atomic_add_fetch(&r[5],1,__ATOMIC_RELAXED);
     if(((lastC>>16)&1) && (preC&1)!=((lastC>>8)&1))
         __atomic_add_fetch(&r[9],1,__ATOMIC_RELAXED);
-    io.write(0x6B034,preA|0x80000000U);
-    io.write(0x6B834,preC|0x80000000U);
-    postA=io.read(0x6B034);
-    postC=io.read(0x6B834);
+    // Stage90A: no manual bit31 write; post=pre sample.
+    postA=preA;postC=preC;
     if(!writesA)
         __atomic_store_n(&r[2],uint64_t(preA)|(uint64_t(postA)<<32),
             __ATOMIC_RELAXED);
@@ -482,8 +445,7 @@ __attribute__((noinline)) void XE::dsiG89FrameUpdate() {
     __atomic_store_n(&r[12],
         ((preC>>31)&1)|(uint64_t(preC&1)<<8)|(1ULL<<16),
         __ATOMIC_RELAXED);
-    __atomic_add_fetch(&r[1],1ULL<<32,__ATOMIC_RELAXED);
-    __atomic_add_fetch(&r[9],1ULL<<32,__ATOMIC_RELAXED);
+    // writesA/writesC stay 0 in 90A (proof no manual kick).
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
@@ -499,7 +461,7 @@ __attribute__((noinline)) void XE::dsiG89FrameUpdate() {
 // the surface extent, 256 dwords each. Nonzero counts RGB bits
 // (alpha ignored) and any-bit separately: desktop content gives
 // many RGB-nonzero, a black WS frame gives zero.
-// Receipt dsiG89Pixel (32 words): [0]=1
+// Receipt dsiG90Pixel (32 words): [0]=1
 // [1]=validMask|captures<<8|lastReason<<32, slot0 [2..13],
 // slot1 [14..25], [26..31]=spare. Slot: [0]=seq [1]=ms
 // [2]=surf|surflive<<32 [3]=ctl|stride<<32 [4]=size|samples<<32
@@ -508,10 +470,10 @@ __attribute__((noinline)) void XE::dsiG89FrameUpdate() {
 // [10]=reason|pagesOk<<8|pagesTried<<16|liveChosen<<24 (low32)
 // [11]=extent. Reason: 1=wells 2=unreadable 3=ctl disabled
 // 4=surf bad 5=geometry bad 6=no present PTE sampled.
-__attribute__((noinline)) void XE::dsiG89PixelCapture(unsigned slot,
+__attribute__((noinline)) void XE::dsiG90PixelCapture(unsigned slot,
         uint64_t seq) {
     Display13FBBootIO io{display13FBPower.map};
-    uint64_t *r=dsiG89Pixel;
+    uint64_t *r=dsiG90Pixel;
     uint64_t *s=&r[slot?14:2];
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
@@ -632,7 +594,7 @@ __attribute__((noinline)) void XE::dsiG89PixelCapture(unsigned slot,
 // reason 1=wells 2=unreadable. Narrow whitelist 0x4A480 and
 // 0x49028 only. Frozen: dual bit31, INIT tail, 0x0555,
 // bit29, CDCLK, config, BTA disabled.
-// Receipt dsiG89Phys (32 words): [0]=1
+// Receipt dsiG90Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
 // [3]=latestGammaPre|latestGammaPost<<32
@@ -648,7 +610,7 @@ __attribute__((noinline)) void XE::dsiG89PixelCapture(unsigned slot,
 // [13]=state: bit0 gammaSeenClear bit1 cscSeenClear
 // [14]=firstCoeff0|firstOffset0<<32 [15..31]=spare.
 // Post = readback after write, or pre when no write needed.
-__attribute__((noinline)) void XE::dsiG89ColorBypass() {
+__attribute__((noinline)) void XE::dsiG90ColorBypass() {
     struct IO:Display13FBBootIO {
         IO(IOMemoryMap *m):Display13FBBootIO{m}{}
         void write(uint32_t reg,uint32_t value) {
@@ -656,7 +618,7 @@ __attribute__((noinline)) void XE::dsiG89ColorBypass() {
                 *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
         }
     } io{display13FBPower.map};
-    uint64_t *r=dsiG89Phys;
+    uint64_t *r=dsiG90Phys;
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     const uint64_t checks=__atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED)
         &0xFFFFFFFFULL;
@@ -684,7 +646,7 @@ __attribute__((noinline)) void XE::dsiG89ColorBypass() {
         __atomic_add_fetch(&r[1],1ULL<<32,__ATOMIC_RELAXED);
         // Stage87: gamma reopen/write flip-seq ring (8) in
         // cursor receipt, to correlate glitch vs reopen.
-        uint64_t *cr=dsiG89Cursor;
+        uint64_t *cr=dsiG90Cursor;
         __atomic_store_n(&cr[0],1,__ATOMIC_RELAXED);
         const uint64_t head=__atomic_load_n(&cr[16],
             __ATOMIC_RELAXED)&0xFFFFFFFFULL;
@@ -751,12 +713,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     if(g75Cap)callbackXE->dsiG79Capture(g75Slot,g75Seq);
     if(g75Seq)callbackXE->dsiG79TeSample();
     if(g75Seq)callbackXE->dsiG76FrmctlGuard();
-    if(g75Seq)callbackXE->dsiG89ColorBypass();
+    if(g75Seq)callbackXE->dsiG90ColorBypass();
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     if(g75Seq && result==kIOReturnSuccess)
-        callbackXE->dsiG89FrameUpdate();
+        callbackXE->dsiG90FrameSample();
     if(g75Cap && result==kIOReturnSuccess)
-        callbackXE->dsiG89PixelCapture(g75Slot,g75Seq);
+        callbackXE->dsiG90PixelCapture(g75Slot,g75Seq);
     if(g75Cap) {
         callbackXE->dsiG75Capture(g75Slot,true);
         uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
@@ -1089,7 +1051,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX89BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX90BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -1127,13 +1089,13 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
         portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
         !(lpC&((1U<<17)|(1U<<16)|1U)) && rxC!=UINT32_MAX && !(rxC&0xFF);
     if(emptyA)b.btaOutcome|=1;if(emptyC)b.btaOutcome|=2;
-    dsiG89Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
-    dsiG89Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
-    dsiG89Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
-    dsiG89Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
-    dsiG89Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
-    dsiG89Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
-    dsiG89Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG90Bta[1]=uint64_t(rxA)|(uint64_t(rxC)<<32);
+    dsiG90Bta[2]=uint64_t(rd(0x6B074))|(uint64_t(rd(0x6B874))<<32);
+    dsiG90Bta[3]=uint64_t(rd(0x6B040))|(uint64_t(rd(0x6B044))<<32);
+    dsiG90Bta[4]=uint64_t(rd(0x6B048))|(uint64_t(rd(0x6B04C))<<32);
+    dsiG90Bta[5]=uint64_t(rd(0x6B840))|(uint64_t(rd(0x6B844))<<32);
+    dsiG90Bta[6]=uint64_t(rd(0x6B848))|(uint64_t(rd(0x6B84C))<<32);
+    dsiG90Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
     if(!emptyA || !emptyC)return;
     XELP::DSI::CommandPort<IO> *ports[2]={&portA,&portC};
     const uint32_t base[2]={0,0x800};
@@ -1159,7 +1121,7 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
             IODelay(10);
         }
         if(rx&0xFF)b.btaOutcome|=q?32:16;
-        uint64_t *dst=&dsiG89Bta[7+(i*2+q)*4];
+        uint64_t *dst=&dsiG90Bta[7+(i*2+q)*4];
         dst[0]=uint64_t(rx)|(uint64_t(intr)<<32);
         dst[1]=uint64_t(rd(0x6B108+bs))|(uint64_t(rd(0x6B10C+bs))<<32);
         dst[2]=uint64_t(rd(0x6B110+bs))|(uint64_t(rd(0x6B114+bs))<<32);
@@ -1176,9 +1138,9 @@ __attribute__((noinline)) void XE::sendDSIBtaRead() {
     portA.read(0x6B0D8,lp2A);portC.read(0x6B8D8,lp2C);
     if((crA&0x1FFF)==0x1040 && !(lp2A&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=64;
     if((crC&0x1FFF)==0x1040 && !(lp2C&((1U<<17)|(1U<<16)|1U)))b.btaOutcome|=128;
-    dsiG89Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
-    dsiG89Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
-    dsiG89Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
+    dsiG90Bta[55]=uint64_t(crA)|(uint64_t(crC)<<32);
+    dsiG90Bta[56]=uint64_t(lp2A)|(uint64_t(lp2C)<<32);
+    dsiG90Bta[0]=1|(uint64_t(b.btaAttempts)<<8)|(uint64_t(b.btaOutcome)<<16);
 }
 
 // The caller holds the same framebuffer mutex as stop/resume. Deferred requests
@@ -1235,15 +1197,7 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
-    // Stage89c minimal dry-run (no receipt/dirty/flush): boot
-    // done (DCS 0xFF + panel 0x3FFF) and flipSeq>=1800 ->
-    // runtime bklt software-only; before that 88-equivalent.
-    const bool dryRun=complete && !deferred &&
-        dsiBacklight.profTransport==1 &&
-        dsiBacklight.dcsOutcome==0xFF &&
-        dsiBacklight.panelOutcome==0x3FFF &&
-        __atomic_load_n(&dsiG75FlipSeq,__ATOMIC_RELAXED)>=1800;
-    if(complete && !deferred && dsiBacklight.profTransport==1 && !dryRun) {
+    if(complete && !deferred && dsiBacklight.profTransport==1) {
         sendDSIDCSBrightness();
         if(dsiBacklight.panelOutcome!=0x3FFF)sendDSIPanelReassert();
         if(!dsiBacklight.profBtaDisabled && dsiBacklight.btaAttempts<3 &&
