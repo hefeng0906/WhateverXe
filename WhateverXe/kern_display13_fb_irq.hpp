@@ -82,6 +82,13 @@ struct State {
     uint32_t rawOr[3] {};
     uint64_t firstVblankUs[3] {},lastVblankUs[3] {};
     uint64_t collectFailures {};
+    // Stage95 collect softening: foreign sources masked in place
+    // (bits+count) and banks skipped (softSkips) instead of the
+    // permanent faulted/Master=0 latch that starved vblank/flip
+    // completion and hung WindowServer (cross-stage intermittent
+    // black screen). Completion bits are never masked here.
+    uint32_t foreignMasked {};
+    uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
 };
@@ -602,14 +609,22 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     Events e;
     if(!s.begun || !s.enabled || s.faulted)return e;
     const auto master=io.read(Master),wells=io.read(Driver);s.lastMaster=master;
-    if(master==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
+    if(master==UINT32_MAX) { // Stage95: try reopen once, never latch faulted.
+        ++s.collectFailures;++s.softSkips;io.write(Master,Enable);
+        e.status=Status::Complete;return e;}
     io.write(Master,0);++s.interrupts;
     for(unsigned p=0;p<3;++p)if(master&(1U<<(16+p))) {
-        if(!powered(wells,p)) {++s.collectFailures;e.status=fail(io,s,Status::Power);return e;}
-        if(!(s.active&(1U<<p))) {++s.collectFailures;e.status=fail(io,s,Status::Topology);return e;}
+        if(!powered(wells,p) || !(s.active&(1U<<p))) {
+            ++s.collectFailures;++s.softSkips;continue;} // Stage95: skip bank.
         const auto status=io.read(PipeIIR(p));s.raw[p]=status;
+        if(status==UINT32_MAX) {++s.collectFailures;++s.softSkips;continue;}
         const auto pending=status&io.read(PipeIIR(p)+4)&~io.read(PipeIIR(p)-4);
-        if(status==UINT32_MAX || (pending&~PipeOwned)) {++s.collectFailures;s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        if(pending&~PipeOwned) { // Stage95: mask foreign source only.
+            const uint32_t foreignBits=pending&~PipeOwned;
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|foreignBits);
+            io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~foreignBits);}
         const auto raw=pending&PipeOwned,owned=status&PipeOwned;
         s.rawOr[p]|=owned;
         // G14 ack semantics: ack only delivered (pending) bits plus
@@ -631,7 +646,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
         uint64_t rateEvents=(raw&1?1:0)+(raw&8?1:0);
         for(unsigned dsb=0;dsb<3;++dsb)if(raw&(1U<<(13+dsb))) {
             const auto reg=DSBInterrupt(p,dsb),value=io.read(reg),errors=value&0xE;
-            if(value==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
+            if(value==UINT32_MAX) {++s.collectFailures;++s.softSkips;continue;}
             if(value&1) {++s.dsbCompletions[p];++rateEvents;}
             if(errors) {++s.dsbErrors[p];e.pipe|=1U<<(6+p);io.write(reg,(value&~0xF)|errors);}
             // Program status bit0 stays for the native completion handler,
@@ -674,34 +689,60 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     }
     if(master&(1U<<23)) {
         const auto sde=io.read(0xC4008);s.lastPCH=sde;
-        const auto pending=sde&io.read(0xC400C)&~io.read(0xC4004);
-        if(sde==UINT32_MAX || (pending&~pchOwned(s))) {++s.collectFailures;s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        uint32_t pending=sde&io.read(0xC400C)&~io.read(0xC4004);
+        if(sde==UINT32_MAX) {++s.collectFailures;++s.softSkips;pending=0;}
+        else if(pending&~pchOwned(s)) { // Stage95: mask foreign PCH source.
+            const uint32_t foreignBits=pending&~pchOwned(s);
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(0xC4004,io.read(0xC4004)|foreignBits);
+            io.write(0xC400C,io.read(0xC400C)&~foreignBits);
+            pending&=pchOwned(s);}
         const auto ddi=io.read(DDIControl);s.lastDDI=ddi;
-        if(ddi==UINT32_MAX) {++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
-        uint32_t tc=0;
+        if(ddi==UINT32_MAX) {++s.collectFailures;++s.softSkips;
+            const auto owned=sde&pchOwned(s);if(owned && sde!=UINT32_MAX)io.write(0xC4008,owned);}
+        else {
+        uint32_t tc=0;bool tcBad=false;
         if(s.ports&0x78) {
-            tc=io.read(TCControl);s.lastTC=tc;if(tc==UINT32_MAX){++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
+            tc=io.read(TCControl);s.lastTC=tc;
+            if(tc==UINT32_MAX){++s.collectFailures;++s.softSkips;tcBad=true;tc=0;}
+            else {
             uint32_t status=0;for(unsigned p=0;p<4;++p)if(pending&(1U<<(24+p)))status|=tc&(3U<<(4*p));
             if(status)io.write(TCControl,(tc&~0x333333U)|status);
+            }
         }
         e.hotplug=nativeHotplug(pending,ddi,tc);
         uint32_t status=0;for(unsigned p=0;p<3;++p)if(pending&(1U<<(16+p)))status|=ddi&(3U<<(4*p));
         if(status)io.write(DDIControl,(ddi&~0x3333U)|status);
         const auto owned=sde&pchOwned(s);if(owned)io.write(0xC4008,owned);
+        (void)tcBad;}
     }
     if(master&(1U<<21)) {
         const auto status=io.read(HPDBank);
-        const auto pending=status&io.read(HPDBank+4)&~io.read(HPDBank-4);
-        if(status==UINT32_MAX || (pending&~northOwned(s))) {++s.collectFailures;e.status=fail(io,s,Status::ForeignIRQ,HPDBank,pending);return e;}
+        uint32_t pending=status&io.read(HPDBank+4)&~io.read(HPDBank-4);
+        if(status==UINT32_MAX) {++s.collectFailures;++s.softSkips;pending=0;}
+        else if(pending&~northOwned(s)) { // Stage95: mask foreign north source.
+            const uint32_t foreignBits=pending&~northOwned(s);
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(HPDBank-4,io.read(HPDBank-4)|foreignBits);
+            io.write(HPDBank+4,io.read(HPDBank+4)&~foreignBits);
+            pending&=northOwned(s);}
         const auto ctl=io.read(NorthControl);
-        if(ctl==UINT32_MAX){++s.collectFailures;e.status=fail(io,s,Status::Readback);return e;}
+        if(ctl==UINT32_MAX){++s.collectFailures;++s.softSkips;
+            const auto owned=status&northOwned(s);
+            if(owned && status!=UINT32_MAX)io.write(HPDBank,owned);}
+        else {
         e.aux=nativeDPAlt(pending,ctl);
         uint32_t ack=0;for(unsigned tc=0;tc<4;++tc)if(pending&(1U<<(16+tc)))ack|=ctl&(3U<<(4*tc));
         if(ack)io.write(NorthControl,(ctl&~0x333333U)|ack);
         const auto owned=status&northOwned(s);if(owned)io.write(HPDBank,owned);
+        }
     }
     const uint32_t supported=(7U<<16)|(1U<<23)|(s.typeC?(1U<<21):0U)|Enable;
-    if(master&~supported) {++s.collectFailures;s.foreign|=master&~supported;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+    if(master&~supported) { // Stage95: ignore unsupported master bits.
+        ++s.collectFailures;++s.softSkips;s.foreign|=master&~supported;
+        s.foreignMasked|=master&~supported;++s.foreignMaskedCount;}
     io.write(Master,Enable);e.status=Status::Complete;return e;
 }
 }

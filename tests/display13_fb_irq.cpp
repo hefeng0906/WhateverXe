@@ -424,10 +424,14 @@ int main() {
         for(unsigned d=0;d<3;++d)assert(nativePipe(1U<<(13+d),p)==(1U<<(14+3*d+p)));
     }
     IO onlyA;onlyA.wells=0x403;State a;assert(enable(onlyA,a)==Status::Complete && a.configured==1);
-    onlyA.r[Master]=Enable|(1U<<17);assert(collect(onlyA,a).status==Status::Power && a.faulted);
-    assert(!(onlyA.r[Master]&Enable)); // Does not read an unpowered pipe B bank.
+    onlyA.r[Master]=Enable|(1U<<17);
+    // Stage95: unpowered/inactive bank is skipped, Master reopened,
+    // never faulted (permanent latch starved completion delivery).
+    assert(collect(onlyA,a).status==Status::Complete && !a.faulted && a.softSkips==1);
+    assert(onlyA.r[Master]&Enable); // Does not read an unpowered pipe B bank.
     IO lost;State l;assert(enable(lost,l)==Status::Complete);lost.wells=3;
-    lost.r[Master]=Enable|(1U<<16);assert(collect(lost,l).status==Status::Power);
+    lost.r[Master]=Enable|(1U<<16);
+    assert(collect(lost,l).status==Status::Complete && !l.faulted && l.softSkips==1);
     IO foreign;State f;foreign.r[0x4444C]=1;foreign.r[0x44444]=0;
     assert(enable(foreign,f)==Status::ForeignIRQ && foreign.r[0x4444C]==1);
     assert(f.firstFailure==Status::ForeignIRQ && f.failureRegister==0x4444C && f.failureBits==1);
@@ -451,7 +455,15 @@ int main() {
     IO changed;State c;assert(enable(changed,c)==Status::Complete);
     changed.r[Master]=Enable|(1U<<16);changed.r[PipeIIR(0)]=1U<<26;
     changed.r[PipeIIR(0)+4]|=1U<<26;changed.r[PipeIIR(0)-4]&=~(1U<<26);
-    assert(collect(changed,c).status==Status::ForeignIRQ && c.faulted);
+    // Stage95: foreign source masked in place (IMR set, IER clear,
+    // owned bits untouched), collect completes and Master reopens;
+    // a later vblank still delivers instead of permanent fault.
+    assert(collect(changed,c).status==Status::Complete && !c.faulted);
+    assert(c.foreignMasked==(1U<<26) && c.foreignMaskedCount==1);
+    assert(!(changed.r[PipeIIR(0)+4]&(1U<<26)) && (changed.r[PipeIIR(0)-4]&(1U<<26)));
+    assert(changed.r[Master]&Enable);
+    changed.r[Master]=Enable|(1U<<16);changed.r[PipeIIR(0)]=1;
+    assert(collect(changed,c).pipe==1 && c.vblanks[0]==1);
     IO wrong;State w;wrong.r[0x71008]=Enable;assert(enable(wrong,w)==Status::Topology);
     IO failed;State failState;failed.rejectEnable=true;assert(enable(failed,failState)==Status::Readback);
     assert(disable(io,s)==Status::Complete && !s.enabled && !(io.r[Master]&Enable));
