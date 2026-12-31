@@ -501,7 +501,7 @@ private:
     // Stage80 BTA read receipt 64 words; layout in lifecycle.
     uint64_t dsiG90Bta[64] {},dsiG90BtaStaging[64] {};
     // Stage84 dual-port HS frame-update receipt 32 words; layout in
-    // lifecycle dsiG90FrameSample.
+    // lifecycle dsiG90FrameUpdate.
     uint64_t dsiG90Hs[32] {},dsiG90HsStaging[32] {};
     // Stage85 read-only scanout pixel-sample receipt 32 words;
     // layout in lifecycle dsiG90PixelCapture.
@@ -533,7 +533,7 @@ private:
     void dsiG76FrmctlGuard();
     void dsiG79Capture(unsigned slot,uint64_t seq);
     void dsiG79TeSample();
-    void dsiG90FrameSample();
+    void dsiG90FrameUpdate();
     void dsiG90PixelCapture(unsigned slot,uint64_t seq);
     void dsiG90ColorBypass();
     void dsiG90CursorSample(bool post);

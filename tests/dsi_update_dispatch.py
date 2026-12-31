@@ -103,7 +103,7 @@ struct XE {
  void dsiG76FrmctlGuard(){}
  void dsiG79Capture(unsigned,uint64_t){}
  void dsiG79TeSample(){}
- void dsiG90FrameSample(){}
+ void dsiG90FrameUpdate(){}
  void dsiG90PixelCapture(unsigned,uint64_t){}
  void dsiG90ColorBypass(){}
  uint64_t dsiG90Cursor[32]{},dsiG90Phys[32]{},dsiG90Hs[32]{};
