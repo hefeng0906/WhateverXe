@@ -91,15 +91,23 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage98 flip software-completion fallback, depth accounting:
-    // every org-success flip increments pendingDepth (97's single
-    // slot swallowed 21 flips while pending, starving WindowServer
-    // surface retirement). Hardware flip bit decrements; collect()
-    // drains one synthesized native completion per vblank once the
-    // oldest pending is >2 vblanks old. SURF/SURFLIVE only bucket.
+    // Stage99 flip software-completion fallback, depth accounting
+    // (98) gated to the boot window: every org-success flip
+    // increments pendingDepth (97's single slot swallowed 21
+    // flips while pending, starving WindowServer surface
+    // retirement). Hardware flip bit decrements; collect() drains
+    // one synthesized native completion once the oldest pending
+    // is >2 vblanks old, but only while flipSeq<1800 (boot
+    // window, ~30s; 98 lit then key/mouse died ~2min in, steady-
+    // state synthesized completions may disturb WindowServer/
+    // input). Outside the window a timeout only counts wouldSoft
+    // (same cadence, stamp refreshed), never synthesizes.
+    // flipSeqMirror is written by the flip path (dsiG75FlipSeq).
+    // SURF/SURFLIVE only bucket.
     uint64_t pendingDepth {},pendingVblank {},pendingArmed {},
         hwCompletions {},softCompletions {},softSurfLive {},
-        softSurfStale {},maxDepth {};
+        softSurfStale {},maxDepth {},wouldSoft {},
+        flipSeqMirror {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
@@ -653,12 +661,21 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
             }
         }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
-        if(p==0) { // Stage98 depth-drain fallback.
+        if(p==0) { // Stage99 depth-drain, boot window only.
             const uint64_t depth=__atomic_load_n(&s.pendingDepth,
                 __ATOMIC_RELAXED);
             if(depth && (raw&8)) {
                 ++s.hwCompletions;
                 __atomic_sub_fetch(&s.pendingDepth,1,
+                    __ATOMIC_RELAXED);
+            } else if(depth && (raw&1) &&
+                s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
+                    __ATOMIC_RELAXED)+2 &&
+                __atomic_load_n(&s.flipSeqMirror,
+                    __ATOMIC_RELAXED)>=1800) {
+                // Outside boot window: count only, no synthesis.
+                ++s.wouldSoft;
+                __atomic_store_n(&s.pendingVblank,s.vblanks[0],
                     __ATOMIC_RELAXED);
             } else if(depth && (raw&1) &&
                 s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
