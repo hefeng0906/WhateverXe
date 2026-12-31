@@ -1125,7 +1125,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX99BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX100BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
