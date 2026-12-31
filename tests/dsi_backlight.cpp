@@ -51,8 +51,8 @@ int main() {
     assert(wide.captureFailMask==0 && wide.profPrecision==8);
     assert(wide.request(65535) && wide.target()==1000000);
     assert(Backlight::dcsLevelFor(0)==0);
-    assert(Backlight::dcsLevelFor(4081)==0x0555);
-    assert(Backlight::dcsLevelFor(32768)==2048);
-    assert(Backlight::dcsLevelFor(65535)==4095);
+    assert(Backlight::dcsLevelFor(4081)==0x02AA); // stage102 half brightness
+    assert(Backlight::dcsLevelFor(32768)==1024);
+    assert(Backlight::dcsLevelFor(65535)==2047);
     puts("PASS DSI backlight: Apple range, VBT floor, zero duty, deferred request, 64-bit scaling, ownership/readback failure");
 }

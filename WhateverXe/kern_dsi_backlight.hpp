@@ -45,10 +45,17 @@ struct Backlight {
     // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
     // is the floor for any positive request (4081 maps to
     // 255, too dim to judge); zero stays zero.
+    // Stage102 half brightness: pure-white-only flicker
+    // (grey immune) points at OLED ABL/peak-power
+    // oscillation at the floored 0x0555 panel level.
+    // Halving the macOS bklt request (4081) would be
+    // swallowed by the floor, so halve the DCS level
+    // itself: boot level 0x0555 -> 0x02AA, full range
+    // scaled likewise. Single variable vs stage101.
     static uint32_t dcsLevelFor(uint32_t requested) {
         if(!requested)return 0;
         const auto mapped=uint32_t((uint64_t(requested)*4095+32767)/65535);
-        return mapped<0x0555?0x0555:mapped;
+        return (mapped<0x0555?0x0555:mapped)/2;
     }
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
         ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;
