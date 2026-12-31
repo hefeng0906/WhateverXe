@@ -101,14 +101,13 @@ struct XE {
  uint64_t dsiG75FlipSeq{},dsiG75Plane[64]{};uint32_t dsiGateDirty{};
  void dsiG75Capture(unsigned,bool){}
  void dsiG76FrmctlGuard(){}
- void dsiG93GatedKick(uint64_t){}
  void dsiG79Capture(unsigned,uint64_t){}
  void dsiG79TeSample(){}
- void dsiG93FrameSample(){}
- void dsiG93PixelCapture(unsigned,uint64_t){}
- void dsiG93ColorBypass(){}
- uint64_t dsiG93Cursor[32]{},dsiG93Phys[32]{},dsiG93Hs[32]{};
- void dsiG93CursorSample(bool){}
+ void dsiG94FrameSample(){}
+ void dsiG94PixelCapture(unsigned,uint64_t){}
+ void dsiG94ColorBypass(){}
+ uint64_t dsiG94Cursor[32]{},dsiG94Phys[32]{},dsiG94Hs[32]{};
+ void dsiG94CursorSample(bool){}
  bool dsiGateCursorReleased()const{return XELP::DSI::Gate::cursorReleased(dsiGateLevel);}
  bool dsiGateDual()const{return false;}
  uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}

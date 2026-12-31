@@ -39,6 +39,7 @@ struct XE {
  unsigned dcsSent=0;void sendDSIDCSBrightness(){++dcsSent;}
  unsigned panelSent=0;void sendDSIPanelReassert(){++panelSent;dsiBacklight.panelOutcome=0x3FFF;}
  unsigned btaSent=0;void sendDSIBtaRead(){++btaSent;dsiBacklight.btaOutcome=0xFF;}
+ uint64_t dsiG75FlipSeq=0;
  uint32_t setDSIBrightness(IOService*,uintptr_t);
  uint32_t saveDSIBrightness(IOService*,uintptr_t);
 };
@@ -66,6 +67,13 @@ int main(){
  xe.dsiDDIReleased=false;c.bridge.state.suspended=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  c.bridge.state.suspended=false;xe.dsiRuntimePower.failed=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  assert(xe.setDSIBrightness(&fb,0x100000001ULL)==kIOReturnBadArgument && !depth);
+ xe.dsiRuntimePower.failed=false;awake=true;xe.dsiRuntimePower.sleeping=false;xe.dsiStopAttempted=false;xe.dsiBacklight.profTransport=1;
+ xe.dsiBacklight.dcsOutcome=0xFF;xe.dsiBacklight.panelOutcome=0x3FFF;
+ auto dcs0=xe.dcsSent;
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0+1);
+ xe.dsiG75FlipSeq=1800;dcs0=xe.dcsSent;
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
+ assert(xe.dsiBacklight.requested==16384);
  puts("PASS actual DSI brightness adapter: active PWM, native readback, deferred value without MMIO, retired/suspended/failed rejection");
 }
 '''.replace('BODY',body)
