@@ -62,7 +62,7 @@ struct OSArray:OSObject {
 struct IOService:OSObject {
  alignas(8) uint8_t storage[0x4c00]{};std::map<std::string,OSObject*> properties;
  bool setProperty(const char *k,OSObject *p){if(!publishOK)return false;p->retain();removeProperty(k);properties[k]=p;return true;}
- void setProperty(const char *,bool){}
+ bool setProperty(const char *,bool){return true;}
  bool setProperty(const char *k,const void *p,unsigned n){auto d=OSData::withBytes(p,n);bool ok=setProperty(k,d);d->release();return ok;}
  OSObject *getProperty(const char *k){auto i=properties.find(k);return i==properties.end()?nullptr:i->second;}
  void removeProperty(const char *k){auto i=properties.find(k);if(i!=properties.end()){i->second->release();properties.erase(i);}}
