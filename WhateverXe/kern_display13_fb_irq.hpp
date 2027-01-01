@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage110 flip software-completion (101 depth accounting,
+    // Stage111 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage110 presentation evidence (106 sampling retained).
+    // Stage111 presentation evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,18 +126,20 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage110 dual-link sync: 109 DSS DL depth halving
-    // (writes=1, flicker unchanged) removed, collect() stays
-    // 101 behaviour with no FRMCTL writes. Single variable
-    // vs 101 is in the flip guard (lifecycle): A-port periodic
-    // bit29 asserted as 91, C-port bit29 no longer asserted
-    // (cleared if set), restoring firmware DSI0-only periodic
-    // shape; slave locksteps via PORT_SYNC_MODE_ENABLE.
-    // Counters below are written by the guard, published
-    // flush-only in WEX110SyncReceipt [21..25];
-    // syncSpare stays 0.
-    uint64_t syncCClears {},syncCAlreadyOff {},
-        syncSpare {};
+    // Stage111 CABC off: 110 C-port periodic removal
+    // (syncCAlreadyOff=1350, postC bit29=0, flicker
+    // unchanged) removed, flip guard back to 101 dual-port
+    // bit29 assert, collect() stays 101 with no FRMCTL
+    // writes. Single variable vs 101 is panel CABC: VBT
+    // config0 cabc=1, dl_dcs_cabc port A only, INIT never
+    // writes 0x55, so DDIC content-adaptive brightness may
+    // run at OTP default and modulate large uniform white.
+    // sendDSICabcOff (lifecycle, bklt context) writes
+    // fe00 + 55 00 on port A until outcome 0xF; counters
+    // below mirror it, flush-only in WEX111CabcReceipt
+    // [21..23]; cabcErrorCredits=errorA|creditsA<<32.
+    uint64_t cabcAttempts {},cabcOutcome {},
+        cabcErrorCredits {};
     uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
         syncFrmctlPostA {},syncFrmctlPostC {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
@@ -711,7 +713,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage110: 106 latch gate removed (holdLatch
+                // Stage111: 106 latch gate removed (holdLatch
                 // stayed 0 over two boots; SURF always already
                 // latched at synthesis). Back to 101 immediate
                 // synthesis; surf/live kept for classification.

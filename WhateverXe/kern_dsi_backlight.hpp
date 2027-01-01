@@ -39,6 +39,11 @@ struct Backlight {
     // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
     // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
+    // Stage111 CABC off (DCS 55 00, port A only per VBT
+    // dl_dcs_cabc=0): outcome bits 1 precheckA 2 feA
+    // 4 cabcA 8 drainA; 0xF = full send, stops retrying.
+    uint32_t cabcAttempts {},cabcOutcome {},cabcErrorA {};
+    uint32_t cabcCreditsA {},cabcLpA {};
     // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
     uint32_t btaAttempts {},btaOutcome {};
