@@ -127,7 +127,7 @@ struct State {
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
     // Stage115 bklt async mirrors, flush-only in
-    // WEX115BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // WEX116BkltReceipt [21]=bkltState [22]=bkltOutcome
     // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
     uint64_t bkltState {},bkltOutcome {},bkltLevel {},
         bkltExtra {},bkltCredits {};

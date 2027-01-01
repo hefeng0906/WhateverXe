@@ -9944,7 +9944,32 @@ uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t 
     G64EntryGuard g64Entry(callbackXE,3);
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
-    const auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
+    auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
+    // Stage116 menu contract merged into this pre-existing
+    // frontend wrap (115 second route to same symbol broke
+    // display13 chain -> 15M). Donor bklt failure on DSI
+    // target: synthesize success with requested; donor
+    // success passes through. Record calls/donorOk/synth.
+    if(attribute==0x626B6C74 && connection==0 && value &&
+       callbackXE->adlnOutputWiring.dsi && fb &&
+       fb->getMetaClass()->getClassSize()>=0x4B90) {
+        DSIModeScope scope(fb);
+        if(scope.lock && dsiLifecycleTarget(fb,
+            Display13FBMemory::singlePath<OSObject *>(fb))) {
+            auto &st=display13FBIRQ.state;
+            __atomic_add_fetch(&st.getBkltCalls,1,__ATOMIC_RELAXED);
+            __atomic_store_n(&st.getBkltLast,
+                uint64_t(result)|(uint64_t(uint32_t(*value))<<32),
+                __ATOMIC_RELAXED);
+            if(result==kIOReturnSuccess)
+                __atomic_add_fetch(&st.getBkltDonorOk,1,__ATOMIC_RELAXED);
+            else {
+                *value=callbackXE->dsiBacklight.requested;
+                __atomic_add_fetch(&st.getBkltSynth,1,__ATOMIC_RELAXED);
+                result=kIOReturnSuccess;
+            }
+        }
+    }
     r[5]=result;r[6]=!result && value ? *value : 0;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Last",r);
     if(attribute=='cena' || attribute=='enab' || attribute=='flgs') {
         char key[64];snprintf(key,sizeof(key),"N97FBAttr%u_%08x",static_cast<uint32_t>(r[2]),attribute);
