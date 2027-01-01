@@ -1250,6 +1250,7 @@ void XE::sendDSIPanelReassert() {
     // 53 20 -> 35 00 -> 44 04c4 -> 11 sleep-out -> 150ms ->
     // 29. If the panel fell into sleep during takeover a lone
     // 29 is ignored. Same precheck zero-write morphology.
+    const uint8_t ctrl[]={0x53,0x20};
     const uint8_t tear[]={0x35,0x00};
     const uint8_t scan[]={0x44,0x04,0xC4};
     const uint8_t wake[]={0x11};
