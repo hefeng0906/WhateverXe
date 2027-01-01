@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage108 flip software-completion (101 depth accounting,
+    // Stage109 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage108 TE phase-lock evidence (106 sampling retained).
+    // Stage109 presentation evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,26 +126,23 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage108 TE phase lock, ungated: on each pipe0 vblank
-    // (TE edge proxy) from the first vblank, issue dual-port
-    // DSI FRAME_UPDATE_REQUEST (FRMCTL bit31)
-    // back-to-back A then C, preserving periodic bit29, so
-    // both links request the TE-gated transfer at the same
-    // phase instead of drifting on independent periodic
-    // timers. Non-blocking IRQ-context RMW only; no flip-path
-    // wait (92 closed), no bit0 gate (93: FRAME_IN_PROGRESS
-    // constant 1 under periodic). Shape guard per port:
-    // (x&0x5FFFFFFE)==0 and bit29 set, else zero writes; the
-    // guard alone covers the boot window (bit29 not yet
-    // asserted -> zero writes, counted skippedShape). 107's
-    // vblanks>=1800 start gate never opened in its only boot
-    // (vblanks=1775 at final readout, fired=0), so 108 drops
-    // the count gate entirely; teKickSkippedBoot is retained
-    // for receipt layout compatibility and stays 0.
-    uint64_t teKickFired {},teKickSkippedShape {},
-        teKickSkippedBoot {};
-    uint32_t teFrmctlPreA {},teFrmctlPreC {},
-        teFrmctlPostA {},teFrmctlPostC {};
+    // Stage109 DSC timing: 108's per-vblank dual-port FRMCTL
+    // bit31 TE lock fired 844 times with flicker unchanged
+    // (TE request timing falsified), so collect() is back to
+    // 101 behaviour with no FRMCTL writes. Single variable
+    // vs 101 is in the flip guard (lifecycle): one-time,
+    // exact-shape-guarded halving of the pipe DSS DL buffer
+    // depth (DSS_CTL1/2 0x78000/0x78004 depth field
+    // 1280 -> 640), shifting splitter->VDSC slice delivery
+    // latency/phase against TE/GRAM scan. No PPS write
+    // (79/80: pipe PPS consistent, DSCA/C zero by design),
+    // periodic bit29 untouched (90B closed). Counters below
+    // are written by the guard, published flush-only in
+    // WEX109DscReceipt [21..25]; dscDepthSpare stays 0.
+    uint64_t dscDepthWrites {},dscDepthSkippedShape {},
+        dscDepthSpare {};
+    uint32_t dscCtlPre1 {},dscCtlPre2 {},
+        dscCtlPost1 {},dscCtlPost2 {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
@@ -698,22 +695,6 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 s.lastVblankUs[p]=nowUs;
             }
         }
-        if(p==0 && (raw&1)) { // Stage108 TE phase lock, ungated.
-            const uint32_t fa=io.read(0x6B034),
-                fc=io.read(0x6B834);
-            if(fa==UINT32_MAX || fc==UINT32_MAX ||
-               (fa&0x5FFFFFFEU) || (fc&0x5FFFFFFEU) ||
-               !(fa&0x20000000U) || !(fc&0x20000000U))
-                ++s.teKickSkippedShape;
-            else {
-                io.write(0x6B034,(fa&~1U)|0x80000000U);
-                io.write(0x6B834,(fc&~1U)|0x80000000U);
-                s.teFrmctlPreA=fa;s.teFrmctlPreC=fc;
-                s.teFrmctlPostA=io.read(0x6B034);
-                s.teFrmctlPostC=io.read(0x6B834);
-                ++s.teKickFired;
-            }
-        }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
         if(p==0) { // Stage101 depth-drain, cadence ~30/s.
             const uint64_t depth=__atomic_load_n(&s.pendingDepth,
@@ -733,7 +714,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage108: 106 latch gate removed (holdLatch
+                // Stage109: 106 latch gate removed (holdLatch
                 // stayed 0 over two boots; SURF always already
                 // latched at synthesis). Back to 101 immediate
                 // synthesis; surf/live kept for classification.

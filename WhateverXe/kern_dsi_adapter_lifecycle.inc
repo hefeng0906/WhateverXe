@@ -270,12 +270,14 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
     struct IO:Display13FBBootIO {
         IO(IOMemoryMap *m):Display13FBBootIO{m}{}
         void write(uint32_t reg,uint32_t value) {
-            if(reg==0x6B034 || reg==0x6B834)
+            if(reg==0x6B034 || reg==0x6B834 ||
+               reg==0x78000 || reg==0x78004)
                 *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
         }
     } io{display13FBPower.map};
     if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403 ||
-       !io.readable(0x6B034) || !io.readable(0x6B834))return;
+       !io.readable(0x6B034) || !io.readable(0x6B834) ||
+       !io.readable(0x78000) || !io.readable(0x78004))return;
     const uint32_t preA=io.read(0x6B034),preC=io.read(0x6B834);
     uint32_t postA=preA,postC=preC;
     uint64_t *h=dsiG99Hs;
@@ -306,6 +308,49 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
                 __atomic_store_n(&dsiG75Plane[62],
                     uint64_t(preC)|(uint64_t(postC)<<32),
                     __ATOMIC_RELAXED);
+        }
+    }
+    // Stage109 DSC timing single variable: one-time halving
+    // of pipe DSS DL buffer depth 1280 -> 640 in both
+    // DSS_CTL1 (0x78000, splitter) and DSS_CTL2 (0x78004,
+    // VDSC0/1), shifting splitter->VDSC slice delivery
+    // latency/phase vs TE/GRAM scan. Exact-shape guard:
+    // only the 79/80-measured GOP values 0x80000500 /
+    // 0x80008500 (enable bits + depth 0x500) are written,
+    // depth field only, enable bits preserved; any other
+    // shape is zero writes counted skippedShape. Attempted
+    // only while flipSeq<1800 (boot window, same as bit29
+    // guard) and latched by dscDepthWrites, so steady state
+    // is read-only. No PPS write, bit29 untouched.
+    {
+        auto &st109=display13FBIRQ.state;
+        if(seq<1800 && !__atomic_load_n(
+                &st109.dscDepthWrites,__ATOMIC_RELAXED)) {
+            const uint32_t ctl1=io.read(0x78000),
+                ctl2=io.read(0x78004);
+            if(ctl1==0x80000500U && ctl2==0x80008500U) {
+                io.write(0x78000,0x80000280U);
+                io.write(0x78004,0x80008280U);
+                __atomic_store_n(&st109.dscCtlPre1,ctl1,
+                    __ATOMIC_RELAXED);
+                __atomic_store_n(&st109.dscCtlPre2,ctl2,
+                    __ATOMIC_RELAXED);
+                __atomic_store_n(&st109.dscCtlPost1,
+                    io.read(0x78000),__ATOMIC_RELAXED);
+                __atomic_store_n(&st109.dscCtlPost2,
+                    io.read(0x78004),__ATOMIC_RELAXED);
+                __atomic_add_fetch(&st109.dscDepthWrites,1,
+                    __ATOMIC_RELAXED);
+                wrote=true;
+            } else {
+                __atomic_add_fetch(
+                    &st109.dscDepthSkippedShape,1,
+                    __ATOMIC_RELAXED);
+                __atomic_store_n(&st109.dscCtlPre1,ctl1,
+                    __ATOMIC_RELAXED);
+                __atomic_store_n(&st109.dscCtlPre2,ctl2,
+                    __ATOMIC_RELAXED);
+            }
         }
     }
     if(wrote) {
@@ -629,24 +674,23 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage108 TE phase lock: base 101 colour path restored
+// Stage109 DSC timing: base 101 colour path restored
 // (105 proved white clamped to ~64 still flickers, so the CSC
 // clamp is removed; gamma+CSC enable bits31:30 cleared per
 // flip exactly as 86-102B, coefficients never programmed,
 // zero-coefficient CSC never enabled). 106 latch gate removed
-// (null over two boots). Single variable vs 101 is in
-// collect(): on each pipe0 vblank, ungated (107's
-// vblanks>=1800 start gate never opened, fired=0), dual-
-// port FRAME_UPDATE_REQUEST (FRMCTL bit31) issued back-to-
-// back A then C at the TE edge, periodic bit29 preserved,
-// shape-guarded, non-blocking. No flip-path wait (92), no
-// bit0 gate (93: FRAME_IN_PROGRESS constant under periodic).
+// (null over two boots); 108 per-vblank FRMCTL bit31 TE lock
+// removed (fired=844, flicker unchanged, TE request timing
+// falsified). Single variable vs 101 is in the flip guard:
+// one-time exact-shape-guarded DSS DL buffer depth halving
+// 1280 -> 640 (see dsiG76FrmctlGuard). No PPS write, no
+// flip-path wait (92), no bit0 gate (93).
 // This function only samples presentation state per flip
 // (read-only): submits, overwrite-live proxy (flip submitted
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX108TeReceipt.
+// irq State, published flush-only as WEX109DscReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -668,7 +712,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=108.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=109.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -727,7 +771,7 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     __atomic_store_n(&r[13],state,__ATOMIC_RELAXED);
     const uint32_t coeff=io.read(0x49010),offset=io.read(0x49050);
     const uint32_t surf=io.read(0x7019C),live=io.read(0x701AC);
-    // Stage108 presentation sampling (read-only, per flip).
+    // Stage109 presentation sampling (read-only, per flip).
     {
         auto &st=display13FBIRQ.state;
         const uint64_t submits=__atomic_add_fetch(
@@ -810,12 +854,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st108=display13FBIRQ.state;
+     auto &st109=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st108.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st109.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st108.maxFlipExecUs,&maxUs,execUs,false,
+         &st109.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -1173,7 +1217,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX108BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX109BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
