@@ -82,7 +82,20 @@ static const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode) {
 }
 // The DSI adapter now accepts actual OS quarter-turn timings and allocates
 // their scaled GPU source. Expose that support when CoreDisplay builds modes.
+// Stage118 identity line: DSI port has no eDP connector type, so
+// IOGraphics/corebrightness may treat the panel as external and
+// grey the brightness slider (116 get bklt donor-ok x6, slider
+// dead; 117 PNLF _UID slider still dead). Advertise built-in
+// identity on the framebuffer at online time. Counters flush-only
+// in WEX118BkltReceipt [50]=identitySets|identityPresent<<32
+// (present = property already existed before our set).
+static uint64_t dsiIdentitySets {},dsiIdentityPresent {};
 static void dsiAdvertisePresentation(IOService *fb) {
+    if(fb->getProperty("IODisplayIsBuiltIn")) {
+        __atomic_add_fetch(&dsiIdentityPresent,1,__ATOMIC_RELAXED);
+    } else if(fb->setProperty("IODisplayIsBuiltIn",true)) {
+        __atomic_add_fetch(&dsiIdentitySets,1,__ATOMIC_RELAXED);
+    }
     auto data=OSDynamicCast(OSData,fb->getProperty("IOFBScalerInfo"));
     if(!data || data->getLength()!=48)return;
     uint32_t scaler[12];memcpy(scaler,data->getBytesNoCopy(),sizeof(scaler));

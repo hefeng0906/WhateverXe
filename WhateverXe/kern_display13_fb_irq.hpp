@@ -127,7 +127,7 @@ struct State {
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
     // Stage115 bklt async mirrors, flush-only in
-    // WEX117BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // WEX118BkltReceipt [21]=bkltState [22]=bkltOutcome
     // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
     uint64_t bkltState {},bkltOutcome {},bkltLevel {},
         bkltExtra {},bkltCredits {};
@@ -135,11 +135,11 @@ struct State {
     // synthesized, last donor result|value<<32.
     uint64_t getBkltCalls {},getBkltDonorOk {},
         getBkltSynth {},getBkltLast {};
-    // Stage117 qualification census: last-8 get/set
+    // Stage118 qualification census: last-8 get/set
     // attribute ring, packed attr|resultLow8<<32|
     // conn<<40|valueLow16<<44 (conn 15 = setAttribute
     // non-connection). Atomics only, flush-only publish
-    // in WEX117BkltReceipt [32..49].
+    // in WEX118BkltReceipt [32..49].
     uint64_t attrGetSeq {},attrGetRing[8] {},
         attrSetSeq {},attrSetRing[8] {};
     uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
