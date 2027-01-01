@@ -15,6 +15,9 @@ struct IO {
         r[Master]=r[GfxMaster]=0;r[DDIControl]=0x3300;r[0x64100]=r[0x64000]=0;
         r[TCControl]=r[NorthControl]=0;
         r[0xC4004]=~0U;r[0xC4008]=r[0xC400C]=0;
+        // Stage108 ungated TE lock reads dual-port FRMCTL on every
+        // pipe0 vblank; seed periodic bit29 + FRAME_IN_PROGRESS bit0.
+        r[0x6B034]=r[0x6B834]=0x20000001;
         for(unsigned p=0;p<3;++p) {
             r[0x70008+p*0x1000]=p ? 0 : 0xC0000000;
             r[PipeIIR(p)]=r[PipeIIR(p)+4]=0;r[PipeIIR(p)-4]=~0U;
@@ -624,5 +627,19 @@ int main() {
      auto e=collect(io,s,2000000);
      assert(e.pipe==1 && !s.dsbCompletions[0]);
      assert(io.r[PipeIIR(0)]==(1U<<13));}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Stage108 ungated TE lock: pipe0 vblank fires dual-port
+     // FRMCTL bit31 preserving periodic bit29, from the first vblank.
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,2000000).pipe==1);
+     assert(s.teKickFired==1 && !s.teKickSkippedShape &&
+            !s.teKickSkippedBoot);
+     assert(io.r[0x6B034]==0xA0000000U && io.r[0x6B834]==0xA0000000U);
+     // Shape guard: bit29 not yet asserted -> zero FRMCTL writes.
+     io.r[0x6B034]=0;io.r[0x6B834]=0x20000001;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,2016667).pipe==1);
+     assert(s.teKickFired==1 && s.teKickSkippedShape==1);
+     assert(!io.r[0x6B034] && io.r[0x6B834]==0x20000001);}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }
