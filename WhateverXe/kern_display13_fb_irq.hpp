@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage109 flip software-completion (101 depth accounting,
+    // Stage110 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage109 presentation evidence (106 sampling retained).
+    // Stage110 presentation evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,23 +126,20 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage109 DSC timing: 108's per-vblank dual-port FRMCTL
-    // bit31 TE lock fired 844 times with flicker unchanged
-    // (TE request timing falsified), so collect() is back to
+    // Stage110 dual-link sync: 109 DSS DL depth halving
+    // (writes=1, flicker unchanged) removed, collect() stays
     // 101 behaviour with no FRMCTL writes. Single variable
-    // vs 101 is in the flip guard (lifecycle): one-time,
-    // exact-shape-guarded halving of the pipe DSS DL buffer
-    // depth (DSS_CTL1/2 0x78000/0x78004 depth field
-    // 1280 -> 640), shifting splitter->VDSC slice delivery
-    // latency/phase against TE/GRAM scan. No PPS write
-    // (79/80: pipe PPS consistent, DSCA/C zero by design),
-    // periodic bit29 untouched (90B closed). Counters below
-    // are written by the guard, published flush-only in
-    // WEX109DscReceipt [21..25]; dscDepthSpare stays 0.
-    uint64_t dscDepthWrites {},dscDepthSkippedShape {},
-        dscDepthSpare {};
-    uint32_t dscCtlPre1 {},dscCtlPre2 {},
-        dscCtlPost1 {},dscCtlPost2 {};
+    // vs 101 is in the flip guard (lifecycle): A-port periodic
+    // bit29 asserted as 91, C-port bit29 no longer asserted
+    // (cleared if set), restoring firmware DSI0-only periodic
+    // shape; slave locksteps via PORT_SYNC_MODE_ENABLE.
+    // Counters below are written by the guard, published
+    // flush-only in WEX110SyncReceipt [21..25];
+    // syncSpare stays 0.
+    uint64_t syncCClears {},syncCAlreadyOff {},
+        syncSpare {};
+    uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
+        syncFrmctlPostA {},syncFrmctlPostC {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
@@ -714,7 +711,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage109: 106 latch gate removed (holdLatch
+                // Stage110: 106 latch gate removed (holdLatch
                 // stayed 0 over two boots; SURF always already
                 // latched at synthesis). Back to 101 immediate
                 // synthesis; surf/live kept for classification.
