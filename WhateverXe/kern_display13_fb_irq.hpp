@@ -127,7 +127,7 @@ struct State {
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
     // Stage115 bklt async mirrors, flush-only in
-    // WEX116BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // WEX117BkltReceipt [21]=bkltState [22]=bkltOutcome
     // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
     uint64_t bkltState {},bkltOutcome {},bkltLevel {},
         bkltExtra {},bkltCredits {};
@@ -135,10 +135,35 @@ struct State {
     // synthesized, last donor result|value<<32.
     uint64_t getBkltCalls {},getBkltDonorOk {},
         getBkltSynth {},getBkltLast {};
+    // Stage117 qualification census: last-8 get/set
+    // attribute ring, packed attr|resultLow8<<32|
+    // conn<<40|valueLow16<<44 (conn 15 = setAttribute
+    // non-connection). Atomics only, flush-only publish
+    // in WEX117BkltReceipt [32..49].
+    uint64_t attrGetSeq {},attrGetRing[8] {},
+        attrSetSeq {},attrSetRing[8] {};
     uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
         syncFrmctlPostA {},syncFrmctlPostC {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
+inline void recordAttrCensus(State &s,bool isSet,int connection,
+    uint32_t attribute,uint32_t result,uint64_t value) {
+    const uint64_t packed=uint64_t(attribute)|
+        (uint64_t(result&0xFF)<<32)|
+        (uint64_t(uint32_t(connection)&0xF)<<40)|
+        ((value&0xFFFF)<<44);
+    if(isSet) {
+        const auto seq=__atomic_add_fetch(&s.attrSetSeq,1,
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&s.attrSetRing[(seq-1)%8],packed,
+            __ATOMIC_RELAXED);
+    } else {
+        const auto seq=__atomic_add_fetch(&s.attrGetSeq,1,
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&s.attrGetRing[(seq-1)%8],packed,
+            __ATOMIC_RELAXED);
+    }
+}
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
     uint32_t bits=PipeOwned&~4U;
     if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~StormBits;

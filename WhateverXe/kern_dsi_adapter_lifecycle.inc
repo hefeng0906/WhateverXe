@@ -323,11 +323,11 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
         uint64_t(preA)|(uint64_t(preC)<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&h[28],
         uint64_t(postA)|(uint64_t(postC)<<32),__ATOMIC_RELAXED);
-    auto &st116=display13FBIRQ.state;
-    __atomic_store_n(&st116.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st116.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
-    __atomic_store_n(&st116.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st116.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
+    auto &st117=display13FBIRQ.state;
+    __atomic_store_n(&st117.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st117.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
+    __atomic_store_n(&st117.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st117.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
 }
 
 // Stage79 record-only true-PPS audit (zero writes). Stage78
@@ -647,7 +647,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX116BkltReceipt.
+// irq State, published flush-only as WEX117BkltReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -669,7 +669,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=116.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=117.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -811,12 +811,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st116=display13FBIRQ.state;
+     auto &st117=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st116.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st117.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st116.maxFlipExecUs,&maxUs,execUs,false,
+         &st117.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -946,6 +946,10 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
     }();
     recordDSIClient(fb,7,attribute,result);
     recordDSIAttribute(fb,7,attribute,value,result);
+    // Stage117 census: setAttribute, conn marker 15.
+    if(callbackXE->adlnOutputWiring.dsi)
+        Display13FBIRQ::recordAttrCensus(display13FBIRQ.state,
+            true,15,attribute,result,value);
     if(attribute==0x626B7376)recordDSIBrightness(fb,7,value,result);
     callbackXE->dsiG64SetAttrRecord(0,attribute,value,result);
     return result;
@@ -1106,7 +1110,7 @@ void XE::sendDSIDCSBrightness() {
 // reassert/BTA ordering preserved). Precheck-empty
 // zero-write as stage74; drain proves FIFO empty, not
 // acceptance (113 proved acceptance). Receipt mirrors
-// flush-only in WEX116BkltReceipt [21..23,26,27].
+// flush-only in WEX117BkltReceipt [21..23,26,27].
 __attribute__((noinline)) uint32_t XE::sendDSIBkltLevel(
         uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
@@ -1277,7 +1281,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX116BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX117BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -1469,6 +1473,10 @@ uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint
     }();
     recordDSIClient(fb,8,attribute,result);
     recordDSIAttribute(fb,8,attribute,value,result);
+    // Stage117 census: setAttributeForConnection.
+    if(callbackXE->adlnOutputWiring.dsi)
+        Display13FBIRQ::recordAttrCensus(display13FBIRQ.state,
+            true,connection,attribute,result,value);
     if(attribute==0x626B6C74)recordDSIBrightness(fb,8,value,result);
     return result;
 }

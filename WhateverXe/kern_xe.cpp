@@ -9945,6 +9945,12 @@ uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t 
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
     auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
+    // Stage117 qualification census (read-only): every get
+    // attribute/connection/donor-result/value, last 8.
+    if(callbackXE->adlnOutputWiring.dsi)
+        Display13FBIRQ::recordAttrCensus(display13FBIRQ.state,
+            false,connection,attribute,result,
+            !result && value ? *value : 0);
     // Stage116 menu contract merged into this pre-existing
     // frontend wrap (115 second route to same symbol broke
     // display13 chain -> 15M). Donor bklt failure on DSI
