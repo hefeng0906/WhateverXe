@@ -248,11 +248,11 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage113: base 101 restored (110 C-port periodic removal
+// Stage114: base 101 restored (110 C-port periodic removal
 // falsified: syncCAlreadyOff=1350, postC bit29=0, flicker
 // unchanged, dual-link sync closed). Guard asserts periodic
 // bit29 on both ports as 91/101. Single variable vs 101 is
-// DCS probe (sendDSIProbeStep below), not in this guard.
+// bklt async send (sendDSIBkltLevel below), not in this guard.
 // Shape guard (x&0x5FFFFFFE)==0 per port, flipSeq<1800 boot
 // window, steady state read-only. No manual bit31, no cursor
 // kick, no PPS/depth write.
@@ -262,9 +262,9 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
 // [24]=writesC|shapeFails<<32, [25]=firstPreA|firstPreC<<32,
 // [26]=firstPostA|firstPostC<<32, [27]=latestPreA|latestPreC<<32,
 // [28]=latestPostA|latestPostC<<32, [29]=readOnlyChecks.
-// ProbeReceipt [24]=latestPreA|preC<<32
+// BkltReceipt [24]=latestPreA|preC<<32
 // [25]=latestPostA|postC<<32 (irq State, flush-only);
-// [21..23] are probe counters (dsiProbeTick).
+// [21..23] are bklt counters (dsiBkltTick).
 // IRQ/flipSeq words [13..22][30][31] filled at flush (boot.inc).
 __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
     struct IO:Display13FBBootIO {
@@ -323,11 +323,11 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
         uint64_t(preA)|(uint64_t(preC)<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&h[28],
         uint64_t(postA)|(uint64_t(postC)<<32),__ATOMIC_RELAXED);
-    auto &st113=display13FBIRQ.state;
-    __atomic_store_n(&st113.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st113.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
-    __atomic_store_n(&st113.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st113.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
+    auto &st114=display13FBIRQ.state;
+    __atomic_store_n(&st114.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st114.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
+    __atomic_store_n(&st114.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st114.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
 }
 
 // Stage79 record-only true-PPS audit (zero writes). Stage78
@@ -634,20 +634,20 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage113: base 101 colour path (105 white clamped to ~64
+// Stage114: base 101 colour path (105 white clamped to ~64
 // still flickers, CSC clamp removed; gamma+CSC enable
 // bits31:30 cleared per flip exactly as 86-102B, coefficients
 // never programmed, zero-coefficient CSC never enabled).
 // 106 latch gate, 108 TE bit31 lock, 109 DSS DL depth and
 // 110 C-port periodic removal all falsified and removed.
-// Single variable vs 101 is panel CABC off in bklt context
-// (dsiProbeTick); this function is unchanged sampling.
+// Single variable vs 101 is bklt async formalization
+// (dsiBkltTick); this function is unchanged sampling.
 // This function only samples presentation state per flip
 // (read-only): submits, overwrite-live proxy (flip submitted
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX113ProbeReceipt.
+// irq State, published flush-only as WEX114BkltReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -669,7 +669,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=113.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=114.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -811,12 +811,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st113=display13FBIRQ.state;
+     auto &st114=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st113.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st114.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st113.maxFlipExecUs,&maxUs,execUs,false,
+         &st114.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -1093,27 +1093,22 @@ void XE::sendDSIDCSBrightness() {
     portA.credits(b.dcsCreditsA);portC.credits(b.dcsCreditsC);
 }
 
-// Stage113: DCS acceptance two-phase latch verdict (Feng
-// 2027-01-01). 112 six-step probe: Feng reported brightness
-// alternating bright/dark in step rhythm, first positive
-// DCS-acceptance sign since stage74, but step unisolated and
-// phase uncorrelated. 113 = S1 morphology only (dual-port
-// LP fe+51, same shape as bklt path), long latch alternating
-// 0x0FFF 30s / 0x02AA 30s, two rounds, then restore 0x0555.
-// Muse polls WEX113ProbeReceipt phase and asks Feng
-// bright/dark per phase; 4/4 match = acceptance settled and
-// S1 morphology usable, 0/4 = 112 was flicker perception,
-// DCS-not-accepted restored. Dark phase also rechecks
-// pure-white flicker. Publisher thread_call (1s, thread
-// context, flip untouched), start pub>=150 wall-clock so
-// desktop settles (104/107 count-gate lesson). Gate: boot
-// DCS/panel sends complete (0xFF/0x3FFF) else wait.
-// probeState step=1..4 phase index, phase byte 0 bright
-// 1 dark, step5=done/restore. Outcomes 8 bits/phase.
-// Precheck-empty zero-write as stage74; caller holds c.lock;
-// drain proves FIFO empty, not acceptance. Base 101 else.
-__attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
-        unsigned step,uint16_t level) {
+// Stage114: brightness formalization. 113 settled DCS
+// acceptance: S1 morphology only (dual-port LP fe+51,
+// same shape as bklt path), 0x0FFF/0x02AA long latch,
+// Feng reported bright/dark change over a full round.
+// Probe removed; runtime bklt requests (setDSIBrightness,
+// after boot DCS 0xFF + panel 0x3FFF complete) queue
+// coalesced-to-latest and publisher thread (1s, thread
+// context, flip untouched) sends S1 async under c.lock.
+// 94 Dry-Run swallow retired: menu slider now drives
+// panel. Boot-window bklt stays synchronous (INIT tail
+// reassert/BTA ordering preserved). Precheck-empty
+// zero-write as stage74; drain proves FIFO empty, not
+// acceptance (113 proved acceptance). Receipt mirrors
+// flush-only in WEX114BkltReceipt [21..23,26,27].
+__attribute__((noinline)) uint32_t XE::sendDSIBkltLevel(
+        uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
     struct IO:Display13FBBootIO {
         IO(IOMemoryMap *m):Display13FBBootIO{m}{}
@@ -1131,8 +1126,6 @@ __attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
         void delayUs(unsigned us){IODelay(us);}
     } io{c.map};
     XELP::DSI::CommandPort<IO> portA{io,0},portC{io,0x800};
-    (void)step;const bool useA=true,useC=true;
-    const bool lp=true;
     uint32_t creditsA=0,creditsC=0,lpA=0,lpC=0;
     const bool emptyA=io.ready() && portA.credits(creditsA) &&
         portA.read(0x6B0D8,lpA) && (creditsA&0x1FFF)==0x1040 &&
@@ -1140,67 +1133,65 @@ __attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
     const bool emptyC=io.ready() && portC.credits(creditsC) &&
         portC.read(0x6B8D8,lpC) && (creditsC&0x1FFF)==0x1040 &&
         !(lpC&((1U<<17)|(1U<<16)|1U));
-    b.probeCredits=uint64_t(creditsA)|(uint64_t(creditsC)<<32);
+    b.bkltCredits=uint64_t(creditsA)|(uint64_t(creditsC)<<32);
     uint32_t outcome=0;
     if(emptyA)outcome|=1;if(emptyC)outcome|=2;
-    if((useA && !emptyA) || (useC && !emptyC))return outcome;
+    if(!emptyA || !emptyC)return outcome;
     XELP::DSI::Host hostA{true},hostC{true};
     const unsigned budget=50000;
     const uint8_t page[]={0xFE,0x00};
     const uint8_t bright[]={0x51,uint8_t(level>>8),
         uint8_t(level)};
-    if(useA && hostA.send(portA,0x15,{page,sizeof(page)},
-            budget,lp))outcome|=4;
-    if(useC && hostC.send(portC,0x15,{page,sizeof(page)},
-            budget,lp))outcome|=8;
-    if(useA && hostA.send(portA,0x39,{bright,sizeof(bright)},
-            budget,lp))outcome|=16;
-    if(useC && hostC.send(portC,0x39,{bright,sizeof(bright)},
-            budget,lp))outcome|=32;
-    if(useA && hostA.drain(portA,budget,lp))outcome|=64;
-    if(useC && hostC.drain(portC,budget,lp))outcome|=128;
+    if(hostA.send(portA,0x15,{page,sizeof(page)},
+            budget,true))outcome|=4;
+    if(hostC.send(portC,0x15,{page,sizeof(page)},
+            budget,true))outcome|=8;
+    if(hostA.send(portA,0x39,{bright,sizeof(bright)},
+            budget,true))outcome|=16;
+    if(hostC.send(portC,0x39,{bright,sizeof(bright)},
+            budget,true))outcome|=32;
+    if(hostA.drain(portA,budget,true))outcome|=64;
+    if(hostC.drain(portC,budget,true))outcome|=128;
     return outcome;
 }
-void XE::dsiProbeTick(uint64_t pub) {
+void XE::dsiBkltTick(uint64_t pub) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
-    if(!c.lock || b.probeLastKey==0xFF)return;
-    if(b.profTransport!=1 || b.dcsOutcome!=0xFF ||
-       b.panelOutcome!=0x3FFF)return;
-    if(!b.probeStartPub) {
-        if(pub<150)return;
-        b.probeStartPub=uint32_t(pub);
+    (void)pub;
+    if(!c.lock)return;
+    IOLockLock(c.lock);
+    if(b.bkltPending && b.profTransport==1 &&
+       b.dcsOutcome==0xFF && b.panelOutcome==0x3FFF) {
+        const uint32_t seq=b.bkltSeq;
+        const uint32_t req=b.requested;
+        const uint16_t level=uint16_t(
+            XELP::DSI::Backlight::dcsLevelFor(req));
+        const uint32_t outcome=sendDSIBkltLevel(level);
+        ++b.bkltSends;b.bkltLastOutcome=outcome;
+        b.bkltLevel=uint64_t(level)|(uint64_t(req)<<32);
+        if(outcome==0xFF) {
+            b.bkltSentSeq=seq;
+            if(b.bkltSeq==seq)b.bkltPending=0;
+        }
+        // Incomplete outcome keeps pending: retry next
+        // publisher tick with latest requested value.
     }
-    const uint64_t elapsed=pub-b.probeStartPub;
-    unsigned step,phase;
-    if(elapsed>=120) {step=5;phase=0;}
-    else {step=unsigned(elapsed/30)+1;
-          phase=(step-1)&1;}
-    const uint32_t key=step;
-    b.probeState=step|(uint64_t(phase)<<8)|
-        (uint64_t(b.probeStartPub)<<16)|(elapsed<<32)|
-        (pub<<48);
-    if(key!=b.probeLastKey && step<=5) {
-        b.probeLastKey=key;
-        IOLockLock(c.lock);
-        const uint32_t outcome=step==5?
-            sendDSIProbeStep(1,0x0555):
-            sendDSIProbeStep(1,phase?0x02AA:0x0FFF);
-        IOLockUnlock(c.lock);
-        if(step==5)b.probeRestore|=outcome&0xFF;
-        else b.probeOutcomes|=
-            uint64_t(outcome&0xFF)<<((step-1)*8);
-    }
-    if(step==5)b.probeLastKey=0xFF;
+    b.bkltState=uint64_t(b.bkltPending)|
+        (uint64_t(b.bkltSeq&0xFFFF)<<8)|
+        (uint64_t(b.bkltSentSeq&0xFFFF)<<24)|
+        (uint64_t(b.requested&0xFFFFFF)<<40);
+    b.bkltOutcome=uint64_t(b.bkltSends)|
+        (uint64_t(b.bkltLastOutcome)<<32);
+    IOLockUnlock(c.lock);
     auto &st=display13FBIRQ.state;
-    __atomic_store_n(&st.probeState,b.probeState,
+    __atomic_store_n(&st.bkltState,b.bkltState,
         __ATOMIC_RELAXED);
-    __atomic_store_n(&st.probeOutcomes,b.probeOutcomes,
+    __atomic_store_n(&st.bkltOutcome,b.bkltOutcome,
         __ATOMIC_RELAXED);
-    __atomic_store_n(&st.probeRestore,b.probeRestore,
+    __atomic_store_n(&st.bkltLevel,b.bkltLevel,
         __ATOMIC_RELAXED);
-    __atomic_store_n(&st.probeExtra,b.probeExtra,
+    __atomic_store_n(&st.bkltExtra,b.bkltExtra,
         __ATOMIC_RELAXED);
-    __atomic_store_n(&st.probeCredits,b.probeCredits,
+    __atomic_store_n(&st.bkltCredits,b.bkltCredits,
         __ATOMIC_RELAXED);
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
@@ -1286,7 +1277,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX113BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX114BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -1432,17 +1423,21 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
-    // Stage94 minimal dry-run (89c design on 91 base, no
-    // receipt/dirty/flush): boot done (DCS 0xFF + panel
-    // 0x3FFF) and flipSeq>=1800 -> runtime bklt software-
-    // only (requested/controller+0xE58 below); before
-    // that 91-equivalent physical send.
-    const bool dryRun=complete && !deferred &&
+    // Stage114: 94 Dry-Run retired (113 DCS acceptance
+    // settled). Boot-window bklt (DCS/panel incomplete)
+    // stays synchronous physical send + INIT reassert;
+    // runtime bklt queues coalesced latest for publisher
+    // async S1 send (dsiBkltTick), flip/menu path never
+    // waits on DCS drain.
+    const bool bkltAsync=complete && !deferred &&
         dsiBacklight.profTransport==1 &&
         dsiBacklight.dcsOutcome==0xFF &&
-        dsiBacklight.panelOutcome==0x3FFF &&
-        __atomic_load_n(&dsiG75FlipSeq,__ATOMIC_RELAXED)>=1800;
-    if(complete && !deferred && dsiBacklight.profTransport==1 && !dryRun) {
+        dsiBacklight.panelOutcome==0x3FFF;
+    if(bkltAsync) {
+        dsiBacklight.bkltPending=1;
+        ++dsiBacklight.bkltSeq;
+    } else if(complete && !deferred &&
+        dsiBacklight.profTransport==1) {
         sendDSIDCSBrightness();
         if(dsiBacklight.panelOutcome!=0x3FFF)sendDSIPanelReassert();
         if(!dsiBacklight.profBtaDisabled && dsiBacklight.btaAttempts<3 &&

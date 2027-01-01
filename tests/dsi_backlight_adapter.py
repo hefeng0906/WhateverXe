@@ -70,9 +70,12 @@ int main(){
  xe.dsiRuntimePower.failed=false;awake=true;xe.dsiRuntimePower.sleeping=false;xe.dsiStopAttempted=false;xe.dsiBacklight.profTransport=1;
  xe.dsiBacklight.dcsOutcome=0xFF;xe.dsiBacklight.panelOutcome=0x3FFF;
  auto dcs0=xe.dcsSent;
- assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0+1);
- xe.dsiG75FlipSeq=1800;dcs0=xe.dcsSent;
+ // Stage114: runtime bklt queues async (publisher S1
+ // send), no synchronous DCS, pending+seq recorded.
  assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
+ assert(xe.dsiBacklight.bkltPending==1 && xe.dsiBacklight.bkltSeq==1);
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
+ assert(xe.dsiBacklight.bkltPending==1 && xe.dsiBacklight.bkltSeq==2);
  assert(xe.dsiBacklight.requested==16384);
  puts("PASS actual DSI brightness adapter: active PWM, native readback, deferred value without MMIO, retired/suspended/failed rejection");
 }

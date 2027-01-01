@@ -39,16 +39,19 @@ struct Backlight {
     // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
     // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
-    // Stage113 DCS acceptance two-phase latch: S1 dual LP
-    // 0x0FFF 30s / 0x02AA 30s x2, restore 0x0555, from
-    // publisher thread. probeState=step|phase<<8|
-    // startPub<<16|elapsed<<32|pub<<48 (step 0 idle,
-    // 1..4 phases,5 done; phase 0 bright,1 dark).
-    // Outcomes: 8 bits/phase 1 preA 2 preC 4 feA 8 feC
-    // 16 dcsA 32 dcsC 64 drainA 128 drainC.
-    uint64_t probeState {},probeOutcomes {},probeRestore {};
-    uint64_t probeExtra {},probeCredits {};
-    uint32_t probeStartPub {},probeLastKey {};
+    // Stage114 brightness formalization: 113 settled DCS
+    // acceptance (S1 dual-port LP fe+51, long latch
+    // 0x0FFF/0x02AA, Feng saw bright/dark). Probe removed.
+    // Runtime bklt requests queue here (coalesced to latest)
+    // and publisher thread sends S1 async; 94 Dry-Run
+    // swallow retired. bkltState mirrors to BkltReceipt
+    // [21]=pending|seq<<8|sentSeq<<24|reqValue<<40
+    // [22]=sends|outcome<<32 [23]=level|lastReq<<32
+    // [26]=spare [27]=creditsA|creditsC<<32.
+    uint64_t bkltState {},bkltOutcome {},bkltLevel {};
+    uint64_t bkltExtra {},bkltCredits {};
+    uint32_t bkltPending {},bkltSeq {},bkltSentSeq {};
+    uint32_t bkltSends {},bkltLastOutcome {};
     // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
     uint32_t btaAttempts {},btaOutcome {};
