@@ -32,6 +32,348 @@ static void dsiGateSaturatingInc(uint64_t *counter) {
               __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
 }
 
+// Stage106 stack split: the G64-and-later receipt publication
+// block lives in its own noinline frame so flushDSIGateReceipt
+// stays inside the 2048-byte stack budget (CI199: 2184). Called
+// only from flushDSIGateReceipt with dsiGatePublishLock held;
+// lock ordering and publication order are unchanged.
+__attribute__((noinline)) void XE::flushDSIG64Receipts(
+        IORegistryEntry *root) {
+    // Stage68 invoke receipt (32 words): [0]=1 [1]=flipInvoke
+    // [2]=vblInvoke [3]=flipLastPipe [4]=flipLastMs
+    // [5]=vblLastPipe [6]=vblLastMs [7]=regVbl [8]=regFlip
+    // [9]=regOther [10]=regVblResult [11]=regFlipResult
+    // [12]=regLastType [13]=setStateCalls
+    // [14]=state|result<<32 [15]=setStateLastMs
+    // [16..18]=flush snapshot per FB idx0..2 packed bits
+    //   b0 vblFn0 b1 vblEn0 b2 vblFn1 b3 vblEn1 b4 flipFn0
+    //   b5 flipEn0 b6 flipFn1 b7 flipEn1 b8 pipeMap[idx]!=0
+    //   b16.. pipeMap[idx] FB index field (0x1DC) or ~0
+    // [19]=controller present|classSize<<8
+    // [20]=pipeMap present [21..23]=pipeMap FB idx per pipe
+    // [24]=hookWord (bit i = hook i installed)
+    // Stage69 expansion (192 words): [25..27]=all-8-service
+    // snapshot per FB idx (service s entry e: fn bit s*4+e*2,
+    // enabled bit s*4+e*2+1; order vbl,dci,mccs,pfit,sfit,
+    // hdci,aud,aus) [28]=regSeq [29]=setStateSeq
+    // [30]=modeSeq [31]=modeBranchLast
+    // [32..127]=register ring 24x4 [128..151]=setState
+    // ring 8x3 [152..175]=mode ring 8x3.
+    // Stage70 publish sub-branch ring in the formerly idle
+    // words: [176]=pubSeq [177]=last entry w0 copy (0 when
+    // pubSeq=0) [178..191]=7 entries x2 words (w0/w1 layout
+    // at dsiG70RecordPublish in backing.inc).
+    // Member staging under dsiGatePublishLock (held for the
+    // whole flush): a 192-word local would blow the stack
+    // budget. Zeroed each flush to keep the local's semantics
+    // (unfilled words publish as 0).
+    uint64_t *inv=dsiG69InvokeStaging;
+    memset(inv,0,sizeof(dsiG69InvokeStaging));inv[0]=2;
+    inv[1]=__atomic_load_n(&dsiG68FlipInvoke,__ATOMIC_RELAXED);
+    inv[2]=__atomic_load_n(&dsiG68VblInvoke,__ATOMIC_RELAXED);
+    inv[3]=__atomic_load_n(&dsiG68FlipLastPipe,__ATOMIC_RELAXED);
+    inv[4]=__atomic_load_n(&dsiG68FlipLastMs,__ATOMIC_RELAXED);
+    inv[5]=__atomic_load_n(&dsiG68VblLastPipe,__ATOMIC_RELAXED);
+    inv[6]=__atomic_load_n(&dsiG68VblLastMs,__ATOMIC_RELAXED);
+    inv[7]=__atomic_load_n(&dsiG68RegVbl,__ATOMIC_RELAXED);
+    inv[8]=__atomic_load_n(&dsiG68RegFlip,__ATOMIC_RELAXED);
+    inv[9]=__atomic_load_n(&dsiG68RegOther,__ATOMIC_RELAXED);
+    inv[10]=__atomic_load_n(&dsiG68RegVblResult,__ATOMIC_RELAXED);
+    inv[11]=__atomic_load_n(&dsiG68RegFlipResult,__ATOMIC_RELAXED);
+    inv[12]=__atomic_load_n(&dsiG68RegLastType,__ATOMIC_RELAXED);
+    inv[13]=__atomic_load_n(&dsiG68SetState,__ATOMIC_RELAXED);
+    inv[14]=__atomic_load_n(&dsiG68SetStateLast,__ATOMIC_RELAXED);
+    inv[15]=__atomic_load_n(&dsiG68SetStateLastMs,__ATOMIC_RELAXED);
+    inv[24]=__atomic_load_n(&dsiG68HookWord,__ATOMIC_RELAXED);
+    inv[28]=__atomic_load_n(&dsiG69RegSeq,__ATOMIC_RELAXED);
+    inv[29]=__atomic_load_n(&dsiG69SetStateSeq,__ATOMIC_RELAXED);
+    inv[30]=__atomic_load_n(&dsiG69ModeSeq,__ATOMIC_RELAXED);
+    inv[31]=__atomic_load_n(&dsiG69ModeBranch,__ATOMIC_RELAXED);
+    for(unsigned i=0;i<96;++i)
+        inv[32+i]=__atomic_load_n(&dsiG69RegHist[i],__ATOMIC_RELAXED);
+    for(unsigned i=0;i<24;++i)
+        inv[128+i]=__atomic_load_n(&dsiG69SetStateHist[i],__ATOMIC_RELAXED);
+    for(unsigned i=0;i<24;++i)
+        inv[152+i]=__atomic_load_n(&dsiG69ModeHist[i],__ATOMIC_RELAXED);
+    inv[176]=__atomic_load_n(&dsiG70PubSeq,__ATOMIC_RELAXED);
+    for(unsigned i=0;i<14;++i)
+        inv[178+i]=__atomic_load_n(&dsiG70PubHist[i],__ATOMIC_RELAXED);
+    if(inv[176])inv[177]=inv[178+((inv[176]-1)%7)*2];
+    auto *ctl68=adlnTopologyController;
+    const uint64_t ctlSize=ctl68 ?
+        ctl68->getMetaClass()->getClassSize() : 0;
+    inv[19]=(ctl68?1:0)|(ctlSize<<8);
+    IOService **pipeMap68=nullptr;
+    if(dsiPipeMap)
+        pipeMap68=*reinterpret_cast<IOService ***>(dsiPipeMap);
+    inv[20]=pipeMap68!=nullptr;
+    for(unsigned i=0;i<3;++i) {
+        uint64_t word=0xFFFFULL<<16;
+        if(pipeMap68 && pipeMap68[i]) {
+            word|=1ULL<<8;
+            const uint32_t fbIdx=
+                Display13FBMemory::field<uint32_t>(pipeMap68[i],0x1DC);
+            word=(word&0xFFFFULL)|(uint64_t(fbIdx)<<16);
+            inv[21+i]=fbIdx;
+        } else inv[21+i]=0xFFFFFFFFULL;
+        if(ctl68 && ctlSize>=0x1C20) {
+            const auto *base=reinterpret_cast<const uint8_t *>(ctl68);
+            for(unsigned e=0;e<2;++e) {
+                const uint8_t *vbl=base+0xD8+i*0x210+e*0x28;
+                const uint8_t *flip=base+0x1E0+i*0x210+e*0x28;
+                if(*reinterpret_cast<const uintptr_t *>(vbl+0x10))
+                    word|=1ULL<<(e*2);
+                if(*reinterpret_cast<const uint32_t *>(vbl+0x28))
+                    word|=1ULL<<(e*2+1);
+                if(*reinterpret_cast<const uintptr_t *>(flip+0x10))
+                    word|=1ULL<<(4+e*2);
+                if(*reinterpret_cast<const uint32_t *>(flip+0x28))
+                    word|=1ULL<<(4+e*2+1);
+            }
+        }
+        if(ctl68 && ctlSize>=0x1C20) {
+            const auto *base=reinterpret_cast<const uint8_t *>(ctl68);
+            static const uint32_t svcOff[8]={0xD8,0x130,0x188,0x1E0,0x238,0x290,0x708,0x810};
+            uint64_t svc=0;
+            for(unsigned sv=0;sv<8;++sv) {
+                const uint32_t stride=sv<6?0x210:0x58;
+                for(unsigned e=0;e<2;++e) {
+                    const uint8_t *ent=base+svcOff[sv]+i*stride+e*0x28;
+                    if(*reinterpret_cast<const uintptr_t *>(ent+0x10))
+                        svc|=1ULL<<(sv*4+e*2);
+                    if(*reinterpret_cast<const uint32_t *>(ent+0x28))
+                        svc|=1ULL<<(sv*4+e*2+1);
+                }
+            }
+            inv[25+i]=svc;
+        }
+        inv[16+i]=word;
+    }
+    root->setProperty("WEX106InvokeReceipt",inv,
+        sizeof(dsiG69InvokeStaging));
+    memcpy(dsiG75PlaneStaging,dsiG75Plane,sizeof(dsiG75PlaneStaging));
+    root->setProperty("WEX106PlaneReceipt",dsiG75PlaneStaging,
+        sizeof(dsiG75PlaneStaging));
+    memcpy(dsiG79DscStaging,dsiG79Dsc,sizeof(dsiG79DscStaging));
+    root->setProperty("WEX106PpsReceipt",dsiG79DscStaging,
+        sizeof(dsiG79DscStaging));
+    memcpy(dsiG99BtaStaging,dsiG99Bta,sizeof(dsiG99BtaStaging));
+    root->setProperty("WEX106BtaReceipt",dsiG99BtaStaging,
+        sizeof(dsiG99BtaStaging));
+    // Stage91: fill Hs IRQ/flipSeq overlay at flush only
+    // (existing publisher path; no hot-path setProperty).
+    // Atomic diagnostic snapshot, same as G64 IRQ words.
+    {
+        auto &st91=display13FBIRQ.state;
+        uint64_t *h91=dsiG99Hs;
+        __atomic_store_n(&h91[13],__atomic_load_n(
+            &dsiG75FlipSeq,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+        __atomic_store_n(&h91[14],__atomic_load_n(
+            &st91.interrupts,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+        for(unsigned i91=0;i91<3;++i91) {
+            __atomic_store_n(&h91[15+i91*2],__atomic_load_n(
+                &st91.vblanks[i91],__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&h91[16+i91*2],__atomic_load_n(
+                &st91.flips[i91],__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&h91[21],__atomic_load_n(
+            &st91.underruns[0],__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&h91[22],__atomic_load_n(
+            &st91.dsbErrors[0],__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&h91[30],uint64_t(st91.enabled)|
+            (uint64_t(st91.faulted)<<8)|
+            (uint64_t(st91.active)<<16)|
+            (uint64_t(st91.configured)<<24),__ATOMIC_RELAXED);
+        __atomic_store_n(&h91[31],106,__ATOMIC_RELAXED);
+    }
+    memcpy(dsiG99HsStaging,dsiG99Hs,sizeof(dsiG99HsStaging));
+    root->setProperty("WEX106HsReceipt",dsiG99HsStaging,
+        sizeof(dsiG99HsStaging));
+    memcpy(dsiG99PixelStaging,dsiG99Pixel,
+        sizeof(dsiG99PixelStaging));
+    root->setProperty("WEX106PixelReceipt",dsiG99PixelStaging,
+        sizeof(dsiG99PixelStaging));
+    // Stage95: collect-softening evidence in Phys spare
+    // [15]=collectFailures [16]=foreign|foreignMasked<<32
+    // [17]=foreignMaskedCount|softSkips<<32
+    // [18]=firstFailure|failureBits<<32 [31]=106 (stage106).
+    // faulted stays in Hs[30]; flush-only, no hot path.
+    {
+        auto &st99=display13FBIRQ.state;uint64_t *p99=dsiG99Phys;
+        __atomic_store_n(&p99[15],__atomic_load_n(
+            &st99.collectFailures,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&p99[16],uint64_t(st99.foreign)|
+            (uint64_t(st99.foreignMasked)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[17],__atomic_load_n(
+            &st99.foreignMaskedCount,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.softSkips,__ATOMIC_RELAXED)<<32),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&p99[18],
+            uint64_t(static_cast<uint32_t>(st99.firstFailure))|
+            (uint64_t(st99.failureBits)<<32),__ATOMIC_RELAXED);
+        // Stage101 fallback evidence [19..24]:
+        // [19]=armed|hw<<32 [20]=soft|softStale<<32
+        // [21]=surf|surflive<<32 [22]=planeCtl|depth<<32
+        // [23]=maxDepth|softLive<<32
+        // [24]=wouldSoft|depthHighWater(maxDepth)<<32.
+        __atomic_store_n(&p99[19],__atomic_load_n(
+            &st99.pendingArmed,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.hwCompletions,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[20],__atomic_load_n(
+            &st99.softCompletions,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.softSurfStale,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[21],uint64_t(st99.lastSurf)|
+            (uint64_t(st99.lastSurflive)<<32),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&p99[22],uint64_t(st99.lastPlaneCtl)|
+            (__atomic_load_n(&st99.pendingDepth,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[23],__atomic_load_n(
+            &st99.maxDepth,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.softSurfLive,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[24],__atomic_load_n(
+            &st99.wouldSoft,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.maxDepth,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        // Stage106 presentation evidence [25..30]:
+        // [25]=presentSubmits|overwriteLive<<32
+        // [26]=pendingOnSubmit|holdLatch<<32
+        // [27]=earlyForced|dslMin<<32
+        // [28]=dslMax|armedFrmcount<<32
+        // [29]=surfA|surfB<<32
+        // [30]=surfliveLast|maxFlipExecUs<<32.
+        __atomic_store_n(&p99[25],__atomic_load_n(
+            &st99.presentSubmits,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.overwriteLive,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[26],__atomic_load_n(
+            &st99.pendingOnSubmit,__ATOMIC_RELAXED)|
+            (__atomic_load_n(&st99.holdLatch,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[27],__atomic_load_n(
+            &st99.earlyForced,__ATOMIC_RELAXED)|
+            (uint64_t(__atomic_load_n(&st99.dslMin,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[28],
+            uint64_t(__atomic_load_n(&st99.dslMax,
+                __ATOMIC_RELAXED))|
+            (uint64_t(__atomic_load_n(&st99.armedFrmcount,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[29],
+            uint64_t(__atomic_load_n(&st99.surfA,
+                __ATOMIC_RELAXED))|
+            (uint64_t(__atomic_load_n(&st99.surfB,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[30],
+            uint64_t(__atomic_load_n(&st99.surfliveLast,
+                __ATOMIC_RELAXED))|
+            (__atomic_load_n(&st99.maxFlipExecUs,
+                __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[31],106,__ATOMIC_RELAXED);
+    }
+    memcpy(dsiG99PhysStaging,dsiG99Phys,
+        sizeof(dsiG99PhysStaging));
+    root->setProperty("WEX106PhysReceipt",dsiG99PhysStaging,
+        sizeof(dsiG99PhysStaging));
+    // Stage106 PresentReceipt 32 words: [0]=1
+    // [1]=presentSubmits [2]=overwriteLive
+    // [3]=pendingOnSubmit [4]=holdLatch [5]=earlyForced
+    // [6]=softCompletions [7]=softSurfLive
+    // [8]=softSurfStale [9]=hwCompletions
+    // [10]=pendingArmed [11]=pendingDepth [12]=maxDepth
+    // [13]=wouldSoft [14]=dslMin|dslMax<<32
+    // [15]=surfA|surfB<<32 [16]=surfliveLast|armedFrmcount<<32
+    // [17]=maxFlipExecUs [18]=vblanks0 [19]=flips0
+    // [20]=flipSeq [31]=106. Flush-only fill.
+    {
+        auto &st106=display13FBIRQ.state;
+        uint64_t *pr=dsiG106Present;
+        __atomic_store_n(&pr[0],1,__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[1],__atomic_load_n(
+            &st106.presentSubmits,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[2],__atomic_load_n(
+            &st106.overwriteLive,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[3],__atomic_load_n(
+            &st106.pendingOnSubmit,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[4],__atomic_load_n(
+            &st106.holdLatch,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[5],__atomic_load_n(
+            &st106.earlyForced,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[6],__atomic_load_n(
+            &st106.softCompletions,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[7],__atomic_load_n(
+            &st106.softSurfLive,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[8],__atomic_load_n(
+            &st106.softSurfStale,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[9],__atomic_load_n(
+            &st106.hwCompletions,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[10],__atomic_load_n(
+            &st106.pendingArmed,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[11],__atomic_load_n(
+            &st106.pendingDepth,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[12],__atomic_load_n(
+            &st106.maxDepth,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[13],__atomic_load_n(
+            &st106.wouldSoft,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[14],
+            uint64_t(__atomic_load_n(&st106.dslMin,
+                __ATOMIC_RELAXED))|
+            (uint64_t(__atomic_load_n(&st106.dslMax,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[15],
+            uint64_t(__atomic_load_n(&st106.surfA,
+                __ATOMIC_RELAXED))|
+            (uint64_t(__atomic_load_n(&st106.surfB,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[16],
+            uint64_t(__atomic_load_n(&st106.surfliveLast,
+                __ATOMIC_RELAXED))|
+            (uint64_t(__atomic_load_n(&st106.armedFrmcount,
+                __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[17],__atomic_load_n(
+            &st106.maxFlipExecUs,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[18],__atomic_load_n(
+            &st106.vblanks[0],__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[19],__atomic_load_n(
+            &st106.flips[0],__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[20],__atomic_load_n(
+            &dsiG75FlipSeq,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[31],106,__ATOMIC_RELAXED);
+    }
+    memcpy(dsiG106PresentStaging,dsiG106Present,
+        sizeof(dsiG106PresentStaging));
+    root->setProperty("WEX106PresentReceipt",
+        dsiG106PresentStaging,sizeof(dsiG106PresentStaging));
+    memcpy(dsiG99CursorStaging,dsiG99Cursor,
+        sizeof(dsiG99CursorStaging));
+    root->setProperty("WEX106CursorReceipt",dsiG99CursorStaging,
+        sizeof(dsiG99CursorStaging));
+}
+
 __attribute__((noinline)) void XE::flushDSIGateReceipt() {
     if(!__atomic_load_n(&dsiGateDirty,__ATOMIC_ACQUIRE))return;
     if(__sync_lock_test_and_set(&dsiGatePublishLock,1))return;
@@ -304,341 +646,7 @@ __attribute__((noinline)) void XE::flushDSIGateReceipt() {
         root->setProperty("WEXDSIG64Receipt",
             dsiG64Staging,sizeof(dsiG64Staging));
     }
-    if(g64Valid) {
-        // Stage68 invoke receipt (32 words): [0]=1 [1]=flipInvoke
-        // [2]=vblInvoke [3]=flipLastPipe [4]=flipLastMs
-        // [5]=vblLastPipe [6]=vblLastMs [7]=regVbl [8]=regFlip
-        // [9]=regOther [10]=regVblResult [11]=regFlipResult
-        // [12]=regLastType [13]=setStateCalls
-        // [14]=state|result<<32 [15]=setStateLastMs
-        // [16..18]=flush snapshot per FB idx0..2 packed bits
-        //   b0 vblFn0 b1 vblEn0 b2 vblFn1 b3 vblEn1 b4 flipFn0
-        //   b5 flipEn0 b6 flipFn1 b7 flipEn1 b8 pipeMap[idx]!=0
-        //   b16.. pipeMap[idx] FB index field (0x1DC) or ~0
-        // [19]=controller present|classSize<<8
-        // [20]=pipeMap present [21..23]=pipeMap FB idx per pipe
-        // [24]=hookWord (bit i = hook i installed)
-        // Stage69 expansion (192 words): [25..27]=all-8-service
-        // snapshot per FB idx (service s entry e: fn bit s*4+e*2,
-        // enabled bit s*4+e*2+1; order vbl,dci,mccs,pfit,sfit,
-        // hdci,aud,aus) [28]=regSeq [29]=setStateSeq
-        // [30]=modeSeq [31]=modeBranchLast
-        // [32..127]=register ring 24x4 [128..151]=setState
-        // ring 8x3 [152..175]=mode ring 8x3.
-        // Stage70 publish sub-branch ring in the formerly idle
-        // words: [176]=pubSeq [177]=last entry w0 copy (0 when
-        // pubSeq=0) [178..191]=7 entries x2 words (w0/w1 layout
-        // at dsiG70RecordPublish in backing.inc).
-        // Member staging under dsiGatePublishLock (held for the
-        // whole flush): a 192-word local would blow the stack
-        // budget. Zeroed each flush to keep the local's semantics
-        // (unfilled words publish as 0).
-        uint64_t *inv=dsiG69InvokeStaging;
-        memset(inv,0,sizeof(dsiG69InvokeStaging));inv[0]=2;
-        inv[1]=__atomic_load_n(&dsiG68FlipInvoke,__ATOMIC_RELAXED);
-        inv[2]=__atomic_load_n(&dsiG68VblInvoke,__ATOMIC_RELAXED);
-        inv[3]=__atomic_load_n(&dsiG68FlipLastPipe,__ATOMIC_RELAXED);
-        inv[4]=__atomic_load_n(&dsiG68FlipLastMs,__ATOMIC_RELAXED);
-        inv[5]=__atomic_load_n(&dsiG68VblLastPipe,__ATOMIC_RELAXED);
-        inv[6]=__atomic_load_n(&dsiG68VblLastMs,__ATOMIC_RELAXED);
-        inv[7]=__atomic_load_n(&dsiG68RegVbl,__ATOMIC_RELAXED);
-        inv[8]=__atomic_load_n(&dsiG68RegFlip,__ATOMIC_RELAXED);
-        inv[9]=__atomic_load_n(&dsiG68RegOther,__ATOMIC_RELAXED);
-        inv[10]=__atomic_load_n(&dsiG68RegVblResult,__ATOMIC_RELAXED);
-        inv[11]=__atomic_load_n(&dsiG68RegFlipResult,__ATOMIC_RELAXED);
-        inv[12]=__atomic_load_n(&dsiG68RegLastType,__ATOMIC_RELAXED);
-        inv[13]=__atomic_load_n(&dsiG68SetState,__ATOMIC_RELAXED);
-        inv[14]=__atomic_load_n(&dsiG68SetStateLast,__ATOMIC_RELAXED);
-        inv[15]=__atomic_load_n(&dsiG68SetStateLastMs,__ATOMIC_RELAXED);
-        inv[24]=__atomic_load_n(&dsiG68HookWord,__ATOMIC_RELAXED);
-        inv[28]=__atomic_load_n(&dsiG69RegSeq,__ATOMIC_RELAXED);
-        inv[29]=__atomic_load_n(&dsiG69SetStateSeq,__ATOMIC_RELAXED);
-        inv[30]=__atomic_load_n(&dsiG69ModeSeq,__ATOMIC_RELAXED);
-        inv[31]=__atomic_load_n(&dsiG69ModeBranch,__ATOMIC_RELAXED);
-        for(unsigned i=0;i<96;++i)
-            inv[32+i]=__atomic_load_n(&dsiG69RegHist[i],__ATOMIC_RELAXED);
-        for(unsigned i=0;i<24;++i)
-            inv[128+i]=__atomic_load_n(&dsiG69SetStateHist[i],__ATOMIC_RELAXED);
-        for(unsigned i=0;i<24;++i)
-            inv[152+i]=__atomic_load_n(&dsiG69ModeHist[i],__ATOMIC_RELAXED);
-        inv[176]=__atomic_load_n(&dsiG70PubSeq,__ATOMIC_RELAXED);
-        for(unsigned i=0;i<14;++i)
-            inv[178+i]=__atomic_load_n(&dsiG70PubHist[i],__ATOMIC_RELAXED);
-        if(inv[176])inv[177]=inv[178+((inv[176]-1)%7)*2];
-        auto *ctl68=adlnTopologyController;
-        const uint64_t ctlSize=ctl68 ?
-            ctl68->getMetaClass()->getClassSize() : 0;
-        inv[19]=(ctl68?1:0)|(ctlSize<<8);
-        IOService **pipeMap68=nullptr;
-        if(dsiPipeMap)
-            pipeMap68=*reinterpret_cast<IOService ***>(dsiPipeMap);
-        inv[20]=pipeMap68!=nullptr;
-        for(unsigned i=0;i<3;++i) {
-            uint64_t word=0xFFFFULL<<16;
-            if(pipeMap68 && pipeMap68[i]) {
-                word|=1ULL<<8;
-                const uint32_t fbIdx=
-                    Display13FBMemory::field<uint32_t>(pipeMap68[i],0x1DC);
-                word=(word&0xFFFFULL)|(uint64_t(fbIdx)<<16);
-                inv[21+i]=fbIdx;
-            } else inv[21+i]=0xFFFFFFFFULL;
-            if(ctl68 && ctlSize>=0x1C20) {
-                const auto *base=reinterpret_cast<const uint8_t *>(ctl68);
-                for(unsigned e=0;e<2;++e) {
-                    const uint8_t *vbl=base+0xD8+i*0x210+e*0x28;
-                    const uint8_t *flip=base+0x1E0+i*0x210+e*0x28;
-                    if(*reinterpret_cast<const uintptr_t *>(vbl+0x10))
-                        word|=1ULL<<(e*2);
-                    if(*reinterpret_cast<const uint32_t *>(vbl+0x28))
-                        word|=1ULL<<(e*2+1);
-                    if(*reinterpret_cast<const uintptr_t *>(flip+0x10))
-                        word|=1ULL<<(4+e*2);
-                    if(*reinterpret_cast<const uint32_t *>(flip+0x28))
-                        word|=1ULL<<(4+e*2+1);
-                }
-            }
-            if(ctl68 && ctlSize>=0x1C20) {
-                const auto *base=reinterpret_cast<const uint8_t *>(ctl68);
-                static const uint32_t svcOff[8]={0xD8,0x130,0x188,0x1E0,0x238,0x290,0x708,0x810};
-                uint64_t svc=0;
-                for(unsigned sv=0;sv<8;++sv) {
-                    const uint32_t stride=sv<6?0x210:0x58;
-                    for(unsigned e=0;e<2;++e) {
-                        const uint8_t *ent=base+svcOff[sv]+i*stride+e*0x28;
-                        if(*reinterpret_cast<const uintptr_t *>(ent+0x10))
-                            svc|=1ULL<<(sv*4+e*2);
-                        if(*reinterpret_cast<const uint32_t *>(ent+0x28))
-                            svc|=1ULL<<(sv*4+e*2+1);
-                    }
-                }
-                inv[25+i]=svc;
-            }
-            inv[16+i]=word;
-        }
-        root->setProperty("WEX106InvokeReceipt",inv,
-            sizeof(dsiG69InvokeStaging));
-        memcpy(dsiG75PlaneStaging,dsiG75Plane,sizeof(dsiG75PlaneStaging));
-        root->setProperty("WEX106PlaneReceipt",dsiG75PlaneStaging,
-            sizeof(dsiG75PlaneStaging));
-        memcpy(dsiG79DscStaging,dsiG79Dsc,sizeof(dsiG79DscStaging));
-        root->setProperty("WEX106PpsReceipt",dsiG79DscStaging,
-            sizeof(dsiG79DscStaging));
-        memcpy(dsiG99BtaStaging,dsiG99Bta,sizeof(dsiG99BtaStaging));
-        root->setProperty("WEX106BtaReceipt",dsiG99BtaStaging,
-            sizeof(dsiG99BtaStaging));
-        // Stage91: fill Hs IRQ/flipSeq overlay at flush only
-        // (existing publisher path; no hot-path setProperty).
-        // Atomic diagnostic snapshot, same as G64 IRQ words.
-        {
-            auto &st91=display13FBIRQ.state;
-            uint64_t *h91=dsiG99Hs;
-            __atomic_store_n(&h91[13],__atomic_load_n(
-                &dsiG75FlipSeq,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
-            __atomic_store_n(&h91[14],__atomic_load_n(
-                &st91.interrupts,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
-            for(unsigned i91=0;i91<3;++i91) {
-                __atomic_store_n(&h91[15+i91*2],__atomic_load_n(
-                    &st91.vblanks[i91],__ATOMIC_RELAXED),
-                    __ATOMIC_RELAXED);
-                __atomic_store_n(&h91[16+i91*2],__atomic_load_n(
-                    &st91.flips[i91],__ATOMIC_RELAXED),
-                    __ATOMIC_RELAXED);
-            }
-            __atomic_store_n(&h91[21],__atomic_load_n(
-                &st91.underruns[0],__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&h91[22],__atomic_load_n(
-                &st91.dsbErrors[0],__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&h91[30],uint64_t(st91.enabled)|
-                (uint64_t(st91.faulted)<<8)|
-                (uint64_t(st91.active)<<16)|
-                (uint64_t(st91.configured)<<24),__ATOMIC_RELAXED);
-            __atomic_store_n(&h91[31],106,__ATOMIC_RELAXED);
-        }
-        memcpy(dsiG99HsStaging,dsiG99Hs,sizeof(dsiG99HsStaging));
-        root->setProperty("WEX106HsReceipt",dsiG99HsStaging,
-            sizeof(dsiG99HsStaging));
-        memcpy(dsiG99PixelStaging,dsiG99Pixel,
-            sizeof(dsiG99PixelStaging));
-        root->setProperty("WEX106PixelReceipt",dsiG99PixelStaging,
-            sizeof(dsiG99PixelStaging));
-        // Stage95: collect-softening evidence in Phys spare
-        // [15]=collectFailures [16]=foreign|foreignMasked<<32
-        // [17]=foreignMaskedCount|softSkips<<32
-        // [18]=firstFailure|failureBits<<32 [31]=106 (stage106).
-        // faulted stays in Hs[30]; flush-only, no hot path.
-        {
-            auto &st99=display13FBIRQ.state;uint64_t *p99=dsiG99Phys;
-            __atomic_store_n(&p99[15],__atomic_load_n(
-                &st99.collectFailures,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&p99[16],uint64_t(st99.foreign)|
-                (uint64_t(st99.foreignMasked)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[17],__atomic_load_n(
-                &st99.foreignMaskedCount,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.softSkips,__ATOMIC_RELAXED)<<32),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&p99[18],
-                uint64_t(static_cast<uint32_t>(st99.firstFailure))|
-                (uint64_t(st99.failureBits)<<32),__ATOMIC_RELAXED);
-            // Stage101 fallback evidence [19..24]:
-            // [19]=armed|hw<<32 [20]=soft|softStale<<32
-            // [21]=surf|surflive<<32 [22]=planeCtl|depth<<32
-            // [23]=maxDepth|softLive<<32
-            // [24]=wouldSoft|depthHighWater(maxDepth)<<32.
-            __atomic_store_n(&p99[19],__atomic_load_n(
-                &st99.pendingArmed,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.hwCompletions,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[20],__atomic_load_n(
-                &st99.softCompletions,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.softSurfStale,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[21],uint64_t(st99.lastSurf)|
-                (uint64_t(st99.lastSurflive)<<32),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&p99[22],uint64_t(st99.lastPlaneCtl)|
-                (__atomic_load_n(&st99.pendingDepth,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[23],__atomic_load_n(
-                &st99.maxDepth,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.softSurfLive,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[24],__atomic_load_n(
-                &st99.wouldSoft,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.maxDepth,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            // Stage106 presentation evidence [25..30]:
-            // [25]=presentSubmits|overwriteLive<<32
-            // [26]=pendingOnSubmit|holdLatch<<32
-            // [27]=earlyForced|dslMin<<32
-            // [28]=dslMax|armedFrmcount<<32
-            // [29]=surfA|surfB<<32
-            // [30]=surfliveLast|maxFlipExecUs<<32.
-            __atomic_store_n(&p99[25],__atomic_load_n(
-                &st99.presentSubmits,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.overwriteLive,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[26],__atomic_load_n(
-                &st99.pendingOnSubmit,__ATOMIC_RELAXED)|
-                (__atomic_load_n(&st99.holdLatch,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[27],__atomic_load_n(
-                &st99.earlyForced,__ATOMIC_RELAXED)|
-                (uint64_t(__atomic_load_n(&st99.dslMin,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[28],
-                uint64_t(__atomic_load_n(&st99.dslMax,
-                    __ATOMIC_RELAXED))|
-                (uint64_t(__atomic_load_n(&st99.armedFrmcount,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[29],
-                uint64_t(__atomic_load_n(&st99.surfA,
-                    __ATOMIC_RELAXED))|
-                (uint64_t(__atomic_load_n(&st99.surfB,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[30],
-                uint64_t(__atomic_load_n(&st99.surfliveLast,
-                    __ATOMIC_RELAXED))|
-                (__atomic_load_n(&st99.maxFlipExecUs,
-                    __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&p99[31],106,__ATOMIC_RELAXED);
-        }
-        memcpy(dsiG99PhysStaging,dsiG99Phys,
-            sizeof(dsiG99PhysStaging));
-        root->setProperty("WEX106PhysReceipt",dsiG99PhysStaging,
-            sizeof(dsiG99PhysStaging));
-        // Stage106 PresentReceipt 32 words: [0]=1
-        // [1]=presentSubmits [2]=overwriteLive
-        // [3]=pendingOnSubmit [4]=holdLatch [5]=earlyForced
-        // [6]=softCompletions [7]=softSurfLive
-        // [8]=softSurfStale [9]=hwCompletions
-        // [10]=pendingArmed [11]=pendingDepth [12]=maxDepth
-        // [13]=wouldSoft [14]=dslMin|dslMax<<32
-        // [15]=surfA|surfB<<32 [16]=surfliveLast|armedFrmcount<<32
-        // [17]=maxFlipExecUs [18]=vblanks0 [19]=flips0
-        // [20]=flipSeq [31]=106. Flush-only fill.
-        {
-            auto &st106=display13FBIRQ.state;
-            uint64_t *pr=dsiG106Present;
-            __atomic_store_n(&pr[0],1,__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[1],__atomic_load_n(
-                &st106.presentSubmits,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[2],__atomic_load_n(
-                &st106.overwriteLive,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[3],__atomic_load_n(
-                &st106.pendingOnSubmit,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[4],__atomic_load_n(
-                &st106.holdLatch,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[5],__atomic_load_n(
-                &st106.earlyForced,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[6],__atomic_load_n(
-                &st106.softCompletions,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[7],__atomic_load_n(
-                &st106.softSurfLive,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[8],__atomic_load_n(
-                &st106.softSurfStale,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[9],__atomic_load_n(
-                &st106.hwCompletions,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[10],__atomic_load_n(
-                &st106.pendingArmed,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[11],__atomic_load_n(
-                &st106.pendingDepth,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[12],__atomic_load_n(
-                &st106.maxDepth,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[13],__atomic_load_n(
-                &st106.wouldSoft,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[14],
-                uint64_t(__atomic_load_n(&st106.dslMin,
-                    __ATOMIC_RELAXED))|
-                (uint64_t(__atomic_load_n(&st106.dslMax,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[15],
-                uint64_t(__atomic_load_n(&st106.surfA,
-                    __ATOMIC_RELAXED))|
-                (uint64_t(__atomic_load_n(&st106.surfB,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[16],
-                uint64_t(__atomic_load_n(&st106.surfliveLast,
-                    __ATOMIC_RELAXED))|
-                (uint64_t(__atomic_load_n(&st106.armedFrmcount,
-                    __ATOMIC_RELAXED))<<32),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[17],__atomic_load_n(
-                &st106.maxFlipExecUs,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[18],__atomic_load_n(
-                &st106.vblanks[0],__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[19],__atomic_load_n(
-                &st106.flips[0],__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[20],__atomic_load_n(
-                &dsiG75FlipSeq,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[31],106,__ATOMIC_RELAXED);
-        }
-        memcpy(dsiG106PresentStaging,dsiG106Present,
-            sizeof(dsiG106PresentStaging));
-        root->setProperty("WEX106PresentReceipt",
-            dsiG106PresentStaging,sizeof(dsiG106PresentStaging));
-        memcpy(dsiG99CursorStaging,dsiG99Cursor,
-            sizeof(dsiG99CursorStaging));
-        root->setProperty("WEX106CursorReceipt",dsiG99CursorStaging,
-            sizeof(dsiG99CursorStaging));
-    }
+    if(g64Valid)flushDSIG64Receipts(root);
     __sync_lock_release(&dsiGatePublishLock);
 }
 
