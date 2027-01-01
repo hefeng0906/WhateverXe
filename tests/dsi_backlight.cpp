@@ -51,8 +51,8 @@ int main() {
     assert(wide.captureFailMask==0 && wide.profPrecision==8);
     assert(wide.request(65535) && wide.target()==1000000);
     assert(Backlight::dcsLevelFor(0)==0);
-    assert(Backlight::dcsLevelFor(4081)==0x0AAA); // stage102B above-floor probe
-    assert(Backlight::dcsLevelFor(32768)==0x0AAA);
-    assert(Backlight::dcsLevelFor(65535)==0x0AAA);
+    assert(Backlight::dcsLevelFor(4081)==0x0555); // stage103: 101 floor restored
+    assert(Backlight::dcsLevelFor(32768)==2048);
+    assert(Backlight::dcsLevelFor(65535)==4095);
     puts("PASS DSI backlight: Apple range, VBT floor, zero duty, deferred request, 64-bit scaling, ownership/readback failure");
 }
