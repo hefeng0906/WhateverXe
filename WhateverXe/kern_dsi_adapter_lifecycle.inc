@@ -248,7 +248,7 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage112: base 101 restored (110 C-port periodic removal
+// Stage113: base 101 restored (110 C-port periodic removal
 // falsified: syncCAlreadyOff=1350, postC bit29=0, flicker
 // unchanged, dual-link sync closed). Guard asserts periodic
 // bit29 on both ports as 91/101. Single variable vs 101 is
@@ -323,11 +323,11 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
         uint64_t(preA)|(uint64_t(preC)<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&h[28],
         uint64_t(postA)|(uint64_t(postC)<<32),__ATOMIC_RELAXED);
-    auto &st112=display13FBIRQ.state;
-    __atomic_store_n(&st112.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st112.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
-    __atomic_store_n(&st112.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st112.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
+    auto &st113=display13FBIRQ.state;
+    __atomic_store_n(&st113.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st113.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
+    __atomic_store_n(&st113.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st113.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
 }
 
 // Stage79 record-only true-PPS audit (zero writes). Stage78
@@ -634,7 +634,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage112: base 101 colour path (105 white clamped to ~64
+// Stage113: base 101 colour path (105 white clamped to ~64
 // still flickers, CSC clamp removed; gamma+CSC enable
 // bits31:30 cleared per flip exactly as 86-102B, coefficients
 // never programmed, zero-coefficient CSC never enabled).
@@ -647,7 +647,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX112ProbeReceipt.
+// irq State, published flush-only as WEX113ProbeReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -669,7 +669,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=112.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=113.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -811,12 +811,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st112=display13FBIRQ.state;
+     auto &st113=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st112.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st113.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st112.maxFlipExecUs,&maxUs,execUs,false,
+         &st113.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -1093,34 +1093,25 @@ void XE::sendDSIDCSBrightness() {
     portA.credits(b.dcsCreditsA);portC.credits(b.dcsCreditsC);
 }
 
-// Stage112: DCS acceptance stepped probe (102C, Feng
-// order 2027-01-01). 111 CABC send completed (0xF) with
-// flicker unchanged, but DCS acceptance has never had
-// positive evidence (102 half unchanged, 102B over-floor
-// unchanged): sent-but-rejected vs accepted-but-irrelevant
-// unseparated, same root as grey brightness menu. One
-// boot, six extreme-value steps (0x0FFF, not subtle dose;
-// 104 lesson), restore 0x0555 between steps, Feng reports
-// change/no-change while Muse polls WEX112ProbeReceipt
-// step number. Driven from publisher thread_call (1s,
-// thread context, flip path untouched; 92 lesson), start
-// pub>=150 wall-clock ticks so desktop/login settles,
-// each step 12s probe + 6s restore. Gate: boot DCS/panel
-// sends complete (0xFF/0x3FFF) else wait. Steps:
-// S1 dual LP fe+51 0FFF (original morphology extreme)
-// S2 53 20 first dual, then S1 (order/BCTRL)
-// S3 port A only, S4 port C only (dual conflict)
-// S5 HS dual (header bit30 clear; LP/HS)
-// S6 dual LP immediately after vblank edge (TE window;
-//    bounded 50ms poll in publisher, never flip path)
-// Any step visibly brightens = that variable is root;
-// all steps sent (outcome bytes full) + unchanged =
-// command channel not accepted, offline VBT INIT_OTP
-// unlock/53 semantics next, no more blind sends.
-// Precheck-empty zero-write morphology as stage74;
-// caller (tick) holds c.lock; drain proves FIFO empty,
-// not panel acceptance. 111 CABC write removed, base
-// 101 behaviour otherwise.
+// Stage113: DCS acceptance two-phase latch verdict (Feng
+// 2027-01-01). 112 six-step probe: Feng reported brightness
+// alternating bright/dark in step rhythm, first positive
+// DCS-acceptance sign since stage74, but step unisolated and
+// phase uncorrelated. 113 = S1 morphology only (dual-port
+// LP fe+51, same shape as bklt path), long latch alternating
+// 0x0FFF 30s / 0x02AA 30s, two rounds, then restore 0x0555.
+// Muse polls WEX113ProbeReceipt phase and asks Feng
+// bright/dark per phase; 4/4 match = acceptance settled and
+// S1 morphology usable, 0/4 = 112 was flicker perception,
+// DCS-not-accepted restored. Dark phase also rechecks
+// pure-white flicker. Publisher thread_call (1s, thread
+// context, flip untouched), start pub>=150 wall-clock so
+// desktop settles (104/107 count-gate lesson). Gate: boot
+// DCS/panel sends complete (0xFF/0x3FFF) else wait.
+// probeState step=1..4 phase index, phase byte 0 bright
+// 1 dark, step5=done/restore. Outcomes 8 bits/phase.
+// Precheck-empty zero-write as stage74; caller holds c.lock;
+// drain proves FIFO empty, not acceptance. Base 101 else.
 __attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
         unsigned step,uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
@@ -1140,8 +1131,8 @@ __attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
         void delayUs(unsigned us){IODelay(us);}
     } io{c.map};
     XELP::DSI::CommandPort<IO> portA{io,0},portC{io,0x800};
-    const bool useA=step!=4,useC=step!=3;
-    const bool lp=step!=5;
+    (void)step;const bool useA=true,useC=true;
+    const bool lp=true;
     uint32_t creditsA=0,creditsC=0,lpA=0,lpC=0;
     const bool emptyA=io.ready() && portA.credits(creditsA) &&
         portA.read(0x6B0D8,lpA) && (creditsA&0x1FFF)==0x1040 &&
@@ -1153,29 +1144,11 @@ __attribute__((noinline)) uint32_t XE::sendDSIProbeStep(
     uint32_t outcome=0;
     if(emptyA)outcome|=1;if(emptyC)outcome|=2;
     if((useA && !emptyA) || (useC && !emptyC))return outcome;
-    if(step==6) {
-        const uint64_t v0=__atomic_load_n(
-            &display13FBIRQ.state.vblanks[0],__ATOMIC_RELAXED);
-        for(unsigned us=0;us<50000;us+=100) {
-            if(__atomic_load_n(&display13FBIRQ.state.vblanks[0],
-                   __ATOMIC_RELAXED)!=v0) {
-                b.probeExtra|=4;break;
-            }
-            IODelay(100);
-        }
-    }
     XELP::DSI::Host hostA{true},hostC{true};
     const unsigned budget=50000;
     const uint8_t page[]={0xFE,0x00};
-    const uint8_t ctrl[]={0x53,0x20};
     const uint8_t bright[]={0x51,uint8_t(level>>8),
         uint8_t(level)};
-    if(step==2) {
-        if(hostA.send(portA,0x15,{ctrl,sizeof(ctrl)},budget))
-            b.probeExtra|=1;
-        if(hostC.send(portC,0x15,{ctrl,sizeof(ctrl)},budget))
-            b.probeExtra|=2;
-    }
     if(useA && hostA.send(portA,0x15,{page,sizeof(page)},
             budget,lp))outcome|=4;
     if(useC && hostC.send(portC,0x15,{page,sizeof(page)},
@@ -1199,27 +1172,25 @@ void XE::dsiProbeTick(uint64_t pub) {
     }
     const uint64_t elapsed=pub-b.probeStartPub;
     unsigned step,phase;
-    if(elapsed>=108) {step=7;phase=0;}
-    else {step=unsigned(elapsed/18)+1;
-          phase=(elapsed%18)<12?0:1;}
-    const uint32_t key=step*2+phase;
+    if(elapsed>=120) {step=5;phase=0;}
+    else {step=unsigned(elapsed/30)+1;
+          phase=(step-1)&1;}
+    const uint32_t key=step;
     b.probeState=step|(uint64_t(phase)<<8)|
         (uint64_t(b.probeStartPub)<<16)|(elapsed<<32)|
         (pub<<48);
-    if(key!=b.probeLastKey && step<=6) {
+    if(key!=b.probeLastKey && step<=5) {
         b.probeLastKey=key;
         IOLockLock(c.lock);
-        const uint32_t outcome=phase?
+        const uint32_t outcome=step==5?
             sendDSIProbeStep(1,0x0555):
-            sendDSIProbeStep(step,0x0FFF);
+            sendDSIProbeStep(1,phase?0x02AA:0x0FFF);
         IOLockUnlock(c.lock);
-        const unsigned shift=(step-1)*8;
-        if(phase)b.probeRestore|=
-            uint64_t(outcome&0xFF)<<shift;
+        if(step==5)b.probeRestore|=outcome&0xFF;
         else b.probeOutcomes|=
-            uint64_t(outcome&0xFF)<<shift;
+            uint64_t(outcome&0xFF)<<((step-1)*8);
     }
-    if(step==7)b.probeLastKey=0xFF;
+    if(step==5)b.probeLastKey=0xFF;
     auto &st=display13FBIRQ.state;
     __atomic_store_n(&st.probeState,b.probeState,
         __ATOMIC_RELAXED);
@@ -1279,7 +1250,6 @@ void XE::sendDSIPanelReassert() {
     // 53 20 -> 35 00 -> 44 04c4 -> 11 sleep-out -> 150ms ->
     // 29. If the panel fell into sleep during takeover a lone
     // 29 is ignored. Same precheck zero-write morphology.
-    const uint8_t ctrl[]={0x53,0x20};
     const uint8_t tear[]={0x35,0x00};
     const uint8_t scan[]={0x44,0x04,0xC4};
     const uint8_t wake[]={0x11};
@@ -1315,7 +1285,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX112BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX113BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta

@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage112 flip software-completion (101 depth accounting,
+    // Stage113 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage112 presentation evidence (106 sampling retained).
+    // Stage113 presentation evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,10 +126,10 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage112 DCS stepped probe: 111 CABC send removed
+    // Stage113 DCS stepped probe: 111 CABC send removed
     // (outcome 0xF, flicker unchanged; acceptance vs
     // irrelevance unseparated). Publisher-thread probe
-    // mirrors below, flush-only in WEX112ProbeReceipt
+    // mirrors below, flush-only in WEX113ProbeReceipt
     // [21]=probeState [22]=probeOutcomes
     // [23]=probeRestore [26]=probeExtra [27]=probeCredits.
     uint64_t probeState {},probeOutcomes {},probeRestore {},
@@ -707,7 +707,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage112: 106 latch gate removed (holdLatch
+                // Stage113: 106 latch gate removed (holdLatch
                 // stayed 0 over two boots; SURF always already
                 // latched at synthesis). Back to 101 immediate
                 // synthesis; surf/live kept for classification.

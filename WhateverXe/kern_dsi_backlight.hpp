@@ -39,14 +39,13 @@ struct Backlight {
     // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
     // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
-    // Stage112 DCS acceptance stepped probe (102C): six
-    // extreme-value steps from publisher thread, restore
-    // 0x0555 between steps. probeState=step|phase<<8|
-    // startPub<<16|elapsed<<32 (step 0 idle,1..6,7 done;
-    // phase 0 probe,1 restore). Outcomes: 8 bits/step
-    // 1 preA 2 preC 4 feA 8 feC 16 dcsA 32 dcsC
-    // 64 drainA 128 drainC. probeExtra: S2 53 bits
-    // 1 53A 2 53C, S6 TE-wait bit4.
+    // Stage113 DCS acceptance two-phase latch: S1 dual LP
+    // 0x0FFF 30s / 0x02AA 30s x2, restore 0x0555, from
+    // publisher thread. probeState=step|phase<<8|
+    // startPub<<16|elapsed<<32|pub<<48 (step 0 idle,
+    // 1..4 phases,5 done; phase 0 bright,1 dark).
+    // Outcomes: 8 bits/phase 1 preA 2 preC 4 feA 8 feC
+    // 16 dcsA 32 dcsC 64 drainA 128 drainC.
     uint64_t probeState {},probeOutcomes {},probeRestore {};
     uint64_t probeExtra {},probeCredits {};
     uint32_t probeStartPub {},probeLastKey {};
