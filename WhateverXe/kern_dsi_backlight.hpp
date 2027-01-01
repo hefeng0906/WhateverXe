@@ -39,11 +39,17 @@ struct Backlight {
     // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
     // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
-    // Stage111 CABC off (DCS 55 00, port A only per VBT
-    // dl_dcs_cabc=0): outcome bits 1 precheckA 2 feA
-    // 4 cabcA 8 drainA; 0xF = full send, stops retrying.
-    uint32_t cabcAttempts {},cabcOutcome {},cabcErrorA {};
-    uint32_t cabcCreditsA {},cabcLpA {};
+    // Stage112 DCS acceptance stepped probe (102C): six
+    // extreme-value steps from publisher thread, restore
+    // 0x0555 between steps. probeState=step|phase<<8|
+    // startPub<<16|elapsed<<32 (step 0 idle,1..6,7 done;
+    // phase 0 probe,1 restore). Outcomes: 8 bits/step
+    // 1 preA 2 preC 4 feA 8 feC 16 dcsA 32 dcsC
+    // 64 drainA 128 drainC. probeExtra: S2 53 bits
+    // 1 53A 2 53C, S6 TE-wait bit4.
+    uint64_t probeState {},probeOutcomes {},probeRestore {};
+    uint64_t probeExtra {},probeCredits {};
+    uint32_t probeStartPub {},probeLastKey {};
     // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
     uint32_t btaAttempts {},btaOutcome {};
