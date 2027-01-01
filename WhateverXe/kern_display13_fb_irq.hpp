@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage107 flip software-completion (101 depth accounting,
+    // Stage108 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage107 TE phase-lock evidence (106 sampling retained).
+    // Stage108 TE phase-lock evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,16 +126,22 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage107 TE phase lock: on each pipe0 vblank (TE edge
-    // proxy) once vblanks>=1800 (~30s, boot window untouched),
-    // issue dual-port DSI FRAME_UPDATE_REQUEST (FRMCTL bit31)
+    // Stage108 TE phase lock, ungated: on each pipe0 vblank
+    // (TE edge proxy) from the first vblank, issue dual-port
+    // DSI FRAME_UPDATE_REQUEST (FRMCTL bit31)
     // back-to-back A then C, preserving periodic bit29, so
     // both links request the TE-gated transfer at the same
     // phase instead of drifting on independent periodic
     // timers. Non-blocking IRQ-context RMW only; no flip-path
     // wait (92 closed), no bit0 gate (93: FRAME_IN_PROGRESS
     // constant 1 under periodic). Shape guard per port:
-    // (x&0x5FFFFFFE)==0 and bit29 set, else zero writes.
+    // (x&0x5FFFFFFE)==0 and bit29 set, else zero writes; the
+    // guard alone covers the boot window (bit29 not yet
+    // asserted -> zero writes, counted skippedShape). 107's
+    // vblanks>=1800 start gate never opened in its only boot
+    // (vblanks=1775 at final readout, fired=0), so 108 drops
+    // the count gate entirely; teKickSkippedBoot is retained
+    // for receipt layout compatibility and stays 0.
     uint64_t teKickFired {},teKickSkippedShape {},
         teKickSkippedBoot {};
     uint32_t teFrmctlPreA {},teFrmctlPreC {},
@@ -692,23 +698,20 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 s.lastVblankUs[p]=nowUs;
             }
         }
-        if(p==0 && (raw&1)) { // Stage107 TE phase lock.
-            if(s.vblanks[0]<1800)++s.teKickSkippedBoot;
+        if(p==0 && (raw&1)) { // Stage108 TE phase lock, ungated.
+            const uint32_t fa=io.read(0x6B034),
+                fc=io.read(0x6B834);
+            if(fa==UINT32_MAX || fc==UINT32_MAX ||
+               (fa&0x5FFFFFFEU) || (fc&0x5FFFFFFEU) ||
+               !(fa&0x20000000U) || !(fc&0x20000000U))
+                ++s.teKickSkippedShape;
             else {
-                const uint32_t fa=io.read(0x6B034),
-                    fc=io.read(0x6B834);
-                if(fa==UINT32_MAX || fc==UINT32_MAX ||
-                   (fa&0x5FFFFFFEU) || (fc&0x5FFFFFFEU) ||
-                   !(fa&0x20000000U) || !(fc&0x20000000U))
-                    ++s.teKickSkippedShape;
-                else {
-                    io.write(0x6B034,(fa&~1U)|0x80000000U);
-                    io.write(0x6B834,(fc&~1U)|0x80000000U);
-                    s.teFrmctlPreA=fa;s.teFrmctlPreC=fc;
-                    s.teFrmctlPostA=io.read(0x6B034);
-                    s.teFrmctlPostC=io.read(0x6B834);
-                    ++s.teKickFired;
-                }
+                io.write(0x6B034,(fa&~1U)|0x80000000U);
+                io.write(0x6B834,(fc&~1U)|0x80000000U);
+                s.teFrmctlPreA=fa;s.teFrmctlPreC=fc;
+                s.teFrmctlPostA=io.read(0x6B034);
+                s.teFrmctlPostC=io.read(0x6B834);
+                ++s.teKickFired;
             }
         }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
@@ -730,7 +733,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage107: 106 latch gate removed (holdLatch
+                // Stage108: 106 latch gate removed (holdLatch
                 // stayed 0 over two boots; SURF always already
                 // latched at synthesis). Back to 101 immediate
                 // synthesis; surf/live kept for classification.
