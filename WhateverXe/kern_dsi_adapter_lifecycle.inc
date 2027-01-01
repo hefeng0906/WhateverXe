@@ -629,7 +629,24 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage87 pipe gamma bypass + Stage103 CSC top-code clamp.
+// Stage87 pipe gamma bypass + Stage104 CSC dose stepping.
+// 103 clamp (0.9023, white ~230) was register-proven yet
+// pure-white flicker unchanged; Feng thought white maybe
+// slightly darker, so CSC likely reaches pixels. 104 is a
+// one-boot dose-response on the 103 base: diagonal coeff
+// steps 0.90 -> 0.70 -> 0.50 -> 0.25, 20s per segment,
+// anchored at first flip with flipSeq>=1800 (boot window
+// end), then restores 0.90. Coeffs (exponent 0, value =
+// mantissa/512): 0x0E70=0.9023 white~230, 0x0B30=358/512
+// =0.6992 white~178, 0x0800=0.5 white~128, 0x0400=0.25
+// white~64. Segment/coeff/elapsed in Phys [28..30] so the
+// collector can announce the live segment. Criteria: a
+// segment where flicker stops = luminance threshold; grey
+// 64-code segment still flickering = luminance/full-code
+// falsified, next DSC/GRAM; 64-code segment not darker =
+// CSC bypassed, 103 verdict void. Reprogram on segment
+// change uses the 103 order (disable, coeffs, offsets,
+// enable last), never enable zero coeffs.
 // 86 proved donor reopens pipe gamma (LUT unprogrammed) and
 // clearing GAMMA_MODE bits31:30 per flip lights the panel;
 // CSC mode/coeffs were zero, never enabled. Pure-white-only
@@ -673,7 +690,10 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [15..24]=95/101 evidence (boot.inc)
 // [25]=cscReasserts|programs<<32
 // [26]=coeff49018|coeff49024<<32 latest
-// [27]=pipeMisc70030|preoff49030<<32 latest [31]=103.
+// [27]=pipeMisc70030|preoff49030<<32 latest
+// [28]=seg|elapsedSec<<8|coeff<<32 (104 dose)
+// [29]=startSec|nowSec<<32 uptime (104 dose)
+// [30]=programmedCoeff|segTransitions<<32 [31]=104.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -724,21 +744,50 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
         __atomic_add_fetch(&cr[16],1+(1ULL<<32),
             __ATOMIC_RELAXED);
     }
-    // Stage103 CSC clamp: desired mode bit31 only.
+    // Stage104 CSC dose stepping: desired mode bit31 only,
+    // diagonal coeff by segment (see header comment).
+    static const uint32_t doseCoeffs[]={0x0E70U,0x0B30U,
+        0x0800U,0x0400U,0x0E70U};
+    uint64_t ticks104=0,ns104=0;clock_get_uptime(&ticks104);
+    absolutetime_to_nanoseconds(ticks104,&ns104);
+    const uint32_t nowSec=uint32_t(ns104/1000000000ULL);
+    uint32_t startSec=uint32_t(__atomic_load_n(&r[29],
+        __ATOMIC_RELAXED)&0xFFFFFFFFULL);
+    if(!startSec && __atomic_load_n(&dsiG75FlipSeq,
+            __ATOMIC_RELAXED)>=1800) {
+        startSec=nowSec;
+        __atomic_store_n(&r[29],uint64_t(startSec)|
+            (uint64_t(nowSec)<<32),__ATOMIC_RELAXED);
+    }
+    const uint32_t elapsed=startSec?nowSec-startSec:0;
+    const uint32_t seg=!startSec?0:
+        (elapsed/20>4?4:elapsed/20);
+    const uint32_t coeff104=doseCoeffs[seg];
+    const uint32_t programmed=uint32_t(__atomic_load_n(&r[30],
+        __ATOMIC_RELAXED)&0xFFFFFFFFULL);
+    const uint32_t prevSeg=uint32_t(__atomic_load_n(&r[28],
+        __ATOMIC_RELAXED)&0xFFULL);
+    if(startSec && seg!=prevSeg)
+        __atomic_add_fetch(&r[30],1ULL<<32,__ATOMIC_RELAXED);
+    __atomic_store_n(&r[28],uint64_t(seg)|
+        (uint64_t(elapsed)<<8)|(uint64_t(coeff104)<<32),
+        __ATOMIC_RELAXED);
+    if(startSec)__atomic_store_n(&r[29],uint64_t(startSec)|
+        (uint64_t(nowSec)<<32),__ATOMIC_RELAXED);
     const uint32_t cWant=(cPre&~0xC0000007U)|0x80000000U;
     const uint64_t programs=
         __atomic_load_n(&r[25],__ATOMIC_RELAXED)>>32;
-    if(cPre!=cWant && programs<128) {
+    if((cPre!=cWant || programmed!=coeff104) && programs<128) {
         if(state&2)__atomic_add_fetch(&r[7],1ULL<<32,__ATOMIC_RELAXED);
-        if(!(state&4)) {
+        if(!(state&4) || programmed!=coeff104) {
             // Coefficients first, enable last. Disable both
             // CSCs while programming so no frame can pass
             // through a half-written or zero matrix.
             io.write(0x49028,cPre&~0xC0000007U);
             static const uint32_t coeffRegs[]={0x49010,0x49014,
                 0x49018,0x4901C,0x49020,0x49024};
-            static const uint32_t coeffVals[]={0x0E700000U,0,
-                0x00000E70U,0,0,0x0E700000U};
+            const uint32_t coeffVals[]={coeff104<<16,0,
+                coeff104,0,0,coeff104<<16};
             for(unsigned i=0;i<6;++i)
                 io.write(coeffRegs[i],coeffVals[i]);
             static const uint32_t offRegs[]={0x49030,0x49034,
@@ -746,13 +795,22 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
             for(unsigned i=0;i<6;++i)io.write(offRegs[i],0);
             state|=4;
             __atomic_add_fetch(&r[25],1ULL<<32,__ATOMIC_RELAXED);
+            uint64_t w30=__atomic_load_n(&r[30],
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&r[30],(w30&0xFFFFFFFF00000000ULL)|
+                coeff104,__ATOMIC_RELAXED);
         }
         io.write(0x49028,cWant);
         cPost=io.read(0x49028);
         __atomic_add_fetch(&r[6],1,__ATOMIC_RELAXED);
         __atomic_add_fetch(&r[25],1,__ATOMIC_RELAXED);
-        if(!(cPost&0x80000000U) || (cPost&0x40000000U))
+        if(!(cPost&0x80000000U) || (cPost&0x40000000U)) {
             state&=~4ULL; // enable did not stick: reprogram
+            uint64_t w30=__atomic_load_n(&r[30],
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&r[30],
+                w30&0xFFFFFFFF00000000ULL,__ATOMIC_RELAXED);
+        }
     }
     if(!(gPost&0xC0000000U))state|=1;
     if((cPost&0x80000000U) && !(cPost&0x40000000U))state|=2;
@@ -1170,7 +1228,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX103BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX104BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
