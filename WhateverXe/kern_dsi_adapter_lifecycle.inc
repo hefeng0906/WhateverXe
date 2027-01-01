@@ -629,20 +629,23 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage106 presentation timing: base 101 colour path restored
+// Stage107 TE phase lock: base 101 colour path restored
 // (105 proved white clamped to ~64 still flickers, so the CSC
 // clamp is removed; gamma+CSC enable bits31:30 cleared per
 // flip exactly as 86-102B, coefficients never programmed,
-// zero-coefficient CSC never enabled). Single variable vs 101
-// is in collect(): soft flip completion is released only
-// after hardware latch (PLANE_SURF==PLANE_SURFLIVE), with a
-// bounded forced escape so WindowServer cannot starve.
+// zero-coefficient CSC never enabled). 106 latch gate removed
+// (null over two boots). Single variable vs 101 is in
+// collect(): on each pipe0 vblank once vblanks>=1800, dual-
+// port FRAME_UPDATE_REQUEST (FRMCTL bit31) issued back-to-
+// back A then C at the TE edge, periodic bit29 preserved,
+// shape-guarded, non-blocking. No flip-path wait (92), no
+// bit0 gate (93: FRAME_IN_PROGRESS constant under periodic).
 // This function only samples presentation state per flip
 // (read-only): submits, overwrite-live proxy (flip submitted
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX106PresentReceipt.
+// irq State, published flush-only as WEX107TeReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -664,7 +667,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=106.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=107.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -723,7 +726,7 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     __atomic_store_n(&r[13],state,__ATOMIC_RELAXED);
     const uint32_t coeff=io.read(0x49010),offset=io.read(0x49050);
     const uint32_t surf=io.read(0x7019C),live=io.read(0x701AC);
-    // Stage106 presentation sampling (read-only, per flip).
+    // Stage107 presentation sampling (read-only, per flip).
     {
         auto &st=display13FBIRQ.state;
         const uint64_t submits=__atomic_add_fetch(
@@ -806,12 +809,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st106=display13FBIRQ.state;
+     auto &st107=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st106.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st107.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st106.maxFlipExecUs,&maxUs,execUs,false,
+         &st107.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -1169,7 +1172,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX106BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX107BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta

@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage106 flip software-completion, latch-gated (101 depth accounting)
+    // Stage107 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage106 presentation timing evidence + latch gate.
+    // Stage107 TE phase-lock evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,6 +126,20 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
+    // Stage107 TE phase lock: on each pipe0 vblank (TE edge
+    // proxy) once vblanks>=1800 (~30s, boot window untouched),
+    // issue dual-port DSI FRAME_UPDATE_REQUEST (FRMCTL bit31)
+    // back-to-back A then C, preserving periodic bit29, so
+    // both links request the TE-gated transfer at the same
+    // phase instead of drifting on independent periodic
+    // timers. Non-blocking IRQ-context RMW only; no flip-path
+    // wait (92 closed), no bit0 gate (93: FRAME_IN_PROGRESS
+    // constant 1 under periodic). Shape guard per port:
+    // (x&0x5FFFFFFE)==0 and bit29 set, else zero writes.
+    uint64_t teKickFired {},teKickSkippedShape {},
+        teKickSkippedBoot {};
+    uint32_t teFrmctlPreA {},teFrmctlPreC {},
+        teFrmctlPostA {},teFrmctlPostC {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
@@ -678,6 +692,25 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 s.lastVblankUs[p]=nowUs;
             }
         }
+        if(p==0 && (raw&1)) { // Stage107 TE phase lock.
+            if(s.vblanks[0]<1800)++s.teKickSkippedBoot;
+            else {
+                const uint32_t fa=io.read(0x6B034),
+                    fc=io.read(0x6B834);
+                if(fa==UINT32_MAX || fc==UINT32_MAX ||
+                   (fa&0x5FFFFFFEU) || (fc&0x5FFFFFFEU) ||
+                   !(fa&0x20000000U) || !(fc&0x20000000U))
+                    ++s.teKickSkippedShape;
+                else {
+                    io.write(0x6B034,(fa&~1U)|0x80000000U);
+                    io.write(0x6B834,(fc&~1U)|0x80000000U);
+                    s.teFrmctlPreA=fa;s.teFrmctlPreC=fc;
+                    s.teFrmctlPostA=io.read(0x6B034);
+                    s.teFrmctlPostC=io.read(0x6B834);
+                    ++s.teKickFired;
+                }
+            }
+        }
         if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
         if(p==0) { // Stage101 depth-drain, cadence ~30/s.
             const uint64_t depth=__atomic_load_n(&s.pendingDepth,
@@ -697,23 +730,11 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                     __ATOMIC_RELAXED)+2) {
                 const uint32_t surf=io.read(0x7019C),
                     live=io.read(0x701AC);
-                // Stage106 latch gate: release the synthesized
-                // completion only once hardware has latched
-                // SURF into SURFLIVE, so WindowServer cannot
-                // recycle/overwrite the surface still being
-                // scanned out. Non-blocking: hold to the next
-                // vblank, stamp untouched. Bounded escape at
-                // age>stamp+8 vblanks synthesizes anyway
-                // (earlyForced) so depth cannot starve WS.
-                const bool latched=surf!=UINT32_MAX &&
-                    surf==live;
-                const bool forced=s.vblanks[0]>
-                    __atomic_load_n(&s.pendingVblank,
-                        __ATOMIC_RELAXED)+8;
-                if(!latched && !forced) {
-                    ++s.holdLatch;
-                } else {
-                if(!latched)++s.earlyForced;
+                // Stage107: 106 latch gate removed (holdLatch
+                // stayed 0 over two boots; SURF always already
+                // latched at synthesis). Back to 101 immediate
+                // synthesis; surf/live kept for classification.
+                {
                 s.lastSurf=surf;s.lastSurflive=live;
                 s.lastPlaneCtl=io.read(0x70180);
                 e.pipe|=1U<<3; // native flip completion, pipe0
