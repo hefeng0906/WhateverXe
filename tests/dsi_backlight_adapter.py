@@ -70,7 +70,7 @@ int main(){
  xe.dsiRuntimePower.failed=false;awake=true;xe.dsiRuntimePower.sleeping=false;xe.dsiStopAttempted=false;xe.dsiBacklight.profTransport=1;
  xe.dsiBacklight.dcsOutcome=0xFF;xe.dsiBacklight.panelOutcome=0x3FFF;
  auto dcs0=xe.dcsSent;
- // Stage114: runtime bklt queues async (publisher S1
+ // Stage115: runtime bklt queues async (publisher S1
  // send), no synchronous DCS, pending+seq recorded.
  assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
  assert(xe.dsiBacklight.bkltPending==1 && xe.dsiBacklight.bkltSeq==1);

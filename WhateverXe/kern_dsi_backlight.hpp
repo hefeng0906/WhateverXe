@@ -39,7 +39,7 @@ struct Backlight {
     // 256 11A 512 11C 1024 29A 2048 29C 4096 drainA 8192 drainC;
     // 0x3FFF = full success, stops retrying.
     uint32_t panelAttempts {},panelOutcome {},panelErrorA {},panelErrorC {};
-    // Stage114 brightness formalization: 113 settled DCS
+    // Stage115 brightness formalization: 113 settled DCS
     // acceptance (S1 dual-port LP fe+51, long latch
     // 0x0FFF/0x02AA, Feng saw bright/dark). Probe removed.
     // Runtime bklt requests queue here (coalesced to latest)

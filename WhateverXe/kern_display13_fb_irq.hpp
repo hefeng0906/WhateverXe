@@ -91,7 +91,7 @@ struct State {
     uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
-    // Stage114 flip software-completion (101 depth accounting,
+    // Stage115 flip software-completion (101 depth accounting,
     // (98) cadence-tuned full-course: every org-success flip
     // increments pendingDepth (97's single slot swallowed 21
     // flips while pending, starving WindowServer surface
@@ -114,7 +114,7 @@ struct State {
         hwCompletions {},softCompletions {},softSurfLive {},
         softSurfStale {},maxDepth {},wouldSoft {},
         flipSeqMirror {};
-    // Stage114 presentation evidence (106 sampling retained).
+    // Stage115 presentation evidence (106 sampling retained).
     // presentSubmits/overwriteLive/dsl/surf sampled per flip
     // (lifecycle); pendingOnSubmit at arm; holdLatch counts
     // vblanks synthesis was held for SURF!=SURFLIVE;
@@ -126,11 +126,15 @@ struct State {
         maxFlipExecUs {};
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
-    // Stage114 bklt async mirrors, flush-only in
-    // WEX114BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // Stage115 bklt async mirrors, flush-only in
+    // WEX115BkltReceipt [21]=bkltState [22]=bkltOutcome
     // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
     uint64_t bkltState {},bkltOutcome {},bkltLevel {},
         bkltExtra {},bkltCredits {};
+    // Stage115 menu contract: get bklt calls/donor-ok/
+    // synthesized, last donor result|value<<32.
+    uint64_t getBkltCalls {},getBkltDonorOk {},
+        getBkltSynth {},getBkltLast {};
     uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
         syncFrmctlPostA {},syncFrmctlPostC {};
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};

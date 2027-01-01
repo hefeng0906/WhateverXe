@@ -475,7 +475,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX114InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX115InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -510,9 +510,9 @@ private:
     // Stage87 pipe gamma/CSC bypass receipt 32 words; layout in
     // lifecycle dsiG99ColorBypass.
     uint64_t dsiG99Phys[32] {},dsiG99PhysStaging[32] {};
-    // Stage114 bklt/presentation receipt 32 words; layout in
-    // boot.inc flush (WEX114BkltReceipt).
-    uint64_t dsiG114Bklt[32] {},dsiG114BkltStaging[32] {};
+    // Stage115 bklt/presentation receipt 32 words; layout in
+    // boot.inc flush (WEX115BkltReceipt).
+    uint64_t dsiG115Bklt[32] {},dsiG115BkltStaging[32] {};
     // Stage87 cursor org receipt 32 words; layout in lifecycle
     // wrapDSICursorImage/State + dsiG99CursorSample.
     uint64_t dsiG99Cursor[32] {},dsiG99CursorStaging[32] {};
@@ -755,7 +755,7 @@ private:
     bool processDSINativeWriters(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDSINativeTransactions(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13NativeAttributes(KernelPatcher &,size_t,mach_vm_address_t,size_t);
-    mach_vm_address_t orgDSIAttributes[4] {};
+    mach_vm_address_t orgDSIAttributes[5] {};
     mach_vm_address_t display13FramebufferEvent {},hostFramebufferEvent {};
     uint32_t dsiWakeDegraded {},dsiWakeIncomplete {},dsiWakeRejections {};
     bool hostSleepReady {},hostWakeRecoveryReady {};
@@ -769,6 +769,7 @@ private:
     static uint32_t wrapDSISetStream(IOService *,IOService *,OSObject *,const void *);
     static uint32_t wrapDSISetAttribute(IOService *,uint32_t,uintptr_t);
     static uint32_t wrapDSISetConnectionAttribute(IOService *,int32_t,uint32_t,uintptr_t);
+    static uint32_t wrapDSIGetConnectionAttribute(IOService *,int32_t,uint32_t,uintptr_t *);
     static uint32_t wrapDisplay13SetPowerState(IOService *,uint32_t);
     mach_vm_address_t orgDSITransaction[5] {};
     static int beginDSIFramebufferWriter(IOService *);

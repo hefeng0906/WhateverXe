@@ -223,17 +223,21 @@ bool XE::processDisplay13NativeAttributes(KernelPatcher &patcher,size_t index,ma
         "__ZN21AppleIntelFramebuffer12setAttributeEjm",
         "__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm",
         "__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj",
-        "__ZN31AppleIntelFramebufferController11hwSetStreamEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2"};
-    const uint32_t offsets[]={0x3331E,0x352D4,0x24DE8,0x50DB0};
+        "__ZN31AppleIntelFramebufferController11hwSetStreamEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",
+        "__ZN21AppleIntelFramebuffer25getAttributeForConnectionEijPm"};
+    const uint32_t offsets[]={0x3331E,0x352D4,0x24DE8,0x50DB0,0x34692};
     const uint8_t entries[][20]={
         {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,0x48,0xFF,0x05},
         {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,0x48,0xFF,0x05},
         {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x53,0x50,0x41,0x89,0xF6,0x49,0x89,0xFF,0x48,0xFF,0x05,0xF1},
-        {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0x68,0x01,0x00,0x00}};
+        {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0x68,0x01,0x00,0x00},
+        // Stage115 get bklt: only first 8 entry bytes are
+        // donor-verified (frontend table); rest unchecked.
+        {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0,0,0,0,0,0,0,0,0,0,0,0}};
     if(!display13FramebufferRequested || size<0x50DC4)return false;
-    for(unsigned i=0;i<4;++i) {
+    for(unsigned i=0;i<5;++i) {
         const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbols[i],address,size);patcher.clearError();
-        if(fn!=address+offsets[i] || memcmp(reinterpret_cast<void *>(fn),entries[i],20))return false;
+        if(fn!=address+offsets[i] || memcmp(reinterpret_cast<void *>(fn),entries[i],i==4?8:20))return false;
     }
     // Native prepareToExitSleep / prepareToEnterWake call the same imported
     // IOFramebuffer::handleEvent with DidWake(true) and DidPowerOn(nullptr).
@@ -270,6 +274,7 @@ bool XE::processDisplay13NativeAttributes(KernelPatcher &patcher,size_t index,ma
         {symbols[0],wrapDSISetAttribute,orgDSIAttributes[0]},
         {symbols[1],wrapDSISetConnectionAttribute,orgDSIAttributes[1]},
         {symbols[2],wrapDisplay13SetPowerState,orgDSIAttributes[2]},
-        {symbols[3],wrapDSISetStream,orgDSIAttributes[3]}};
+        {symbols[3],wrapDSISetStream,orgDSIAttributes[3]},
+        {symbols[4],wrapDSIGetConnectionAttribute,orgDSIAttributes[4]}};
     const bool ready=patcher.routeMultiple(index,routes,arrsize(routes),address,size);patcher.clearError();return ready;
 }

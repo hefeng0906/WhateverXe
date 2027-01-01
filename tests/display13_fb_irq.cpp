@@ -15,7 +15,7 @@ struct IO {
         r[Master]=r[GfxMaster]=0;r[DDIControl]=0x3300;r[0x64100]=r[0x64000]=0;
         r[TCControl]=r[NorthControl]=0;
         r[0xC4004]=~0U;r[0xC4008]=r[0xC400C]=0;
-        // Stage114: collect() is back to 101 behaviour and must
+        // Stage115: collect() is back to 101 behaviour and must
         // not touch dual-port FRMCTL on pipe0 vblank (108 TE
         // lock removed); seed firmware shape (A periodic
         // bit29+bit0, C bit0 only) to prove both registers
@@ -632,7 +632,7 @@ int main() {
      assert(e.pipe==1 && !s.dsbCompletions[0]);
      assert(io.r[PipeIIR(0)]==(1U<<13));}
     {IO io;State s;assert(enable(io,s)==Status::Complete);
-     // Stage114: pipe0 vblank collect() writes no FRMCTL
+     // Stage115: pipe0 vblank collect() writes no FRMCTL
      // (108 per-vblank bit31 TE lock removed, falsified;
      // CABC counters are bklt-context, stay zero here).
      io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;

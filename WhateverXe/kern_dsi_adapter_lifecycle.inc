@@ -248,7 +248,7 @@ __attribute__((noinline)) void XE::dsiG75Capture(unsigned slot,bool post) {
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage114: base 101 restored (110 C-port periodic removal
+// Stage115: base 101 restored (110 C-port periodic removal
 // falsified: syncCAlreadyOff=1350, postC bit29=0, flicker
 // unchanged, dual-link sync closed). Guard asserts periodic
 // bit29 on both ports as 91/101. Single variable vs 101 is
@@ -323,11 +323,11 @@ __attribute__((noinline)) void XE::dsiG76FrmctlGuard() {
         uint64_t(preA)|(uint64_t(preC)<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&h[28],
         uint64_t(postA)|(uint64_t(postC)<<32),__ATOMIC_RELAXED);
-    auto &st114=display13FBIRQ.state;
-    __atomic_store_n(&st114.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st114.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
-    __atomic_store_n(&st114.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
-    __atomic_store_n(&st114.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
+    auto &st115=display13FBIRQ.state;
+    __atomic_store_n(&st115.syncFrmctlPreA,preA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st115.syncFrmctlPreC,preC,__ATOMIC_RELAXED);
+    __atomic_store_n(&st115.syncFrmctlPostA,postA,__ATOMIC_RELAXED);
+    __atomic_store_n(&st115.syncFrmctlPostC,postC,__ATOMIC_RELAXED);
 }
 
 // Stage79 record-only true-PPS audit (zero writes). Stage78
@@ -634,7 +634,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage114: base 101 colour path (105 white clamped to ~64
+// Stage115: base 101 colour path (105 white clamped to ~64
 // still flickers, CSC clamp removed; gamma+CSC enable
 // bits31:30 cleared per flip exactly as 86-102B, coefficients
 // never programmed, zero-coefficient CSC never enabled).
@@ -647,7 +647,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX114BkltReceipt.
+// irq State, published flush-only as WEX115BkltReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -669,7 +669,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // [27]=earlyForced|dslMin<<32 (boot.inc)
 // [28]=dslMax|armedFrmcount<<32 (boot.inc)
 // [29]=surfA|surfB<<32 (boot.inc)
-// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=114.
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=115.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
@@ -811,12 +811,12 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     {uint64_t flipT1=0;clock_get_uptime(&flipT1);
      absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
-     auto &st114=display13FBIRQ.state;
+     auto &st115=display13FBIRQ.state;
      const uint64_t execUs=flipNs/1000;
-     uint64_t maxUs=__atomic_load_n(&st114.maxFlipExecUs,
+     uint64_t maxUs=__atomic_load_n(&st115.maxFlipExecUs,
          __ATOMIC_RELAXED);
      while(execUs>maxUs && !__atomic_compare_exchange_n(
-         &st114.maxFlipExecUs,&maxUs,execUs,false,
+         &st115.maxFlipExecUs,&maxUs,execUs,false,
          __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
@@ -1093,7 +1093,7 @@ void XE::sendDSIDCSBrightness() {
     portA.credits(b.dcsCreditsA);portC.credits(b.dcsCreditsC);
 }
 
-// Stage114: brightness formalization. 113 settled DCS
+// Stage115: brightness formalization. 113 settled DCS
 // acceptance: S1 morphology only (dual-port LP fe+51,
 // same shape as bklt path), 0x0FFF/0x02AA long latch,
 // Feng reported bright/dark change over a full round.
@@ -1106,7 +1106,7 @@ void XE::sendDSIDCSBrightness() {
 // reassert/BTA ordering preserved). Precheck-empty
 // zero-write as stage74; drain proves FIFO empty, not
 // acceptance (113 proved acceptance). Receipt mirrors
-// flush-only in WEX114BkltReceipt [21..23,26,27].
+// flush-only in WEX115BkltReceipt [21..23,26,27].
 __attribute__((noinline)) uint32_t XE::sendDSIBkltLevel(
         uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
@@ -1277,7 +1277,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX114BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX115BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
@@ -1423,7 +1423,7 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         (!adlnWriterMappingBound()?16384U:0);
     dsiBacklight.lastReqBranch=complete?0:!owned?3:!accepted?4:5;
     if(!complete)++dsiBacklight.reqRejected;
-    // Stage114: 94 Dry-Run retired (113 DCS acceptance
+    // Stage115: 94 Dry-Run retired (113 DCS acceptance
     // settled). Boot-window bklt (DCS/panel incomplete)
     // stays synchronous physical send + INIT reassert;
     // runtime bklt queues coalesced latest for publisher
@@ -1474,6 +1474,33 @@ uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint
 }
 
 
+
+// Stage115 menu contract: slider grey = UI never generated
+// a bklt set (114 seq zero growth). Wrap donor get bklt:
+// record call/result/value; if donor fails on the DSI
+// target, synthesize success with requested (0..65535,
+// same value donor getter returns from controller+E58).
+// Donor success passes through untouched.
+uint32_t XE::wrapDSIGetConnectionAttribute(IOService *fb,int32_t connection,uint32_t attribute,uintptr_t *value) {
+    const auto result=FunctionCast(wrapDSIGetConnectionAttribute,callbackXE->orgDSIAttributes[4])(fb,connection,attribute,value);
+    if(attribute!=0x626B6C74 || connection!=0 || !value ||
+       !callbackXE->adlnOutputWiring.dsi || !fb ||
+       fb->getMetaClass()->getClassSize()<0x4B90)return result;
+    DSIModeScope scope(fb);if(!scope.lock)return result;
+    if(!dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb)))return result;
+    auto &st=display13FBIRQ.state;
+    __atomic_add_fetch(&st.getBkltCalls,1,__ATOMIC_RELAXED);
+    __atomic_store_n(&st.getBkltLast,
+        uint64_t(result)|(uint64_t(uint32_t(*value))<<32),
+        __ATOMIC_RELAXED);
+    if(result==kIOReturnSuccess) {
+        __atomic_add_fetch(&st.getBkltDonorOk,1,__ATOMIC_RELAXED);
+        return result;
+    }
+    *value=callbackXE->dsiBacklight.requested;
+    __atomic_add_fetch(&st.getBkltSynth,1,__ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
 
 bool XE::failedDSIWakeFor(IOService *fb) const {
     if((!__atomic_load_n(&dsiWakeDegraded,__ATOMIC_ACQUIRE) &&
