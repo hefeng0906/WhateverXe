@@ -45,17 +45,20 @@ struct Backlight {
     // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
     // is the floor for any positive request (4081 maps to
     // 255, too dim to judge); zero stays zero.
-    // Stage102 half brightness: pure-white-only flicker
-    // (grey immune) points at OLED ABL/peak-power
-    // oscillation at the floored 0x0555 panel level.
-    // Halving the macOS bklt request (4081) would be
-    // swallowed by the floor, so halve the DCS level
-    // itself: boot level 0x0555 -> 0x02AA, full range
-    // scaled likewise. Single variable vs stage101.
+    // Stage102B above-floor DCS probe: stage102 halved
+    // the DCS level (0x0555 -> 0x02AA) yet the panel did
+    // not dim at all, so ABL is untested, not falsified.
+    // Either the panel clamps DBV at the 0x0555 floor or
+    // DCS 0x51 was never accepted. Fixed probe level
+    // 0x0AAA (2x floor, 67% of 4095) for any positive
+    // request splits the two: brighter = floor clamp,
+    // unchanged = DCS not accepted. Base is stage101
+    // (102 half-brightness removed); single variable.
+    // Short observation only; overbright/hot -> power
+    // off, rollback stage101.
     static uint32_t dcsLevelFor(uint32_t requested) {
         if(!requested)return 0;
-        const auto mapped=uint32_t((uint64_t(requested)*4095+32767)/65535);
-        return (mapped<0x0555?0x0555:mapped)/2;
+        return 0x0AAA;
     }
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
         ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;
