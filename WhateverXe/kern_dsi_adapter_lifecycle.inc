@@ -629,63 +629,48 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
-// Stage87 pipe gamma bypass + Stage105 CSC fixed 0.25 latch.
-// 86 proved donor reopens pipe gamma (LUT unprogrammed) and
-// clearing GAMMA_MODE bits31:30 per flip lights the panel;
-// CSC mode/coeffs were zero, never enabled. Pure-white-only
-// flicker survived 100/101 cadence, 102/102B DCS probes and
-// the 103 clamp at 0x0E70 (white ~230, registers proven, Feng
-// unsure white dimmed); 104 dose stepping executed fully but
-// its 20s low-dose windows were never observed (anchor took
-// ~28min on an idle desktop), so 105 removes the time window:
-// base 103, single variable diagonal scale 0x0400 latched
-// from boot, no stepping, no restore. Encoding per i915 ilk
-// CSC: exponent bits14:12=0, 9-bit mantissa field bits11:3,
-// value=field/512; 0x0400=128/512=0.25, white 255 -> ~64.
-// Grey+still flickers falsifies brightness/full-code/ABL;
-// grey+no flicker proves a brightness threshold; no grey
-// proves CSC bypass. Packing per ilk_update_pipe_csc:
-// 49010=c0<<16|c1, 49014=c2<<16, 49018=c3<<16|c4,
-// 4901C=c5<<16, 49020=c6<<16|c7, 49024=c8<<16; diagonal
-// c0=c4=c8=0x0400, rest zero.
-// PREOFF 49030/34/38 and POSTOFF 49040/44/48 cleared.
-// MODE 49028: bit31 pipe CSC enable, bit30 output CSC
-// enable (coeffs at 49050+ are zero: NEVER set bit30),
-// bits2/1/0 black-offset/position/YUV cleared, other bits
-// preserved. Coefficients/offsets are written BEFORE the
-// enable write in the same call, never enable zero coeffs.
-// Program once; afterwards only guard MODE (coeff reads may
-// disarm double-buffer arming, WA1184 class), reprogram if
-// MODE drops. Program cap 128 fails safe to 101 behaviour.
-// Gamma bits31:30 still cleared every flip as in 86-102B.
+// Stage106 presentation timing: base 101 colour path restored
+// (105 proved white clamped to ~64 still flickers, so the CSC
+// clamp is removed; gamma+CSC enable bits31:30 cleared per
+// flip exactly as 86-102B, coefficients never programmed,
+// zero-coefficient CSC never enabled). Single variable vs 101
+// is in collect(): soft flip completion is released only
+// after hardware latch (PLANE_SURF==PLANE_SURFLIVE), with a
+// bounded forced escape so WindowServer cannot starve.
+// This function only samples presentation state per flip
+// (read-only): submits, overwrite-live proxy (flip submitted
+// while SURF already equals SURFLIVE, i.e. no latch pending
+// and the live surface may be reused in place), DSL range,
+// distinct SURF addresses, armed FRMCOUNT. Counters live in
+// irq State, published flush-only as WEX106PresentReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
 // [3]=latestGammaPre|latestGammaPost<<32
 // [4]=firstCscPre|firstCscPost<<32
 // [5]=latestCscPre|latestCscPost<<32
-// [6]=cscModeWrites|guardFails<<32
-// [7]=gammaReopen|cscModeDrops<<32
-// [8]=coeff49010|preoff49030<<32 latest
+// [6]=cscWrites|guardFails<<32
+// [7]=gammaReopen|cscReopen<<32
+// [8]=cscCoeff0(0x49010)|cscOffset0(0x49050)<<32 latest
 // [9]=bottomColor(0x70034)|planeSurf(0x7019C)<<32
 // [10]=planeSurflive(0x701AC)|ioModeA(0x6B094)<<32
 // [11]=ioModeC(0x6B894)|lastReason<<32
 // [12]=frmctlA|frmctlC<<32
-// [13]=state: bit0 gammaSeenClear bit1 cscSeenEnabled
-//      bit2 cscProgrammed
-// [14]=firstCoeff49010|firstPreoff49030<<32
+// [13]=state: bit0 gammaSeenClear bit1 cscSeenClear
+// [14]=firstCoeff0|firstOffset0<<32
 // [15..24]=95/101 evidence (boot.inc)
-// [25]=cscReasserts|programs<<32
-// [26]=coeff49018|coeff49024<<32 latest
-// [27]=pipeMisc70030|preoff49030<<32 latest [31]=105.
+// [25]=presentSubmits|overwriteLive<<32 (boot.inc)
+// [26]=pendingOnSubmit|holdLatch<<32 (boot.inc)
+// [27]=earlyForced|dslMin<<32 (boot.inc)
+// [28]=dslMax|armedFrmcount<<32 (boot.inc)
+// [29]=surfA|surfB<<32 (boot.inc)
+// [30]=surfliveLast|maxFlipExecUs<<32 (boot.inc) [31]=106.
 // Post = readback after write, or pre when no write needed.
 __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     struct IO:Display13FBBootIO {
         IO(IOMemoryMap *m):Display13FBBootIO{m}{}
         void write(uint32_t reg,uint32_t value) {
-            if(reg==0x4A480 || reg==0x49028 ||
-               (reg>=0x49010 && reg<=0x49024 && !(reg&3)) ||
-               (reg>=0x49030 && reg<=0x49048 && !(reg&3)))
+            if(reg==0x4A480 || reg==0x49028)
                 *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;
         }
     } io{display13FBPower.map};
@@ -693,9 +678,8 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
     __atomic_store_n(&r[0],1,__ATOMIC_RELAXED);
     const uint64_t checks=__atomic_add_fetch(&r[1],1,__ATOMIC_RELAXED)
         &0xFFFFFFFFULL;
-    static const uint32_t regs[]={0x4A480,0x49028,0x49010,0x49014,
-        0x49018,0x4901C,0x49020,0x49024,0x49030,0x49034,0x49038,
-        0x49040,0x49044,0x49048,0x70030,0x70034,0x7019C,0x701AC,
+    static const uint32_t regs[]={0x4A480,0x49028,0x49010,0x49050,
+        0x70000,0x70034,0x70040,0x7019C,0x701AC,
         0x6B094,0x6B894,0x6B034,0x6B834};
     uint32_t reason=0;
     if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403)
@@ -728,65 +712,64 @@ __attribute__((noinline)) void XE::dsiG99ColorBypass() {
         __atomic_add_fetch(&cr[16],1+(1ULL<<32),
             __ATOMIC_RELAXED);
     }
-    // Stage105 CSC latch: desired mode bit31 only.
-    const uint32_t cWant=(cPre&~0xC0000007U)|0x80000000U;
-    const uint64_t programs=
-        __atomic_load_n(&r[25],__ATOMIC_RELAXED)>>32;
-    if(cPre!=cWant && programs<128) {
+    if(cPre&0xC0000000U) {
         if(state&2)__atomic_add_fetch(&r[7],1ULL<<32,__ATOMIC_RELAXED);
-        if(!(state&4)) {
-            // Coefficients first, enable last. Disable both
-            // CSCs while programming so no frame can pass
-            // through a half-written or zero matrix.
-            io.write(0x49028,cPre&~0xC0000007U);
-            static const uint32_t coeffRegs[]={0x49010,0x49014,
-                0x49018,0x4901C,0x49020,0x49024};
-            static const uint32_t coeffVals[]={0x04000000U,0,
-                0x00000400U,0,0,0x04000000U};
-            for(unsigned i=0;i<6;++i)
-                io.write(coeffRegs[i],coeffVals[i]);
-            static const uint32_t offRegs[]={0x49030,0x49034,
-                0x49038,0x49040,0x49044,0x49048};
-            for(unsigned i=0;i<6;++i)io.write(offRegs[i],0);
-            state|=4;
-            __atomic_add_fetch(&r[25],1ULL<<32,__ATOMIC_RELAXED);
-        }
-        io.write(0x49028,cWant);
+        io.write(0x49028,cPre&~0xC0000000U);
         cPost=io.read(0x49028);
         __atomic_add_fetch(&r[6],1,__ATOMIC_RELAXED);
-        __atomic_add_fetch(&r[25],1,__ATOMIC_RELAXED);
-        if(!(cPost&0x80000000U) || (cPost&0x40000000U))
-            state&=~4ULL; // enable did not stick: reprogram
     }
     if(!(gPost&0xC0000000U))state|=1;
-    if((cPost&0x80000000U) && !(cPost&0x40000000U))state|=2;
+    if(!(cPost&0xC0000000U))state|=2;
     __atomic_store_n(&r[13],state,__ATOMIC_RELAXED);
-    const uint32_t coeff=io.read(0x49010),preoff=io.read(0x49030);
+    const uint32_t coeff=io.read(0x49010),offset=io.read(0x49050);
+    const uint32_t surf=io.read(0x7019C),live=io.read(0x701AC);
+    // Stage106 presentation sampling (read-only, per flip).
+    {
+        auto &st=display13FBIRQ.state;
+        const uint64_t submits=__atomic_add_fetch(
+            &st.presentSubmits,1,__ATOMIC_RELAXED);
+        if(surf!=UINT32_MAX && surf==live)
+            __atomic_add_fetch(&st.overwriteLive,1,__ATOMIC_RELAXED);
+        const uint32_t dsl=io.read(0x70000);
+        if(dsl!=UINT32_MAX) {
+            if(submits==1 || dsl<__atomic_load_n(&st.dslMin,
+                    __ATOMIC_RELAXED))
+                __atomic_store_n(&st.dslMin,dsl,__ATOMIC_RELAXED);
+            if(dsl>__atomic_load_n(&st.dslMax,__ATOMIC_RELAXED))
+                __atomic_store_n(&st.dslMax,dsl,__ATOMIC_RELAXED);
+        }
+        const uint32_t surfA=__atomic_load_n(&st.surfA,
+            __ATOMIC_RELAXED);
+        if(surf!=UINT32_MAX && surf!=surfA) {
+            if(!surfA)__atomic_store_n(&st.surfA,surf,
+                __ATOMIC_RELAXED);
+            else __atomic_store_n(&st.surfB,surf,__ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&st.surfliveLast,live,__ATOMIC_RELAXED);
+        __atomic_store_n(&st.armedFrmcount,io.read(0x70040),
+            __ATOMIC_RELAXED);
+    }
     if(checks==1) {
         __atomic_store_n(&r[2],uint64_t(gPre)|(uint64_t(gPost)<<32),
             __ATOMIC_RELAXED);
         __atomic_store_n(&r[4],uint64_t(cPre)|(uint64_t(cPost)<<32),
             __ATOMIC_RELAXED);
-        __atomic_store_n(&r[14],uint64_t(coeff)|(uint64_t(preoff)<<32),
+        __atomic_store_n(&r[14],uint64_t(coeff)|(uint64_t(offset)<<32),
             __ATOMIC_RELAXED);
     }
     __atomic_store_n(&r[3],uint64_t(gPre)|(uint64_t(gPost)<<32),
         __ATOMIC_RELAXED);
     __atomic_store_n(&r[5],uint64_t(cPre)|(uint64_t(cPost)<<32),
         __ATOMIC_RELAXED);
-    __atomic_store_n(&r[8],uint64_t(coeff)|(uint64_t(preoff)<<32),
+    __atomic_store_n(&r[8],uint64_t(coeff)|(uint64_t(offset)<<32),
         __ATOMIC_RELAXED);
     __atomic_store_n(&r[9],uint64_t(io.read(0x70034))|
-        (uint64_t(io.read(0x7019C))<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[10],uint64_t(io.read(0x701AC))|
+        (uint64_t(surf)<<32),__ATOMIC_RELAXED);
+    __atomic_store_n(&r[10],uint64_t(live)|
         (uint64_t(io.read(0x6B094))<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&r[11],io.read(0x6B894),__ATOMIC_RELAXED);
     __atomic_store_n(&r[12],uint64_t(io.read(0x6B034))|
         (uint64_t(io.read(0x6B834))<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[26],uint64_t(io.read(0x49018))|
-        (uint64_t(io.read(0x49024))<<32),__ATOMIC_RELAXED);
-    __atomic_store_n(&r[27],uint64_t(io.read(0x70030))|
-        (uint64_t(preoff)<<32),__ATOMIC_RELAXED);
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
@@ -819,7 +802,17 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
     if(g75Seq)callbackXE->dsiG79TeSample();
     if(g75Seq)callbackXE->dsiG76FrmctlGuard();
     if(g75Seq)callbackXE->dsiG99ColorBypass();
+    uint64_t flipT0=0,flipNs=0;clock_get_uptime(&flipT0);
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
+    {uint64_t flipT1=0;clock_get_uptime(&flipT1);
+     absolutetime_to_nanoseconds(flipT1-flipT0,&flipNs);
+     auto &st106=display13FBIRQ.state;
+     const uint64_t execUs=flipNs/1000;
+     uint64_t maxUs=__atomic_load_n(&st106.maxFlipExecUs,
+         __ATOMIC_RELAXED);
+     while(execUs>maxUs && !__atomic_compare_exchange_n(
+         &st106.maxFlipExecUs,&maxUs,execUs,false,
+         __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}}
     if(g75Seq && result==kIOReturnSuccess)
         callbackXE->dsiG99FrameSample();
     if(result==kIOReturnSuccess) {
@@ -830,6 +823,8 @@ uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t opt
             &irq99.pendingDepth,1,__ATOMIC_RELAXED);
         __atomic_add_fetch(&irq99.pendingArmed,1,
             __ATOMIC_RELAXED);
+        if(depth99>1)__atomic_add_fetch(
+            &irq99.pendingOnSubmit,1,__ATOMIC_RELAXED);
         if(depth99==1)
             __atomic_store_n(&irq99.pendingVblank,
                 __atomic_load_n(&irq99.vblanks[0],
@@ -1174,7 +1169,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX105BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX106BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
