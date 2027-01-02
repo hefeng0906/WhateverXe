@@ -314,6 +314,7 @@ private:
     void dsiGateG23Backing(IOService *that);
     void flushDSIGateReceipt();
     void flushDSIG64Receipts(IORegistryEntry *root);
+    void flushDSI124Census(uint64_t *pr);
     void dsiG15Mark(XELP::DSI::Gate::Stage stage,uint32_t result=0,
                     uint32_t ownershipAdd=0);
     void dsiG15Own(uint32_t ownershipAdd);

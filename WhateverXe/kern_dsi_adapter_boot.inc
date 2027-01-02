@@ -37,6 +37,130 @@ static void dsiGateSaturatingInc(uint64_t *counter) {
 // stays inside the 2048-byte stack budget (CI199: 2184). Called
 // only from flushDSIGateReceipt with dsiGatePublishLock held;
 // lock ordering and publication order are unchanged.
+// Stage124fix stack split (CI223 frame 2168 > 2048):
+// census receipt words [57..79] publish from their own
+// noinline frame; called only from flushDSIG64Receipts
+// with dsiGatePublishLock held, order unchanged.
+__attribute__((noinline)) void XE::flushDSI124Census(
+        uint64_t *pr) {
+    // Stage124 read-only census [57..79]:
+    // [57]=samples|guardFails<<32 [58]=firstMs
+    // [59]=lastMs [60]=frmcountFirst|frmcountLast<<32
+    // [61]=vblanksFirst [62]=vblanksLast
+    // [63]=gammaMode first|last<<32
+    // [64]=gammaMode min|max<<32
+    // [65]=gammaChanged|cscChanged<<32
+    // [66]=cscMode first|last<<32 [67]=csc min|max<<32
+    // [68]=planeColor first|last<<32
+    // [69]=plane min|max<<32
+    // [70]=planeChanged|coeffChanged<<32
+    // [71]=coeff0 first|last<<32
+    // [72]=offset0 first|last<<32
+    // [73]=postIdx|postData<<32 (latest)
+    // [74]=preIdx|preData<<32 (latest)
+    // [75]=postDataChanged|preDataChanged<<32
+    // [76]=frmctlAsymBit0|asymBit31<<32
+    // [77]=frmctlA|frmctlC<<32 (latest)
+    // [78]=censusDslMin|dslMax<<32
+    // [79]=bottomColor first|last<<32.
+    {
+        auto pair32=[](uint32_t a,uint32_t b){
+            return uint64_t(a)|(uint64_t(b)<<32);};
+        __atomic_store_n(&pr[57],pair32(
+            uint32_t(__atomic_load_n(&dsiCensusSamples,
+                __ATOMIC_RELAXED)),
+            uint32_t(__atomic_load_n(&dsiCensusGuardFails,
+                __ATOMIC_RELAXED))),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[58],__atomic_load_n(
+            &dsiCensusFirstMs,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[59],__atomic_load_n(
+            &dsiCensusLastMs,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[60],pair32(
+            __atomic_load_n(&dsiCensusFrmFirst,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusFrmLast,
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[61],__atomic_load_n(
+            &dsiCensusVblanksFirst,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&pr[62],__atomic_load_n(
+            &dsiCensusVblanksLast,__ATOMIC_RELAXED),
+            __ATOMIC_RELAXED);
+        // gamma [63..64], csc [66..67], plane [68..69];
+        // changed counts ride [65] and [70] below.
+        static const unsigned censusSlot[3]={63,66,68};
+        for(unsigned i=0;i<3;++i) {
+            __atomic_store_n(&pr[censusSlot[i]],pair32(
+                __atomic_load_n(&dsiCensusFirst[i],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusLast[i],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[censusSlot[i]+1],pair32(
+                __atomic_load_n(&dsiCensusMin[i],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusMax[i],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&pr[65],pair32(
+            __atomic_load_n(&dsiCensusChanged[0],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusChanged[1],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[70],pair32(
+            __atomic_load_n(&dsiCensusChanged[2],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusAuxChanged[0],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[71],pair32(
+            __atomic_load_n(&dsiCensusAuxFirst[0],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusAuxLast[0],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[72],pair32(
+            __atomic_load_n(&dsiCensusAuxFirst[1],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusAuxLast[1],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[73],pair32(
+            __atomic_load_n(&dsiCensusPal[0],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusPal[1],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[74],pair32(
+            __atomic_load_n(&dsiCensusPal[2],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusPal[3],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[75],pair32(
+            __atomic_load_n(&dsiCensusPalChanged[0],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusPalChanged[1],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[76],pair32(
+            __atomic_load_n(&dsiCensusAsym0,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusAsym31,
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[77],pair32(
+            __atomic_load_n(&dsiCensusFrmctlA,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusFrmctlC,
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[78],pair32(
+            __atomic_load_n(&dsiCensusDslMin,
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusDslMax,
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[79],pair32(
+            __atomic_load_n(&dsiCensusAuxFirst[2],
+                __ATOMIC_RELAXED),
+            __atomic_load_n(&dsiCensusAuxLast[2],
+                __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+    }
+}
+
 __attribute__((noinline)) void XE::flushDSIG64Receipts(
         IORegistryEntry *root) {
     // Stage68 invoke receipt (32 words): [0]=1 [1]=flipInvoke
@@ -447,122 +571,7 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
         __atomic_store_n(&pr[56],__atomic_load_n(
             &XeBacklightProfile::matchProviderText,__ATOMIC_RELAXED),
             __ATOMIC_RELAXED);
-        // Stage124 read-only census [57..79]:
-        // [57]=samples|guardFails<<32 [58]=firstMs
-        // [59]=lastMs [60]=frmcountFirst|frmcountLast<<32
-        // [61]=vblanksFirst [62]=vblanksLast
-        // [63]=gammaMode first|last<<32
-        // [64]=gammaMode min|max<<32
-        // [65]=gammaChanged|cscChanged<<32
-        // [66]=cscMode first|last<<32 [67]=csc min|max<<32
-        // [68]=planeColor first|last<<32
-        // [69]=plane min|max<<32
-        // [70]=planeChanged|coeffChanged<<32
-        // [71]=coeff0 first|last<<32
-        // [72]=offset0 first|last<<32
-        // [73]=postIdx|postData<<32 (latest)
-        // [74]=preIdx|preData<<32 (latest)
-        // [75]=postDataChanged|preDataChanged<<32
-        // [76]=frmctlAsymBit0|asymBit31<<32
-        // [77]=frmctlA|frmctlC<<32 (latest)
-        // [78]=censusDslMin|dslMax<<32
-        // [79]=bottomColor first|last<<32.
-        {
-            auto pair32=[](uint32_t a,uint32_t b){
-                return uint64_t(a)|(uint64_t(b)<<32);};
-            __atomic_store_n(&pr[57],pair32(
-                uint32_t(__atomic_load_n(&dsiCensusSamples,
-                    __ATOMIC_RELAXED)),
-                uint32_t(__atomic_load_n(&dsiCensusGuardFails,
-                    __ATOMIC_RELAXED))),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[58],__atomic_load_n(
-                &dsiCensusFirstMs,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[59],__atomic_load_n(
-                &dsiCensusLastMs,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[60],pair32(
-                __atomic_load_n(&dsiCensusFrmFirst,
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusFrmLast,
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[61],__atomic_load_n(
-                &dsiCensusVblanksFirst,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            __atomic_store_n(&pr[62],__atomic_load_n(
-                &dsiCensusVblanksLast,__ATOMIC_RELAXED),
-                __ATOMIC_RELAXED);
-            // gamma [63..64], csc [66..67], plane [68..69];
-            // changed counts ride [65] and [70] below.
-            static const unsigned censusSlot[3]={63,66,68};
-            for(unsigned i=0;i<3;++i) {
-                __atomic_store_n(&pr[censusSlot[i]],pair32(
-                    __atomic_load_n(&dsiCensusFirst[i],
-                        __ATOMIC_RELAXED),
-                    __atomic_load_n(&dsiCensusLast[i],
-                        __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-                __atomic_store_n(&pr[censusSlot[i]+1],pair32(
-                    __atomic_load_n(&dsiCensusMin[i],
-                        __ATOMIC_RELAXED),
-                    __atomic_load_n(&dsiCensusMax[i],
-                        __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            }
-            __atomic_store_n(&pr[65],pair32(
-                __atomic_load_n(&dsiCensusChanged[0],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusChanged[1],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[70],pair32(
-                __atomic_load_n(&dsiCensusChanged[2],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusAuxChanged[0],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[71],pair32(
-                __atomic_load_n(&dsiCensusAuxFirst[0],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusAuxLast[0],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[72],pair32(
-                __atomic_load_n(&dsiCensusAuxFirst[1],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusAuxLast[1],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[73],pair32(
-                __atomic_load_n(&dsiCensusPal[0],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusPal[1],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[74],pair32(
-                __atomic_load_n(&dsiCensusPal[2],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusPal[3],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[75],pair32(
-                __atomic_load_n(&dsiCensusPalChanged[0],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusPalChanged[1],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[76],pair32(
-                __atomic_load_n(&dsiCensusAsym0,
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusAsym31,
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[77],pair32(
-                __atomic_load_n(&dsiCensusFrmctlA,
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusFrmctlC,
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[78],pair32(
-                __atomic_load_n(&dsiCensusDslMin,
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusDslMax,
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-            __atomic_store_n(&pr[79],pair32(
-                __atomic_load_n(&dsiCensusAuxFirst[2],
-                    __ATOMIC_RELAXED),
-                __atomic_load_n(&dsiCensusAuxLast[2],
-                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
-        }
+        flushDSI124Census(pr);
     }
     memcpy(dsiG121BkltStaging,dsiG121Bklt,
         sizeof(dsiG121BkltStaging));
