@@ -26,6 +26,7 @@ code=r'''
 #define SYSLOG(...) ((void)0)
 #include "kern_xelp_platform.hpp"
 #include "kern_host_power_contract.hpp"
+#include "kern_backlight_profile.hpp"
 #include "kern_xelp_native_placement.hpp"
 size_t hostInstructionSize(const uint8_t*,size_t){return 0;}
 size_t hostFunctionExtent(uintptr_t,uintptr_t,size_t){return 0;}
