@@ -127,7 +127,7 @@ struct State {
     uint32_t dslMin {},dslMax {},surfA {},surfB {},
         surfliveLast {},armedFrmcount {};
     // Stage115 bklt async mirrors, flush-only in
-    // WEX123BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // WEX124BkltReceipt [21]=bkltState [22]=bkltOutcome
     // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
     uint64_t bkltState {},bkltOutcome {},bkltLevel {},
         bkltExtra {},bkltCredits {};
@@ -139,31 +139,19 @@ struct State {
     // attribute ring, packed attr|resultLow8<<32|
     // conn<<40|valueLow16<<44 (conn 15 = setAttribute
     // non-connection). Atomics only, flush-only publish
-    // in WEX123BkltReceipt [32..49].
+    // in WEX124BkltReceipt [32..49].
     uint64_t attrGetSeq {},attrGetRing[8] {},
         attrSetSeq {},attrSetRing[8] {};
     uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
         syncFrmctlPostA {},syncFrmctlPostC {};
-    // Stage123 completion phase A/B/A discriminator (base
-    // 122): soft synthesis already runs in the pipe0 vblank
-    // IRQ every 2 vblanks (~30/s); only its phase shifts.
-    // Wall-clock segments from the first pending flip:
-    // seg0 baseline 0-180s (drain vblanks>stamp+2), seg1
-    // phase-shifted 180-420s (drain vblanks>stamp+3, stamp
-    // refreshed to vblanks-2 so cadence stays 2 vblanks,
-    // completion lands 1 vblank later), seg2 baseline
-    // 420-600s, seg3 post baseline. No TE wait, no blocking,
-    // no FRMCTL/PPS/DSCA writes; no clock (nowUs==0) or a
-    // backwards clock falls back to baseline and counts.
-    // Per-segment drain/parity/interval/depth stats are
-    // flush-only in WEX123BkltReceipt [57..72].
-    uint64_t phaseAnchorUs {},phaseSeg {},phaseFallback {},
-        phaseLastDrainUs {};
-    uint64_t segDrains[4] {},segEven[4] {},
-        segIntervalSumUs[4] {};
-    uint32_t segIntervalMinUs[4] {},segIntervalMaxUs[4] {},
-        segMaxDepth[4] {},segWouldSoft[4] {};
-    uint32_t phaseLastDrainSeg {4};
+    // Stage124: base 122 behaviour restored. The stage123
+    // completion-phase A/B/A was exercised on only ~0.75%
+    // of completions (99%+ hardware), so it discriminated
+    // nothing; collect() is back to the plain 101/122
+    // cadence (drain vblanks>stamp+2, stamp=vblanks-1).
+    // Stage124's only addition is the read-only publisher
+    // census (lifecycle dsiCensusTick), flush-only in
+    // WEX124BkltReceipt [57..79].
     uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
 inline void recordAttrCensus(State &s,bool isSet,int connection,
@@ -738,24 +726,7 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
         if(p==0) { // Stage101 depth-drain, cadence ~30/s.
             const uint64_t depth=__atomic_load_n(&s.pendingDepth,
                 __ATOMIC_RELAXED);
-            // Stage123 segment clock (see State): anchor on
-            // first pending flip with a clock; seg1 shifts
-            // synthesis phase by one vblank, rate unchanged.
-            unsigned seg=0;
-            if(depth && nowUs && !s.phaseAnchorUs)
-                s.phaseAnchorUs=nowUs;
-            if(!nowUs || !s.phaseAnchorUs ||
-               nowUs<s.phaseAnchorUs) {
-                if(depth)++s.phaseFallback;
-            } else {
-                const uint64_t elapsedUs=
-                    nowUs-s.phaseAnchorUs;
-                seg=elapsedUs<180000000ULL?0:
-                    elapsedUs<420000000ULL?1:
-                    elapsedUs<600000000ULL?2:3;
-            }
-            s.phaseSeg=seg;
-            const uint64_t extra=seg==1?3:2;
+            const uint64_t extra=2;
             if(depth && (raw&8)) {
                 ++s.hwCompletions;
                 __atomic_sub_fetch(&s.pendingDepth,1,
@@ -764,9 +735,8 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 s.vblanks[0]==__atomic_load_n(&s.pendingVblank,
                     __ATOMIC_RELAXED)+extra) {
                 // Cadence threshold tick: pending held one more
-                // vblank before synthesis eligibility
-                // (>stamp+extra; extra=3 only in stage123 seg1).
-                ++s.wouldSoft;++s.segWouldSoft[seg];
+                // vblank before synthesis eligibility.
+                ++s.wouldSoft;
             } else if(depth && (raw&1) &&
                 s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
                     __ATOMIC_RELAXED)+extra) {
@@ -781,35 +751,12 @@ template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
                 s.lastPlaneCtl=io.read(0x70180);
                 e.pipe|=1U<<3; // native flip completion, pipe0
                 ++s.softCompletions;++s.flips[0];
-                // Stage123 per-segment phase evidence.
-                ++s.segDrains[seg];
-                if(!(s.vblanks[0]&1))++s.segEven[seg];
-                if(depth>s.segMaxDepth[seg])
-                    s.segMaxDepth[seg]=uint32_t(depth);
-                if(nowUs && s.phaseLastDrainUs &&
-                   s.phaseLastDrainSeg==seg &&
-                   nowUs>s.phaseLastDrainUs) {
-                    const uint32_t dt=uint32_t(
-                        nowUs-s.phaseLastDrainUs);
-                    s.segIntervalSumUs[seg]+=dt;
-                    if(!s.segIntervalMinUs[seg] ||
-                       dt<s.segIntervalMinUs[seg])
-                        s.segIntervalMinUs[seg]=dt;
-                    if(dt>s.segIntervalMaxUs[seg])
-                        s.segIntervalMaxUs[seg]=dt;
-                }
-                if(nowUs) {
-                    s.phaseLastDrainUs=nowUs;
-                    s.phaseLastDrainSeg=seg;
-                }
                 if(surf!=UINT32_MAX && surf==live)++s.softSurfLive;
                 else ++s.softSurfStale;
                 __atomic_sub_fetch(&s.pendingDepth,1,
                     __ATOMIC_RELAXED);
-                // Refresh oldest stamp to vblanks-(extra-1):
-                // next drain 2 vblanks later (~30/s) in every
-                // segment; seg1 stamp=vblanks-2 keeps the
-                // one-vblank phase shift at the same rate.
+                // Refresh oldest stamp to vblanks-1: next
+                // drain 2 vblanks later (~30/s, 101/122).
                 __atomic_store_n(&s.pendingVblank,
                     s.vblanks[0]>=extra-1?
                         s.vblanks[0]-(extra-1):0,

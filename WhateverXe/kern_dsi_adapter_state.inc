@@ -87,7 +87,7 @@ static const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode) {
 // grey the brightness slider (116 get bklt donor-ok x6, slider
 // dead; 117 PNLF _UID slider still dead). Advertise built-in
 // identity on the framebuffer at online time. Counters flush-only
-// in WEX123BkltReceipt [50]=identitySets|identityPresent<<32
+// in WEX124BkltReceipt [50]=identitySets|identityPresent<<32
 // (present = property already existed before our set).
 static uint64_t dsiIdentitySets {},dsiIdentityPresent {};
 static void dsiAdvertisePresentation(IOService *fb) {

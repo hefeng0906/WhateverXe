@@ -475,7 +475,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX123InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX124InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -511,8 +511,29 @@ private:
     // lifecycle dsiG99ColorBypass.
     uint64_t dsiG99Phys[32] {},dsiG99PhysStaging[32] {};
     // Stage118 bklt/presentation/census receipt 64 words;
-    // layout in boot.inc flush (WEX123BkltReceipt).
+    // layout in boot.inc flush (WEX124BkltReceipt).
     uint64_t dsiG121Bklt[80] {},dsiG121BkltStaging[80] {};
+    // Stage124 read-only census state (publisher thread
+    // only writer, flush-only publish in WEX124BkltReceipt
+    // [57..79]; layout in boot.inc flush). Tracked regs:
+    // [0]=GAMMA_MODE 0x4A480 [1]=PIPE_CSC_MODE 0x49028
+    // [2]=PLANE_COLOR_CTL 0x701CC; aux [0]=CSC coeff0
+    // 0x49010 [1]=CSC offset0 0x49050 [2]=bottom colour
+    // 0x70034; palette latest postIdx/postData/preIdx/
+    // preData (0x4A400/404/484/488, index never written).
+    uint64_t dsiCensusSamples {},dsiCensusGuardFails {},
+        dsiCensusFirstMs {},dsiCensusLastMs {},
+        dsiCensusVblanksFirst {},dsiCensusVblanksLast {};
+    uint32_t dsiCensusFrmFirst {},dsiCensusFrmLast {},
+        dsiCensusFirst[3] {},dsiCensusLast[3] {},
+        dsiCensusMin[3] {},dsiCensusMax[3] {},
+        dsiCensusChanged[3] {},
+        dsiCensusAuxFirst[3] {},dsiCensusAuxLast[3] {},
+        dsiCensusAuxChanged[3] {},
+        dsiCensusPal[4] {},dsiCensusPalChanged[2] {},
+        dsiCensusFrmctlA {},dsiCensusFrmctlC {},
+        dsiCensusAsym0 {},dsiCensusAsym31 {},
+        dsiCensusDslMin {},dsiCensusDslMax {};
     // Stage87 cursor org receipt 32 words; layout in lifecycle
     // wrapDSICursorImage/State + dsiG99CursorSample.
     uint64_t dsiG99Cursor[32] {},dsiG99CursorStaging[32] {};
@@ -647,6 +668,7 @@ private:
     uint32_t setDSIBrightness(IOService *,uintptr_t);
     void sendDSIDCSBrightness();
     void dsiBkltTick(uint64_t pub);
+    void dsiCensusTick();
     uint32_t sendDSIBkltLevel(uint16_t level);
     void sendDSIPanelReassert();
     void sendDSIBtaRead();

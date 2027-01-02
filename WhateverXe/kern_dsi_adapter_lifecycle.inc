@@ -647,7 +647,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX123BkltReceipt.
+// irq State, published flush-only as WEX124BkltReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -1110,7 +1110,7 @@ void XE::sendDSIDCSBrightness() {
 // reassert/BTA ordering preserved). Precheck-empty
 // zero-write as stage74; drain proves FIFO empty, not
 // acceptance (113 proved acceptance). Receipt mirrors
-// flush-only in WEX123BkltReceipt [21..23,26,27].
+// flush-only in WEX124BkltReceipt [21..23,26,27].
 __attribute__((noinline)) uint32_t XE::sendDSIBkltLevel(
         uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
@@ -1200,6 +1200,132 @@ void XE::dsiBkltTick(uint64_t pub) {
     __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
 }
 
+// Stage124 read-only census (base 122 + this only):
+// publisher thread, ~1Hz, zero register writes (the IO
+// shim has no write method at all). Tracks GAMMA_MODE /
+// PIPE_CSC_MODE / PLANE_COLOR_CTL first/last/min/max/
+// changed-count, CSC coeff/offset + bottom colour
+// first/last/changed, indexed-palette index/data latest
+// (index register is read, never written, so data is
+// whatever entry the donor left selected; a changed
+// count still proves table mutation at a static index),
+// FRMCOUNT + delivered vblanks against wall clock (pipe
+// frame rate vs vblank delivery rate), dual-port FRMCTL
+// bit0/bit31 asymmetry counts and DSL range. Guarded
+// exactly like dsiG99ColorBypass: unpowered/unreadable
+// counts a guard fail and reads nothing else. State is
+// publisher-only; published flush-only in
+// WEX124BkltReceipt [57..79] (layout in boot.inc).
+__attribute__((noinline)) void XE::dsiCensusTick() {
+    struct IO:Display13FBBootIO {
+        IO(IOMemoryMap *m):Display13FBBootIO{m}{}
+    } io{display13FBPower.map};
+    static const uint32_t regs[]={0x4A480,0x49028,0x701CC,
+        0x49010,0x49050,0x70034,0x4A400,0x4A404,0x4A484,
+        0x4A488,0x70040,0x70000,0x6B034,0x6B834};
+    if(!io.readable(0x45404) || (io.read(0x45404)&0x403)!=0x403) {
+        __atomic_add_fetch(&dsiCensusGuardFails,1,
+            __ATOMIC_RELAXED);
+        return;
+    }
+    for(uint32_t reg:regs) if(!io.readable(reg)) {
+        __atomic_add_fetch(&dsiCensusGuardFails,1,
+            __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t ticks=0,ns=0;clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);
+    const uint64_t ms=ns/1000000;
+    const uint64_t samples=__atomic_add_fetch(
+        &dsiCensusSamples,1,__ATOMIC_RELAXED);
+    const bool first=samples==1;
+    if(first)__atomic_store_n(&dsiCensusFirstMs,ms,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiCensusLastMs,ms,__ATOMIC_RELAXED);
+    const uint64_t vblanks=__atomic_load_n(
+        &display13FBIRQ.state.vblanks[0],__ATOMIC_RELAXED);
+    if(first)__atomic_store_n(&dsiCensusVblanksFirst,
+        vblanks,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiCensusVblanksLast,vblanks,
+        __ATOMIC_RELAXED);
+    const uint32_t frm=io.read(0x70040);
+    if(first)__atomic_store_n(&dsiCensusFrmFirst,frm,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiCensusFrmLast,frm,__ATOMIC_RELAXED);
+    static const uint32_t tracked[]={0x4A480,0x49028,0x701CC};
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t v=io.read(tracked[i]);
+        if(first) {
+            __atomic_store_n(&dsiCensusFirst[i],v,
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&dsiCensusMin[i],v,
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&dsiCensusMax[i],v,
+                __ATOMIC_RELAXED);
+        } else {
+            if(v!=__atomic_load_n(&dsiCensusLast[i],
+                   __ATOMIC_RELAXED))
+                __atomic_add_fetch(&dsiCensusChanged[i],1,
+                    __ATOMIC_RELAXED);
+            if(v<__atomic_load_n(&dsiCensusMin[i],
+                   __ATOMIC_RELAXED))
+                __atomic_store_n(&dsiCensusMin[i],v,
+                    __ATOMIC_RELAXED);
+            if(v>__atomic_load_n(&dsiCensusMax[i],
+                   __ATOMIC_RELAXED))
+                __atomic_store_n(&dsiCensusMax[i],v,
+                    __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&dsiCensusLast[i],v,
+            __ATOMIC_RELAXED);
+    }
+    static const uint32_t aux[]={0x49010,0x49050,0x70034};
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t v=io.read(aux[i]);
+        if(first)__atomic_store_n(&dsiCensusAuxFirst[i],v,
+            __ATOMIC_RELAXED);
+        else if(v!=__atomic_load_n(&dsiCensusAuxLast[i],
+                    __ATOMIC_RELAXED))
+            __atomic_add_fetch(&dsiCensusAuxChanged[i],1,
+                __ATOMIC_RELAXED);
+        __atomic_store_n(&dsiCensusAuxLast[i],v,
+            __ATOMIC_RELAXED);
+    }
+    static const uint32_t pal[]={0x4A400,0x4A404,0x4A484,
+        0x4A488};
+    for(unsigned i=0;i<4;++i) {
+        const uint32_t v=io.read(pal[i]);
+        if(!first && (i==1 || i==3) &&
+           v!=__atomic_load_n(&dsiCensusPal[i],
+               __ATOMIC_RELAXED))
+            __atomic_add_fetch(&dsiCensusPalChanged[i/2],1,
+                __ATOMIC_RELAXED);
+        __atomic_store_n(&dsiCensusPal[i],v,
+            __ATOMIC_RELAXED);
+    }
+    const uint32_t frmA=io.read(0x6B034),frmC=io.read(0x6B834);
+    if((frmA&1)!=(frmC&1))
+        __atomic_add_fetch(&dsiCensusAsym0,1,
+            __ATOMIC_RELAXED);
+    if((frmA>>31)!=(frmC>>31))
+        __atomic_add_fetch(&dsiCensusAsym31,1,
+            __ATOMIC_RELAXED);
+    __atomic_store_n(&dsiCensusFrmctlA,frmA,__ATOMIC_RELAXED);
+    __atomic_store_n(&dsiCensusFrmctlC,frmC,__ATOMIC_RELAXED);
+    const uint32_t dsl=io.read(0x70000);
+    if(dsl!=UINT32_MAX) {
+        if(first || dsl<__atomic_load_n(&dsiCensusDslMin,
+               __ATOMIC_RELAXED))
+            __atomic_store_n(&dsiCensusDslMin,dsl,
+                __ATOMIC_RELAXED);
+        if(first || dsl>__atomic_load_n(&dsiCensusDslMax,
+               __ATOMIC_RELAXED))
+            __atomic_store_n(&dsiCensusDslMax,dsl,
+                __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&dsiGateDirty,1U,__ATOMIC_RELEASE);
+}
+
 // Stage77: dual-port panel-state reassert. Stage76 proved C-port
 // periodic补位 persistent yet still black; backlight/DCS/Plane/
 // FRMCTL all closed. VBT INIT tail dual-sent 53 20, 35 00, 29 in
@@ -1281,7 +1407,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX123BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX124BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta

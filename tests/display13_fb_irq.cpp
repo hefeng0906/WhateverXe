@@ -646,9 +646,10 @@ int main() {
      assert(io.r[0x6B034]==0x20000001U &&
             io.r[0x6B834]==0x00000001U);}
     {IO io;State s;assert(enable(io,s)==Status::Complete);
-     // Stage123 phase A/B/A: seg0 baseline drains at
-     // vblanks>stamp+2, seg1 (180-420s) one vblank later at
-     // the same 2-vblank cadence, seg2 baseline again.
+     // Stage124: base 122 cadence restored (stage123 phase
+     // shift removed). Soft drain at vblanks>stamp+2 with
+     // stamp refreshed to vblanks-1, at any wall-clock age
+     // (no 180s/420s segment behaviour), clock or not.
      io.r[0x7019C]=io.r[0x701AC]=0x1000;
      s.pendingDepth=10;s.pendingVblank=0;
      const uint64_t t0=1000000;
@@ -656,34 +657,32 @@ int main() {
         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
         return collect(io,s,now);};
      tick(t0);tick(t0+16667);
-     assert(!s.segDrains[0] && s.segWouldSoft[0]==1);
+     assert(!s.softCompletions && s.wouldSoft==1);
      assert(tick(t0+33334).pipe&8);
      tick(t0+50001);
      assert(tick(t0+66668).pipe&8);
-     assert(s.segDrains[0]==2 && s.phaseSeg==0);
-     assert(s.segIntervalMinUs[0]==33334);
-     const uint64_t t1=t0+180000000ULL;
-     tick(t1);tick(t1+16667);
-     assert(!s.segDrains[1] && s.segWouldSoft[1]==1);
-     assert(tick(t1+33334).pipe&8);
-     tick(t1+50001);
-     assert(tick(t1+66668).pipe&8);
-     assert(s.segDrains[1]==2 && s.phaseSeg==1);
-     assert(s.segIntervalMinUs[1]==33334);
-     const uint64_t t2=t0+420000000ULL;
-     assert(tick(t2).pipe&8);
-     tick(t2+16667);
-     assert(tick(t2+33334).pipe&8);
-     assert(s.segDrains[2]==2 && s.phaseSeg==2);
+     assert(s.softCompletions==2);
+     // Far past the old seg1 window: same cadence, the
+     // threshold tick still only counts wouldSoft and the
+     // next vblank drains (no one-vblank phase shift).
+     const uint64_t t1=t0+300000000ULL;
+     tick(t1);
+     assert(s.softCompletions==2 && s.wouldSoft==3);
+     assert(tick(t1+16667).pipe&8);
+     assert(s.softCompletions==3);
      assert(io.r[0x6B034]==0x20000001U &&
             io.r[0x6B834]==0x00000001U);}
     {IO io;State s;assert(enable(io,s)==Status::Complete);
-     // No clock: baseline fallback, counted, never seg1.
+     // No clock: cadence unchanged (122 behaviour).
      io.r[0x7019C]=io.r[0x701AC]=0x1000;
      s.pendingDepth=1;s.pendingVblank=0;
      io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
      collect(io,s,0);
-     assert(s.phaseFallback==1 && s.phaseSeg==0 &&
-            !s.phaseAnchorUs);}
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     collect(io,s,0);
+     assert(!s.softCompletions && s.wouldSoft==1);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,0).pipe&8);
+     assert(s.softCompletions==1);}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }

@@ -149,16 +149,16 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
         }
         inv[16+i]=word;
     }
-    root->setProperty("WEX123InvokeReceipt",inv,
+    root->setProperty("WEX124InvokeReceipt",inv,
         sizeof(dsiG69InvokeStaging));
     memcpy(dsiG75PlaneStaging,dsiG75Plane,sizeof(dsiG75PlaneStaging));
-    root->setProperty("WEX123PlaneReceipt",dsiG75PlaneStaging,
+    root->setProperty("WEX124PlaneReceipt",dsiG75PlaneStaging,
         sizeof(dsiG75PlaneStaging));
     memcpy(dsiG79DscStaging,dsiG79Dsc,sizeof(dsiG79DscStaging));
-    root->setProperty("WEX123PpsReceipt",dsiG79DscStaging,
+    root->setProperty("WEX124PpsReceipt",dsiG79DscStaging,
         sizeof(dsiG79DscStaging));
     memcpy(dsiG99BtaStaging,dsiG99Bta,sizeof(dsiG99BtaStaging));
-    root->setProperty("WEX123BtaReceipt",dsiG99BtaStaging,
+    root->setProperty("WEX124BtaReceipt",dsiG99BtaStaging,
         sizeof(dsiG99BtaStaging));
     // Stage91: fill Hs IRQ/flipSeq overlay at flush only
     // (existing publisher path; no hot-path setProperty).
@@ -188,14 +188,14 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
             (uint64_t(st91.faulted)<<8)|
             (uint64_t(st91.active)<<16)|
             (uint64_t(st91.configured)<<24),__ATOMIC_RELAXED);
-        __atomic_store_n(&h91[31],123,__ATOMIC_RELAXED);
+        __atomic_store_n(&h91[31],124,__ATOMIC_RELAXED);
     }
     memcpy(dsiG99HsStaging,dsiG99Hs,sizeof(dsiG99HsStaging));
-    root->setProperty("WEX123HsReceipt",dsiG99HsStaging,
+    root->setProperty("WEX124HsReceipt",dsiG99HsStaging,
         sizeof(dsiG99HsStaging));
     memcpy(dsiG99PixelStaging,dsiG99Pixel,
         sizeof(dsiG99PixelStaging));
-    root->setProperty("WEX123PixelReceipt",dsiG99PixelStaging,
+    root->setProperty("WEX124PixelReceipt",dsiG99PixelStaging,
         sizeof(dsiG99PixelStaging));
     // Stage95: collect-softening evidence in Phys spare
     // [15]=collectFailures [16]=foreign|foreignMasked<<32
@@ -277,11 +277,11 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
                 __ATOMIC_RELAXED))|
             (__atomic_load_n(&st99.maxFlipExecUs,
                 __ATOMIC_RELAXED)<<32),__ATOMIC_RELAXED);
-        __atomic_store_n(&p99[31],123,__ATOMIC_RELAXED);
+        __atomic_store_n(&p99[31],124,__ATOMIC_RELAXED);
     }
     memcpy(dsiG99PhysStaging,dsiG99Phys,
         sizeof(dsiG99PhysStaging));
-    root->setProperty("WEX123PhysReceipt",dsiG99PhysStaging,
+    root->setProperty("WEX124PhysReceipt",dsiG99PhysStaging,
         sizeof(dsiG99PhysStaging));
     // Stage121 BkltReceipt 64 words: [0]=1
     // [1]=presentSubmits [2]=overwriteLive
@@ -410,7 +410,7 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
         __atomic_store_n(&pr[30],__atomic_load_n(
             &st119.getBkltLast,__ATOMIC_RELAXED),
             __ATOMIC_RELAXED);
-        __atomic_store_n(&pr[31],123,__ATOMIC_RELAXED);
+        __atomic_store_n(&pr[31],124,__ATOMIC_RELAXED);
         __atomic_store_n(&pr[32],__atomic_load_n(
             &st119.attrGetSeq,__ATOMIC_RELAXED),
             __ATOMIC_RELAXED);
@@ -447,47 +447,130 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
         __atomic_store_n(&pr[56],__atomic_load_n(
             &XeBacklightProfile::matchProviderText,__ATOMIC_RELAXED),
             __ATOMIC_RELAXED);
-        // Stage123 phase A/B/A evidence [57..72]:
-        // [57]=anchorSet|seg<<8|elapsedSec<<16|fallback<<32
-        // [58..61]=seg0..3 drains|evenParity<<32
-        // [62..65]=seg0..3 drain interval sum us
-        // [66..69]=seg0..3 interval min|max<<32 (us)
-        // [70..72]=seg0..2 maxDepth|wouldSoft<<32.
+        // Stage124 read-only census [57..79]:
+        // [57]=samples|guardFails<<32 [58]=firstMs
+        // [59]=lastMs [60]=frmcountFirst|frmcountLast<<32
+        // [61]=vblanksFirst [62]=vblanksLast
+        // [63]=gammaMode first|last<<32
+        // [64]=gammaMode min|max<<32
+        // [65]=gammaChanged|cscChanged<<32
+        // [66]=cscMode first|last<<32 [67]=csc min|max<<32
+        // [68]=planeColor first|last<<32
+        // [69]=plane min|max<<32
+        // [70]=planeChanged|coeffChanged<<32
+        // [71]=coeff0 first|last<<32
+        // [72]=offset0 first|last<<32
+        // [73]=postIdx|postData<<32 (latest)
+        // [74]=preIdx|preData<<32 (latest)
+        // [75]=postDataChanged|preDataChanged<<32
+        // [76]=frmctlAsymBit0|asymBit31<<32
+        // [77]=frmctlA|frmctlC<<32 (latest)
+        // [78]=censusDslMin|dslMax<<32
+        // [79]=bottomColor first|last<<32.
         {
-            uint64_t elapsedSec=0;
-            if(st119.phaseAnchorUs &&
-               st119.phaseLastDrainUs>st119.phaseAnchorUs)
-                elapsedSec=(st119.phaseLastDrainUs-
-                    st119.phaseAnchorUs)/1000000;
-            __atomic_store_n(&pr[57],
-                (st119.phaseAnchorUs?1ULL:0)|
-                (st119.phaseSeg<<8)|(elapsedSec<<16)|
-                (st119.phaseFallback<<32),__ATOMIC_RELAXED);
-            for(unsigned i=0;i<4;++i) {
-                __atomic_store_n(&pr[58+i],
-                    st119.segDrains[i]|
-                    (st119.segEven[i]<<32),__ATOMIC_RELAXED);
-                __atomic_store_n(&pr[62+i],
-                    st119.segIntervalSumUs[i],
-                    __ATOMIC_RELAXED);
-                __atomic_store_n(&pr[66+i],
-                    uint64_t(st119.segIntervalMinUs[i])|
-                    (uint64_t(st119.segIntervalMaxUs[i])<<32),
-                    __ATOMIC_RELAXED);
-                if(i<3)__atomic_store_n(&pr[70+i],
-                    uint64_t(st119.segMaxDepth[i])|
-                    (uint64_t(st119.segWouldSoft[i])<<32),
-                    __ATOMIC_RELAXED);
+            auto pair32=[](uint32_t a,uint32_t b){
+                return uint64_t(a)|(uint64_t(b)<<32);};
+            __atomic_store_n(&pr[57],pair32(
+                uint32_t(__atomic_load_n(&dsiCensusSamples,
+                    __ATOMIC_RELAXED)),
+                uint32_t(__atomic_load_n(&dsiCensusGuardFails,
+                    __ATOMIC_RELAXED))),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[58],__atomic_load_n(
+                &dsiCensusFirstMs,__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&pr[59],__atomic_load_n(
+                &dsiCensusLastMs,__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&pr[60],pair32(
+                __atomic_load_n(&dsiCensusFrmFirst,
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusFrmLast,
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[61],__atomic_load_n(
+                &dsiCensusVblanksFirst,__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+            __atomic_store_n(&pr[62],__atomic_load_n(
+                &dsiCensusVblanksLast,__ATOMIC_RELAXED),
+                __ATOMIC_RELAXED);
+            // gamma [63..64], csc [66..67], plane [68..69];
+            // changed counts ride [65] and [70] below.
+            static const unsigned censusSlot[3]={63,66,68};
+            for(unsigned i=0;i<3;++i) {
+                __atomic_store_n(&pr[censusSlot[i]],pair32(
+                    __atomic_load_n(&dsiCensusFirst[i],
+                        __ATOMIC_RELAXED),
+                    __atomic_load_n(&dsiCensusLast[i],
+                        __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+                __atomic_store_n(&pr[censusSlot[i]+1],pair32(
+                    __atomic_load_n(&dsiCensusMin[i],
+                        __ATOMIC_RELAXED),
+                    __atomic_load_n(&dsiCensusMax[i],
+                        __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
             }
+            __atomic_store_n(&pr[65],pair32(
+                __atomic_load_n(&dsiCensusChanged[0],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusChanged[1],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[70],pair32(
+                __atomic_load_n(&dsiCensusChanged[2],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusAuxChanged[0],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[71],pair32(
+                __atomic_load_n(&dsiCensusAuxFirst[0],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusAuxLast[0],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[72],pair32(
+                __atomic_load_n(&dsiCensusAuxFirst[1],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusAuxLast[1],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[73],pair32(
+                __atomic_load_n(&dsiCensusPal[0],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusPal[1],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[74],pair32(
+                __atomic_load_n(&dsiCensusPal[2],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusPal[3],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[75],pair32(
+                __atomic_load_n(&dsiCensusPalChanged[0],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusPalChanged[1],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[76],pair32(
+                __atomic_load_n(&dsiCensusAsym0,
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusAsym31,
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[77],pair32(
+                __atomic_load_n(&dsiCensusFrmctlA,
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusFrmctlC,
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[78],pair32(
+                __atomic_load_n(&dsiCensusDslMin,
+                    __ATOMIC_RELAXED),
+                __ATOMIC_load_n(&dsiCensusDslMax,
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
+            __atomic_store_n(&pr[79],pair32(
+                __atomic_load_n(&dsiCensusAuxFirst[2],
+                    __ATOMIC_RELAXED),
+                __atomic_load_n(&dsiCensusAuxLast[2],
+                    __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
         }
     }
     memcpy(dsiG121BkltStaging,dsiG121Bklt,
         sizeof(dsiG121BkltStaging));
-    root->setProperty("WEX123BkltReceipt",
+    root->setProperty("WEX124BkltReceipt",
         dsiG121BkltStaging,sizeof(dsiG121BkltStaging));
     memcpy(dsiG99CursorStaging,dsiG99Cursor,
         sizeof(dsiG99CursorStaging));
-    root->setProperty("WEX123CursorReceipt",dsiG99CursorStaging,
+    root->setProperty("WEX124CursorReceipt",dsiG99CursorStaging,
         sizeof(dsiG99CursorStaging));
 }
 
@@ -872,7 +955,7 @@ void XE::dsiG64Trace(uint32_t kind,uint32_t code) {
         kind==4 ? __atomic_load_n(&dsiG64PcodeCmd8Blocked,
             __ATOMIC_RELAXED) : 0;
     if(firstSeen || (total && total%60==0))
-        SYSLOG("igfx","WEX123 trace kind=%u code=%u ms=%llu "
+        SYSLOG("igfx","WEX124 trace kind=%u code=%u ms=%llu "
             "noop=%llu blocked=%llu modeNoop=%llu flipNoop=%llu "
             "pcode8Blocked=%llu",kind,code,
             (unsigned long long)ms,
@@ -899,12 +982,12 @@ void XE::dsiG64Entry(uint32_t id,bool enter) {
             &expected,ms,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         // Stage64e: first enter per id is photo evidence; the
         // 64d alive line overflowed the screen before entryOut.
-        if(n==1)SYSLOG("igfx","WEX123 ent id=%u ms=%llu",id,
+        if(n==1)SYSLOG("igfx","WEX124 ent id=%u ms=%llu",id,
             (unsigned long long)ms);
     } else {
         const uint64_t n=__atomic_add_fetch(
             &dsiG64EntryExit[id],1,__ATOMIC_RELAXED);
-        if(n==1)SYSLOG("igfx","WEX123 exit id=%u ms=%llu in=%llu",
+        if(n==1)SYSLOG("igfx","WEX124 exit id=%u ms=%llu in=%llu",
             id,(unsigned long long)ms,
             (unsigned long long)__atomic_load_n(
                 &dsiG64EntryEnter[id],__ATOMIC_RELAXED));
@@ -932,7 +1015,7 @@ void XE::dsiG64ClientRecord(uint32_t type,bool bound,bool started,
         (uint64_t(registered)<<24)|(uint64_t(result)<<32),
         __ATOMIC_RELAXED);
     if(n<=8 || n%60==0)
-        SYSLOG("igfx","WEX123 client n=%llu type=%u bound=%u "
+        SYSLOG("igfx","WEX124 client n=%llu type=%u bound=%u "
             "started=%u reg=%u result=0x%x ms=%llu accMs=%llu",
             (unsigned long long)n,type,bound,started,registered,
             result,(unsigned long long)ms,
@@ -1210,7 +1293,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhase,any?1:9,
             __ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX123 %s slots=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX124 %s slots=0x%llx ms=%llu",
             any?"pre-attach":"absent",
             (unsigned long long)word,(unsigned long long)now);
         return;
@@ -1235,7 +1318,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,2,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX123 post-attach-pre-register "
+        SYSLOG("igfx","WEX124 post-attach-pre-register "
             "att=0x%llx ms=%llu",(unsigned long long)word,
             (unsigned long long)now);
         return;
@@ -1249,7 +1332,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,3,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX123 pre-register slots=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX124 pre-register slots=0x%llx ms=%llu",
             (unsigned long long)word,(unsigned long long)now);
         return;
     }
@@ -1271,7 +1354,7 @@ void XE::dsiG64PublishFB() {
         __atomic_store_n(&dsiG64PubPhaseMs,now,__ATOMIC_RELAXED);
         __atomic_store_n(&dsiG64PubPhase,4,__ATOMIC_RELAXED);
         intent(0);
-        SYSLOG("igfx","WEX123 post-register reg=0x%llx ms=%llu",
+        SYSLOG("igfx","WEX124 post-register reg=0x%llx ms=%llu",
             (unsigned long long)word,(unsigned long long)now);
     }
 }
@@ -1304,7 +1387,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
         if(__atomic_compare_exchange_n(&xe->dsiG64StartedFirstMs,
                &expected,dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX123 started seen ms=%llu",
+            SYSLOG("igfx","WEX124 started seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64StartedFirstMs,__ATOMIC_RELAXED));
     }
@@ -1315,7 +1398,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
                &xe->dsiG64RegisteredFirstMs,&expected,
                dsiG64NowMs(),false,__ATOMIC_ACQ_REL,
                __ATOMIC_RELAXED))
-            SYSLOG("igfx","WEX123 registered seen ms=%llu",
+            SYSLOG("igfx","WEX124 registered seen ms=%llu",
                 (unsigned long long)__atomic_load_n(
                     &xe->dsiG64RegisteredFirstMs,
                     __ATOMIC_RELAXED));
@@ -1337,6 +1420,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     // fresh registry receipt behind instead of a stale one.
     __atomic_store_n(&xe->dsiG64PubStage,4,__ATOMIC_RELAXED);
     xe->dsiBkltTick(pub);
+    xe->dsiCensusTick();
     __atomic_store_n(&xe->dsiGateDirty,1U,__ATOMIC_RELEASE);
     xe->flushDSIGateReceipt();
     const uint64_t sec=__atomic_load_n(&xe->dsiG64Heartbeat,
@@ -1376,7 +1460,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     }
     if(pub%10==0 || phasePair) {
     __atomic_store_n(&xe->dsiG64PubStage,5,__ATOMIC_RELAXED);
-    SYSLOG("igfx","WEX123 alive s=%llu ph=%llu irq=%llu "
+    SYSLOG("igfx","WEX124 alive s=%llu ph=%llu irq=%llu "
         "in=%llu out=%llu "
         "last=%llu/%llu em=%llx xm=%llx cli=%llu st=%llu "
         "reg=%llu acc=%llu pc=%llu noop=%llu",
@@ -1416,7 +1500,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             &xe->dsiG64SetAttrLast,__ATOMIC_RELAXED);
         const uint64_t sar=__atomic_load_n(
             &xe->dsiG64SetAttrLastResult,__ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX123 svc ch=%llu fb=%llu/%llu "
+        SYSLOG("igfx","WEX124 svc ch=%llu fb=%llu/%llu "
             "agdc=%llu/%llu oth=%llu boot=%llu/%llu att=0x%llx "
             "pfb=%llu pagdc=%llu "
             "ctlInact=%llu attr=0x%llx val=%llu res=0x%llx "
@@ -1442,7 +1526,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
             (unsigned long long)__atomic_load_n(
                 &xe->dsiG64AgdcRegCalls,__ATOMIC_RELAXED));
     }
-    SYSLOG("igfx","WEX123 first fb=%llu fbA=%llu agdc=%llu "
+    SYSLOG("igfx","WEX124 first fb=%llu fbA=%llu agdc=%llu "
         "agdcA=%llu boot=%llu bootA=%llu sa=%llu",
         (unsigned long long)__atomic_load_n(
             &xe->dsiG64SvcFirstMs[0],__ATOMIC_RELAXED),
@@ -1463,7 +1547,7 @@ void XE::dsiG64PublisherTick(void *,void *) {
     if(cliN) {
         const uint64_t cli=__atomic_load_n(&xe->dsiG64ClientLast,
             __ATOMIC_RELAXED);
-        SYSLOG("igfx","WEX123 client n=%llu type=%llu bound=%llu "
+        SYSLOG("igfx","WEX124 client n=%llu type=%llu bound=%llu "
             "started=%llu reg=%llu result=0x%llx ms=%llu accMs=%llu",
             (unsigned long long)cliN,
             (unsigned long long)(cli&0xFF),
@@ -1493,13 +1577,13 @@ void XE::dsiG64StartHeartbeat() {
         XE::dsiG64PublisherTick,nullptr,THREAD_CALL_PRIORITY_KERNEL,
         THREAD_CALL_OPTIONS_ONCE);
     if(!dsiG64HeartbeatCall || !dsiG64PublisherCall) {
-        SYSLOG("igfx","WEX123 heartbeat alloc failed");return;
+        SYSLOG("igfx","WEX124 heartbeat alloc failed");return;
     }
     uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     thread_call_enter_delayed(dsiG64HeartbeatCall,deadline);
     thread_call_enter_delayed(dsiG64PublisherCall,deadline);
-    SYSLOG("igfx","WEX123 heartbeat started");
+    SYSLOG("igfx","WEX124 heartbeat started");
 }
 
 bool XE::dsiGateEnter(XELP::DSI::Gate::Action action,bool target) {
@@ -1678,7 +1762,7 @@ void XE::parseDSIGate() {
             (uint64_t(checkKernelArgument("-wex-noaccel"))<<24);
         __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
     }
-    SYSLOG("igfx","WEX123 gate configured=%u effective=%u "
+    SYSLOG("igfx","WEX124 gate configured=%u effective=%u "
         "acceptedReleased=%u noaccel=%u",dsiGateLevel,
         dsiGateEffectiveLevel(),dsiGateAcceptedReleased(),
         checkKernelArgument("-wex-noaccel"));
@@ -6722,7 +6806,7 @@ void XE::applyDSIGateAccepted(IOService *that,bool started,
             dsiG64Receipt[3]=uint64_t(conditions==0xFFF)|
                 (uint64_t(accepted)<<16);
             __atomic_store_n(&dsiG64Valid,1U,__ATOMIC_RELEASE);
-            SYSLOG("igfx","WEX123 accepted release "
+            SYSLOG("igfx","WEX124 accepted release "
                 "conditions=0x%llx preAccepted=%u final=%u "
                 "firstFail=%llu",(unsigned long long)conditions,
                 conditions==0xFFF,accepted,
