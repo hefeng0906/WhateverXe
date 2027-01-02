@@ -484,7 +484,7 @@ bool XE::publishDSINativeBacking() {
 }
 
 // Stage70 record-only publish sub-branch ring (7 entries x 2 words,
-// published in WEX122InvokeReceipt[176..191]; see boot.inc flush).
+// published in WEX123InvokeReceipt[176..191]; see boot.inc flush).
 // w0: code bits0-7, condition bitmap bits8-31, fbIdx bits32-39
 // (0xFF = unknown), modeSeq low24 bits40-63 (the in-flight
 // setDisplayMode's mode-ring seq: dsiG69ModeSeq is only bumped at

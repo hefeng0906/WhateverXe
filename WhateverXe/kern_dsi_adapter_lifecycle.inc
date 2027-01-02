@@ -647,7 +647,7 @@ __attribute__((noinline)) void XE::dsiG99PixelCapture(unsigned slot,
 // while SURF already equals SURFLIVE, i.e. no latch pending
 // and the live surface may be reused in place), DSL range,
 // distinct SURF addresses, armed FRMCOUNT. Counters live in
-// irq State, published flush-only as WEX122BkltReceipt.
+// irq State, published flush-only as WEX123BkltReceipt.
 // Receipt dsiG99Phys (32 words): [0]=1
 // [1]=checks|gammaWrites<<32
 // [2]=firstGammaPre|firstGammaPost<<32
@@ -1110,7 +1110,7 @@ void XE::sendDSIDCSBrightness() {
 // reassert/BTA ordering preserved). Precheck-empty
 // zero-write as stage74; drain proves FIFO empty, not
 // acceptance (113 proved acceptance). Receipt mirrors
-// flush-only in WEX122BkltReceipt [21..23,26,27].
+// flush-only in WEX123BkltReceipt [21..23,26,27].
 __attribute__((noinline)) uint32_t XE::sendDSIBkltLevel(
         uint16_t level) {
     auto &c=display13FBPower;auto &b=dsiBacklight;
@@ -1281,7 +1281,7 @@ void XE::sendDSIPanelReassert() {
 // first set max return size 2 (DT 0x37). Precheck both
 // ports empty + RX DW==0, any fail zero sends. Caller holds
 // c.lock; outcome only recorded, bklt unchanged. Receipt
-// WEX122BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
+// WEX123BtaReceipt 64 words: [0]=1|attempts<<8|outcome<<16
 // [1]=preRxctlA|preRxctlC<<32 [2]=preIntrA|preIntrC<<32
 // [3]=timeoutsA PWAIT|HSTX<<32 [4]=LPRX|TA<<32 (A)
 // [5]=same C pwait/hstx [6]=C lprx/ta
