@@ -20,7 +20,7 @@ struct Object {
  void retain(){assert(alive && refs);++refs;}
  void release(){assert(alive && refs);if(!--refs){alive=false;dispose();}}
 };
-struct OSString:Object {std::string value;explicit OSString(const char *s):value(s){}bool isEqualTo(const char *s){return value==s;}};
+struct OSString:Object {std::string value;explicit OSString(const char *s):value(s){}bool isEqualTo(const char *s){return value==s;}const char *getCStringNoCopy(){return value.c_str();}};
 struct OSNumber:Object {unsigned value;explicit OSNumber(unsigned v):value(v){}unsigned unsigned32BitValue(){return value;}};
 struct OSData:Object {std::vector<uint8_t> data;OSData(const void *p,size_t n):data((const uint8_t*)p,(const uint8_t*)p+n){}static OSData *withBytes(const void *p,size_t n){return new OSData(p,n);}};
 struct OSDictionary:Object {
@@ -32,7 +32,8 @@ struct OSDictionary:Object {
  static OSDictionary *withDictionary(OSDictionary *o){auto copy=new OSDictionary;for(auto &e:o->entries)copy->setObject(e.first.c_str(),e.second);return copy;}
 };
 struct IOService:Object {
- IOService *parent=nullptr;bool internal=false;OSDictionary props;
+ IOService *parent=nullptr;bool internal=false;OSDictionary props;const char *name="";
+ const char *getName(){return name;}
  IOService *getProvider(){return parent;}Object *getProperty(const char *s){return props.getObject(s);}
  bool setProperty(const char *s,Object *v){return props.setObject(s,v);}
  bool setProperty(const char *s,const char *v){return props.setObject(s,new OSString(v));}
@@ -48,12 +49,13 @@ struct IOFramebuffer:IOService {
 };
 #define OSDynamicCast(type,p) dynamic_cast<type *>(p)
 #define FunctionCast(type,p) p
-unsigned calls=0;bool consume=false;
+unsigned calls=0;bool consume=false,sawF16=false,sawF19=false;
 OSData *selected=nullptr;
 bool native(IOService *panel,IOService *){
  ++calls;
  if(consume){
   auto profiles=dynamic_cast<OSDictionary*>(panel->getProperty("ApplePanels"));
+  sawF19=profiles->getObject("F19T1234")!=nullptr;sawF16=profiles->getObject("F16T1234")!=nullptr;
   selected=dynamic_cast<OSData*>(profiles->getObject("F19T1234"));assert(selected);
   panel->props.removeObject("ApplePanels");
   // AppleBacklight's actual order: remove the candidate dictionary, then
@@ -65,15 +67,15 @@ bool native(IOService *panel,IOService *){
  return true;
 }
 struct XeHost {static XeHost *callbackHost;IOPCIDevice *backlightGPU=nullptr;bool (*orgPanelSetDisplay)(IOService*,IOService*)=native;static bool wrapPanelSetDisplay(IOService*,IOService*);};XeHost *XeHost::callbackHost;
-uint64_t XeBacklightProfile::matchCalls {},XeBacklightProfile::matchInputs {},XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {};
+uint64_t XeBacklightProfile::matchCalls {},XeBacklightProfile::matchInputs {},XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {},XeBacklightProfile::matchUidText {},XeBacklightProfile::matchProviderText {};
 '''+body+r'''
 int main(){
- for(unsigned test=0;test<14;++test) {
+ for(unsigned test=0;test<16;++test) {
   XeHost host;XeHost::callbackHost=&host;IOService gpu,other,pnlf,panel,display,connect;IOFramebuffer fb;
-  host.backlightGPU=&gpu;panel.parent=&pnlf;display.parent=&connect;connect.parent=&fb;fb.parent=test==1?&other:&gpu;
-  display.internal=test!=2;OSString uid(test==3?"16":"19");pnlf.props.setObject("_UID",&uid);
+  host.backlightGPU=&gpu;panel.parent=&pnlf;pnlf.name="PNLF";display.parent=&connect;connect.parent=&fb;fb.parent=test==1?&other:&gpu;
+  display.internal=test!=2;OSString uid(test==3?"16":test==14?"5":test==15?"PNLF":"19");pnlf.props.setObject("_UID",&uid);
   OSNumber uidNum(test==13?99:19);
-  if(test>=12)pnlf.props.setObject("_UID",&uidNum);
+  if(test==12 || test==13)pnlf.props.setObject("_UID",&uidNum);
   OSNumber product(0x1234);display.props.setObject("DisplayProductID",&product);
   OSDictionary profiles;OSData custom("custom",6);panel.props.setObject("ApplePanels",&profiles);
   if(test==4)fb.high=4095;if(test==5)fb.status=1;if(test==6)fb.low=1;
@@ -81,7 +83,7 @@ int main(){
   if(test==8)profiles.setObject("F19",&custom);
   if(test==9)panel.props.setObject("ApplePanel",&profiles);
   if(test==10)pnlf.props.entries.clear();if(test==11)display.props.entries.clear();
-  calls=0;consume=test==0 || test==12;selected=nullptr;assert(XeHost::wrapPanelSetDisplay(&panel,&display));assert(calls==1);
+  calls=0;consume=test==0 || test==3 || test==12;selected=nullptr;sawF16=sawF19=false;assert(XeHost::wrapPanelSetDisplay(&panel,&display));assert(calls==1);
   assert(XeBacklightProfile::matchCalls==test+1);
   if(test==12){ // OSNumber _UID 19: form 2, eligible+injected
    assert(((XeBacklightProfile::matchInputs>>2)&3)==2);
@@ -89,21 +91,44 @@ int main(){
    assert(XeBacklightProfile::matchRange==(65535ULL<<32));
    assert((XeBacklightProfile::matchOutcome&3)==3);
   }
-  if(test==13){ // OSNumber _UID 99: recorded, not eligible
+  assert(XeBacklightProfile::matchProviderText==XeBacklightProfile::packText8("PNLF"));
+  if(test==3){ // OSString _UID "16" (119 machine shape): dual-key inject
+   assert(((XeBacklightProfile::matchInputs>>8)&0xFFFF)==16);
+   assert((XeBacklightProfile::matchOutcome&3)==3);
+   assert(sawF19 && sawF16);
+   assert(XeBacklightProfile::matchUidText==XeBacklightProfile::packText8("16"));
+  }
+  if(test==13){ // OSNumber _UID 99: stage120 eligible, dual-key inject
    assert(((XeBacklightProfile::matchInputs>>8)&0xFFFF)==99);
-   assert(!(XeBacklightProfile::matchOutcome&1));
+   assert((XeBacklightProfile::matchOutcome&3)==3);
+   assert(XeBacklightProfile::matchUidText==XeBacklightProfile::packText8("99"));
+  }
+  if(test==15){ // unparseable _UID: F19 key only,原文 in receipt
+   assert(((XeBacklightProfile::matchInputs>>8)&0xFFFF)==0);
+   assert((XeBacklightProfile::matchOutcome&3)==3);
+   assert(XeBacklightProfile::matchUidText==XeBacklightProfile::packText8("PNLF"));
   }
   auto result=dynamic_cast<OSDictionary*>(panel.getProperty("ApplePanels"));
-  if(test==0 || test==12) {
+  if(test==0 || test==3 || test==12) {
    assert(!result);assert(!profiles.getObject("F19T1234"));
    auto data=selected;assert(data->alive && data->refs==1);
    assert(data && data->data.size()==sizeof(XeBacklightProfile::curve));
    assert(!memcmp(data->data.data(),XeBacklightProfile::curve,data->data.size()));
    assert(panel.getProperty("WhateverXeBacklightProfile"));
+  } else if(test==8 || test==13 || test==14 || test==15) {
+   // Injected without native consumption: copy carries the new keys,
+   // custom entries preserved.
+   assert(result && result!=&profiles);
+   assert(result->getObject("F19T1234"));
+   if(test==8)assert(result->getObject("F19")==&custom);
+   if(test==13)assert(result->getObject("F99T1234"));
+   if(test==14){assert(result->getObject("F5T1234"));assert(result->getObject("F05T1234"));}
+   if(test==15)assert(!result->getObject("F0T1234"));
+   assert(panel.getProperty("WhateverXeBacklightProfile"));
   } else {assert(result==&profiles);assert(!panel.getProperty("WhateverXeBacklightProfile"));}
   if(test==1 || test==2)assert(!fb.queries);
  }
- puts("PASS: actual backlight adapter before IODisplayParameters, ownership, external/UID/range exclusions, native ownership handoff, custom profile preservation");
+ puts("PASS: actual backlight adapter before IODisplayParameters, ownership, external/range exclusions, dual-key uid alignment, native ownership handoff, custom profile preservation");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wex-backlight-') as d:

@@ -327,21 +327,38 @@ IOReturn XeHost::wrapWSAAAttribute(IOFramebuffer *fb,uint32_t attr,uint32_t valu
 }
 
 uint64_t XeBacklightProfile::matchCalls {},XeBacklightProfile::matchInputs {},
- XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {};
+ XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {},
+ XeBacklightProfile::matchUidText {},XeBacklightProfile::matchProviderText {};
 bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
- // Add only the missing UID-19 profile for an actual internal 16-bit PWM
- // display. Keep Apple's/custom profiles and the native selection algorithm.
- // No string patch, product-ID list, ACPI path or model-specific table.
+ // Add only the missing brightness profile for an actual internal 16-bit
+ // PWM display. Keep Apple's/custom profiles and the native selection
+ // algorithm. No string patch, product-ID list, ACPI path or
+ // model-specific table.
  auto provider=panel ? panel->getProvider() : nullptr;
- // Stage119: ACPI may publish _UID as OSNumber 19, not OSString "19"
- // (SSDT-PNLF else-branch patched to integer 0x13 in stage117).
- // Accept both forms; eligible() criteria unchanged.
+ // Stage120: stage119 proved _UID is an OSString but not "19" while
+ // owned/internal/product/pwm-range all pass, so uid==19 was the sole
+ // gate keeping the profile out. Parse the actual uid (OSString decimal
+ // or OSNumber) and inject under F19T<product> plus F<uid>T<product>
+ // (two-digit and plain spellings) instead of depending on ACPI.
  auto uidProp=provider ? provider->getProperty("_UID") : nullptr;
  auto uidString=OSDynamicCast(OSString,uidProp);
  auto uidNumber=OSDynamicCast(OSNumber,uidProp);
  const unsigned uidForm=!uidProp ? 0 : uidString ? 1 : uidNumber ? 2 : 3;
- const unsigned uid=uidString ? (uidString->isEqualTo("19") ? 19 : 0)
-  : uidNumber ? uidNumber->unsigned32BitValue() : 0;
+ unsigned uid=0;
+ const bool uidValid=uidString
+  ? XeBacklightProfile::parseUid(uidString->getCStringNoCopy(),uid)
+  : uidNumber ? (uid=uidNumber->unsigned32BitValue(),true) : false;
+ if(!uidValid)uid=0;
+ char uidText[16] {};
+ if(uidString)snprintf(uidText,sizeof(uidText),"%s",
+  uidString->getCStringNoCopy() ? uidString->getCStringNoCopy() : "");
+ else if(uidNumber)snprintf(uidText,sizeof(uidText),"%u",uid);
+ const char *providerText=provider ? provider->getName() : nullptr;
+ if(!providerText || !*providerText) {
+  auto hid=provider ? OSDynamicCast(OSString,provider->getProperty("_HID"))
+   : nullptr;
+  providerText=hid ? hid->getCStringNoCopy() : nullptr;
+ }
  auto product=display ? OSDynamicCast(OSNumber,display->getProperty("DisplayProductID")) : nullptr;
  bool owned=false;
  IOFramebuffer *framebuffer=nullptr;
@@ -360,33 +377,50 @@ bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
  OSDictionary *heldProfiles=nullptr;
  const bool eligible=range && uidProp && product &&
   pwm[1]<=UINT32_MAX && pwm[2]<=UINT32_MAX &&
-  XeBacklightProfile::eligible(uid,pwm[1],pwm[2],internal);
- bool panelsPresent=false,panelPresent=false,keyExists=false;
- if(eligible) {
-  auto original=OSDynamicCast(OSDictionary,panel->getProperty("ApplePanels"));
-  panelsPresent=original!=nullptr;
-  panelPresent=panel->getProperty("ApplePanel")!=nullptr;
-  if(original && !panelPresent) {
-   char key[32];snprintf(key,sizeof(key),"F19T%04x",product->unsigned32BitValue());
-   keyExists=original->getObject(key) || original->getObject("F19");
-   if(!keyExists) {
-    auto copy=OSDictionary::withDictionary(original);
-    auto curve=OSData::withBytes(XeBacklightProfile::curve,sizeof(XeBacklightProfile::curve));
-    if(copy && curve && copy->setObject(key,curve) && panel->setProperty("ApplePanels",copy)) {
-     // Native removes ApplePanels before retaining its selected OSData in
-     // ApplePanel. Keep the candidate dictionary alive across that handoff.
-     heldProfiles=copy;
-     panel->setProperty("WhateverXeBacklightProfile",key);
-    }
-    if(curve)curve->release();
-    if(copy && !heldProfiles)copy->release();
-   }
+  XeBacklightProfile::eligible(pwm[1],pwm[2],internal);
+ // Candidate keys: F19T<product> always, plus the actual-uid spellings
+ // native selection may look up (F<uid>T and, below 10, F0<uid>T).
+ char keys[3][32] {};
+ unsigned keyCount=0;
+ if(product) {
+  snprintf(keys[keyCount++],sizeof(keys[0]),"F19T%04x",
+   product->unsigned32BitValue());
+  if(uidValid && uid!=19) {
+   snprintf(keys[keyCount++],sizeof(keys[0]),"F%uT%04x",uid,
+    product->unsigned32BitValue());
+   if(uid<10)snprintf(keys[keyCount++],sizeof(keys[0]),"F%02uT%04x",uid,
+    product->unsigned32BitValue());
   }
  }
- uint32_t inputs[]={1,owned,uid==19,range ? static_cast<uint32_t>(pwm[1]) : ~0U,
+ // Recorded unconditionally since stage120 (119 only checked these when
+ // eligible, so a zero there proved nothing).
+ auto original=panel ? OSDynamicCast(OSDictionary,
+  panel->getProperty("ApplePanels")) : nullptr;
+ const bool panelsPresent=original!=nullptr;
+ const bool panelPresent=panel && panel->getProperty("ApplePanel")!=nullptr;
+ bool keyExists=original && keyCount>0;
+ for(unsigned i=0;keyExists && i<keyCount;++i)
+  keyExists=original->getObject(keys[i])!=nullptr;
+ if(eligible && original && !panelPresent && !keyExists) {
+  auto copy=OSDictionary::withDictionary(original);
+  auto curve=OSData::withBytes(XeBacklightProfile::curve,sizeof(XeBacklightProfile::curve));
+  bool added=copy && curve;
+  for(unsigned i=0;added && i<keyCount;++i)
+   if(!original->getObject(keys[i]))added=copy->setObject(keys[i],curve);
+  if(added && panel->setProperty("ApplePanels",copy)) {
+   // Native removes ApplePanels before retaining its selected OSData in
+   // ApplePanel. Keep the candidate dictionary alive across that handoff.
+   heldProfiles=copy;
+   panel->setProperty("WhateverXeBacklightProfile",
+    keys[keyCount>1 ? 1 : 0]);
+  }
+  if(curve)curve->release();
+  if(copy && !heldProfiles)copy->release();
+ }
+ uint32_t inputs[]={1,owned,uid,range ? static_cast<uint32_t>(pwm[1]) : ~0U,
   range ? static_cast<uint32_t>(pwm[2]) : 0,0};
  const bool result=FunctionCast(wrapPanelSetDisplay,callbackHost->orgPanelSetDisplay)(panel,display);
- // Stage119 match receipt (atomics only, flush-only publication).
+ // Stage120 match receipt (atomics only, flush-only publication).
  __atomic_add_fetch(&XeBacklightProfile::matchCalls,1,__ATOMIC_RELAXED);
  __atomic_store_n(&XeBacklightProfile::matchInputs,
   uint64_t(owned)|(uint64_t(internal)<<1)|(uint64_t(uidForm)<<2)|
@@ -403,6 +437,10 @@ bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
   (uint64_t(result)<<2)|(uint64_t(panelsPresent)<<3)|
   (uint64_t(panelPresent)<<4)|(uint64_t(keyExists)<<5),
   __ATOMIC_RELAXED);
+ __atomic_store_n(&XeBacklightProfile::matchUidText,
+  XeBacklightProfile::packText8(uidText),__ATOMIC_RELAXED);
+ __atomic_store_n(&XeBacklightProfile::matchProviderText,
+  XeBacklightProfile::packText8(providerText),__ATOMIC_RELAXED);
  if(heldProfiles)heldProfiles->release();
  if(panel) {
   inputs[5]=result;
