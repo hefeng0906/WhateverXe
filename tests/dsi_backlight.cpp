@@ -50,9 +50,18 @@ int main() {
     Backlight wide;assert(wide.capture(p,0x80000000,1000000,500000));
     assert(wide.captureFailMask==0 && wide.profPrecision==8);
     assert(wide.request(65535) && wide.target()==1000000);
-    assert(Backlight::dcsLevelFor(0)==0);
-    assert(Backlight::dcsLevelFor(4081)==0x0555); // stage103: 101 floor restored
-    assert(Backlight::dcsLevelFor(32768)==2048);
-    assert(Backlight::dcsLevelFor(65535)==4095);
+    // Stage121: full-travel linear remap onto the visible
+    // DCS range; zero must never black the panel again.
+    assert(Backlight::dcsLevelFor(0)==0x0555);
+    assert(Backlight::dcsLevelFor(4081)==0x05FF);
+    assert(Backlight::dcsLevelFor(32768)==0x0AAA);
+    assert(Backlight::dcsLevelFor(65535)==0x0FFF);
+    assert(Backlight::dcsLevelFor(65536)==0x0FFF);
+    uint32_t previous=Backlight::dcsLevelFor(0);
+    for(uint32_t request=1;request<=65535;++request) {
+        const auto level=Backlight::dcsLevelFor(request);
+        assert(level>=previous && level>=0x0555 && level<=0x0FFF);
+        previous=level;
+    }
     puts("PASS DSI backlight: Apple range, VBT floor, zero duty, deferred request, 64-bit scaling, ownership/readback failure");
 }

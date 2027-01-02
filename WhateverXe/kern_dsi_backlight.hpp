@@ -56,16 +56,17 @@ struct Backlight {
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
     uint32_t btaAttempts {},btaOutcome {};
     // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
-    // is the floor for any positive request (4081 maps to
-    // 255, too dim to judge); zero stays zero.
-    // Stage103: DCS level restored to stage101 mapping
-    // (102 half / 102B probe both left panel brightness
-    // unchanged; DCS acceptance root cause deferred to
-    // 102C, flicker treated in pixel domain via CSC).
+    // is the visible floor. Stage121 linearly remaps the
+    // full Apple request range onto [0x0555,0x0FFF]: stage120
+    // proved the slider/profile/async-send chain end to end,
+    // but its floor clamp made roughly the lower third of
+    // travel constant and request zero drove DBV to black.
+    // Now zero is the floor (visible and recoverable), the
+    // midpoint is 0x0AAA, and full request is 0x0FFF.
     static uint32_t dcsLevelFor(uint32_t requested) {
-        if(!requested)return 0;
-        const auto mapped=uint32_t((uint64_t(requested)*4095+32767)/65535);
-        return mapped<0x0555?0x0555:mapped;
+        constexpr uint32_t floor=0x0555,ceiling=0x0FFF;
+        const auto bounded=requested>Maximum?Maximum:requested;
+        return floor+uint32_t((uint64_t(bounded)*(ceiling-floor)+32767)/Maximum);
     }
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
         ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;
