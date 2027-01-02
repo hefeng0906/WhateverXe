@@ -65,12 +65,15 @@ bool native(IOService *panel,IOService *){
  return true;
 }
 struct XeHost {static XeHost *callbackHost;IOPCIDevice *backlightGPU=nullptr;bool (*orgPanelSetDisplay)(IOService*,IOService*)=native;static bool wrapPanelSetDisplay(IOService*,IOService*);};XeHost *XeHost::callbackHost;
+uint64_t XeBacklightProfile::matchCalls {},XeBacklightProfile::matchInputs {},XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {};
 '''+body+r'''
 int main(){
- for(unsigned test=0;test<12;++test) {
+ for(unsigned test=0;test<14;++test) {
   XeHost host;XeHost::callbackHost=&host;IOService gpu,other,pnlf,panel,display,connect;IOFramebuffer fb;
   host.backlightGPU=&gpu;panel.parent=&pnlf;display.parent=&connect;connect.parent=&fb;fb.parent=test==1?&other:&gpu;
   display.internal=test!=2;OSString uid(test==3?"16":"19");pnlf.props.setObject("_UID",&uid);
+  OSNumber uidNum(test==13?99:19);
+  if(test>=12)pnlf.props.setObject("_UID",&uidNum);
   OSNumber product(0x1234);display.props.setObject("DisplayProductID",&product);
   OSDictionary profiles;OSData custom("custom",6);panel.props.setObject("ApplePanels",&profiles);
   if(test==4)fb.high=4095;if(test==5)fb.status=1;if(test==6)fb.low=1;
@@ -78,9 +81,20 @@ int main(){
   if(test==8)profiles.setObject("F19",&custom);
   if(test==9)panel.props.setObject("ApplePanel",&profiles);
   if(test==10)pnlf.props.entries.clear();if(test==11)display.props.entries.clear();
-  calls=0;consume=test==0;selected=nullptr;assert(XeHost::wrapPanelSetDisplay(&panel,&display));assert(calls==1);
+  calls=0;consume=test==0 || test==12;selected=nullptr;assert(XeHost::wrapPanelSetDisplay(&panel,&display));assert(calls==1);
+  assert(XeBacklightProfile::matchCalls==test+1);
+  if(test==12){ // OSNumber _UID 19: form 2, eligible+injected
+   assert(((XeBacklightProfile::matchInputs>>2)&3)==2);
+   assert(((XeBacklightProfile::matchInputs>>8)&0xFFFF)==19);
+   assert(XeBacklightProfile::matchRange==(65535ULL<<32));
+   assert((XeBacklightProfile::matchOutcome&3)==3);
+  }
+  if(test==13){ // OSNumber _UID 99: recorded, not eligible
+   assert(((XeBacklightProfile::matchInputs>>8)&0xFFFF)==99);
+   assert(!(XeBacklightProfile::matchOutcome&1));
+  }
   auto result=dynamic_cast<OSDictionary*>(panel.getProperty("ApplePanels"));
-  if(test==0) {
+  if(test==0 || test==12) {
    assert(!result);assert(!profiles.getObject("F19T1234"));
    auto data=selected;assert(data->alive && data->refs==1);
    assert(data && data->data.size()==sizeof(XeBacklightProfile::curve));

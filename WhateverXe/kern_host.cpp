@@ -326,12 +326,22 @@ IOReturn XeHost::wrapWSAAAttribute(IOFramebuffer *fb,uint32_t attr,uint32_t valu
  return FunctionCast(wrapWSAAAttribute,callbackHost->orgWSAAAttribute)(fb,attr,value);
 }
 
+uint64_t XeBacklightProfile::matchCalls {},XeBacklightProfile::matchInputs {},
+ XeBacklightProfile::matchRange {},XeBacklightProfile::matchOutcome {};
 bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
  // Add only the missing UID-19 profile for an actual internal 16-bit PWM
  // display. Keep Apple's/custom profiles and the native selection algorithm.
  // No string patch, product-ID list, ACPI path or model-specific table.
  auto provider=panel ? panel->getProvider() : nullptr;
- auto uid=provider ? OSDynamicCast(OSString,provider->getProperty("_UID")) : nullptr;
+ // Stage119: ACPI may publish _UID as OSNumber 19, not OSString "19"
+ // (SSDT-PNLF else-branch patched to integer 0x13 in stage117).
+ // Accept both forms; eligible() criteria unchanged.
+ auto uidProp=provider ? provider->getProperty("_UID") : nullptr;
+ auto uidString=OSDynamicCast(OSString,uidProp);
+ auto uidNumber=OSDynamicCast(OSNumber,uidProp);
+ const unsigned uidForm=!uidProp ? 0 : uidString ? 1 : uidNumber ? 2 : 3;
+ const unsigned uid=uidString ? (uidString->isEqualTo("19") ? 19 : 0)
+  : uidNumber ? uidNumber->unsigned32BitValue() : 0;
  auto product=display ? OSDynamicCast(OSNumber,display->getProperty("DisplayProductID")) : nullptr;
  bool owned=false;
  IOFramebuffer *framebuffer=nullptr;
@@ -348,12 +358,18 @@ bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
  const bool range=owned && internal && framebuffer &&
   framebuffer->getAttributeForConnection(0,'bklt',pwm)==kIOReturnSuccess;
  OSDictionary *heldProfiles=nullptr;
- if(range && uid && product && pwm[1]<=UINT32_MAX && pwm[2]<=UINT32_MAX &&
-    XeBacklightProfile::eligible(uid->isEqualTo("19") ? 19 : 0,pwm[1],pwm[2],internal)) {
+ const bool eligible=range && uidProp && product &&
+  pwm[1]<=UINT32_MAX && pwm[2]<=UINT32_MAX &&
+  XeBacklightProfile::eligible(uid,pwm[1],pwm[2],internal);
+ bool panelsPresent=false,panelPresent=false,keyExists=false;
+ if(eligible) {
   auto original=OSDynamicCast(OSDictionary,panel->getProperty("ApplePanels"));
-  if(original && !panel->getProperty("ApplePanel")) {
+  panelsPresent=original!=nullptr;
+  panelPresent=panel->getProperty("ApplePanel")!=nullptr;
+  if(original && !panelPresent) {
    char key[32];snprintf(key,sizeof(key),"F19T%04x",product->unsigned32BitValue());
-   if(!original->getObject(key) && !original->getObject("F19")) {
+   keyExists=original->getObject(key) || original->getObject("F19");
+   if(!keyExists) {
     auto copy=OSDictionary::withDictionary(original);
     auto curve=OSData::withBytes(XeBacklightProfile::curve,sizeof(XeBacklightProfile::curve));
     if(copy && curve && copy->setObject(key,curve) && panel->setProperty("ApplePanels",copy)) {
@@ -367,9 +383,26 @@ bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
    }
   }
  }
- uint32_t inputs[]={1,owned,uid && uid->isEqualTo("19"),range ? static_cast<uint32_t>(pwm[1]) : ~0U,
+ uint32_t inputs[]={1,owned,uid==19,range ? static_cast<uint32_t>(pwm[1]) : ~0U,
   range ? static_cast<uint32_t>(pwm[2]) : 0,0};
  const bool result=FunctionCast(wrapPanelSetDisplay,callbackHost->orgPanelSetDisplay)(panel,display);
+ // Stage119 match receipt (atomics only, flush-only publication).
+ __atomic_add_fetch(&XeBacklightProfile::matchCalls,1,__ATOMIC_RELAXED);
+ __atomic_store_n(&XeBacklightProfile::matchInputs,
+  uint64_t(owned)|(uint64_t(internal)<<1)|(uint64_t(uidForm)<<2)|
+  (uint64_t(uid&0xFFFF)<<8)|(uint64_t(product!=nullptr)<<24)|
+  (uint64_t(range)<<25)|
+  (uint64_t(product ? product->unsigned32BitValue() : 0)<<32),
+  __ATOMIC_RELAXED);
+ __atomic_store_n(&XeBacklightProfile::matchRange,
+  uint64_t(range ? static_cast<uint32_t>(pwm[1]) : ~0U)|
+  (uint64_t(range ? static_cast<uint32_t>(pwm[2]) : 0)<<32),
+  __ATOMIC_RELAXED);
+ __atomic_store_n(&XeBacklightProfile::matchOutcome,
+  uint64_t(eligible)|(uint64_t(heldProfiles!=nullptr)<<1)|
+  (uint64_t(result)<<2)|(uint64_t(panelsPresent)<<3)|
+  (uint64_t(panelPresent)<<4)|(uint64_t(keyExists)<<5),
+  __ATOMIC_RELAXED);
  if(heldProfiles)heldProfiles->release();
  if(panel) {
   inputs[5]=result;

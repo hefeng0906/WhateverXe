@@ -11,4 +11,14 @@ constexpr uint8_t curve[] = {
 inline bool eligible(unsigned uid,unsigned minimum,unsigned maximum,bool internal) {
  return internal && uid==19 && minimum==0 && maximum==65535;
 }
+// Stage119 match receipt, written by wrapPanelSetDisplay (kern_host.cpp),
+// published flush-only in WEX119BkltReceipt [51..54]:
+// [51]=matchCalls [52]=owned|internal<<1|uidForm<<2|uidValue<<8|
+//   productPresent<<24|rangeOk<<25|productId<<32
+//   (uidForm 0=absent 1=OSString 2=OSNumber 3=other;
+//    uidValue is 19/0 for OSString, raw value for OSNumber)
+// [53]=pwmMin|pwmMax<<32 (~0|0 when range query failed)
+// [54]=eligible|profileInjected<<1|setDisplayResult<<2|
+//   applePanelsPresent<<3|applePanelPresent<<4|keyExists<<5
+extern uint64_t matchCalls,matchInputs,matchRange,matchOutcome;
 }
