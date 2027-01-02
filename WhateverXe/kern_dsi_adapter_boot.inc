@@ -555,7 +555,7 @@ __attribute__((noinline)) void XE::flushDSIG64Receipts(
             __atomic_store_n(&pr[78],pair32(
                 __atomic_load_n(&dsiCensusDslMin,
                     __ATOMIC_RELAXED),
-                __ATOMIC_load_n(&dsiCensusDslMax,
+                __atomic_load_n(&dsiCensusDslMax,
                     __ATOMIC_RELAXED)),__ATOMIC_RELAXED);
             __atomic_store_n(&pr[79],pair32(
                 __atomic_load_n(&dsiCensusAuxFirst[2],
