@@ -33,5 +33,19 @@ inline bool allocated(const Record &r,const Profile &p,const Display13FBMemory::
         proof.gpu==r.gpu && proof.bytes==uint64_t(r.columns)*r.rows*4096 &&
         proof.pitch==r.pitch && r.pitch==r.columns*128 && proof.verifiedPages==uint64_t(r.columns)*r.rows;
 }
+// 63a alloc-only pattern: a recognizable per-word fill so the
+// initialize readback proves the whole allocation is CPU
+// writable/readable at the validated GGTT backing, without
+// the surface ever being switched to or published.
+constexpr uint64_t PatternBase=0xA5630000A5630000ULL;
+inline uint64_t patternWord(uint64_t offset) {
+    return PatternBase^(offset>>3);
+}
+inline uint64_t patternChecksum(uint64_t bytes) {
+    uint64_t sum=0;
+    for(uint64_t offset=0;offset+8<=bytes;offset+=8)
+        sum+=patternWord(offset);
+    return sum;
+}
 }}}
 #endif

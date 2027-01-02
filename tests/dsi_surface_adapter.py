@@ -15,7 +15,7 @@ q=(root/'tests/dsi_quiesce_adapter.py').read_text()
 q=q.split("code=r'''",1)[1].split("'''.replace",1)[0]
 prelude='#define DSI_SURFACE_REPLAY\n'+q[:q.index('struct XE {')]
 prelude=prelude.replace('return Display13Clock::Variant::RPLU;', 'return Display13Clock::Variant::ADLP;')
-prelude=prelude.replace('#include "kern_dsi_boot.hpp"','#include "kern_dsi_boot.hpp"\n#include "kern_dsi_surface.hpp"\n#include "kern_dsi_native_backing.hpp"')
+prelude=prelude.replace('#include "kern_dsi_boot.hpp"','#include "kern_dsi_boot.hpp"\n#include "kern_dsi_gate.hpp"\n#include "kern_dsi_surface.hpp"\n#include "kern_dsi_native_backing.hpp"')
 b=(root/'tests/dsi_boot.cpp').read_text();prelude=prelude.replace('FIXTURE',b[b.index('struct IO {'):b.index('Boot capture(')])
 prelude=prelude.replace('bool armedOwner=false,failNativeRetire=false;unsigned nativeRetires=0;IOService *pendingFB=nullptr;bool dsiPendingTarget(IOService *fb){return fb && pendingFB==fb;}',state+'\nDSIPendingBackingOwner dsiPendingBacking;\nbool dsiPendingTarget(IOService *fb){return fb && dsiPendingBacking.framebuffer==fb;}')
 prelude=prelude.replace('#include "kern_dsi_native_backing.hpp"','#include "kern_dsi_native_backing.hpp"\n#include "kern_dsi_native_mode.hpp"')
@@ -61,13 +61,37 @@ uint32_t logical(IOService*){assert(!gpuDepth && locks==std::vector<unsigned>{1}
 void initial(IOService *fb,uint32_t arg){assert(!gpuDepth && locks==std::vector<unsigned>{1} && !arg);++cpuInitial;
  put(fb,0x4000,0U);put(fb,0x4008,UINT32_MAX);put(fb,0x400C,UINT32_MAX);put(fb,0x4200,1U);}
 void caps(IOService *fb){assert(!gpuDepth && locks==std::vector<unsigned>{1});++cpuCaps;put(fb,0x402C,1U);}
-uint64_t receipt[18]{};
+uint64_t receipt[24]{};
 struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
  void setProperty(const char *name,const void *p,unsigned n){if(!strcmp(name,"WEXDSISurface")){assert(n==sizeof(receipt));memcpy(receipt,p,n);}else assert(n==96);}};
+bool dsiGateStrictTarget(IOService*,OSObject*){return true;}
 struct XE {
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+
  bool dsiNativeWriterHooksReady=true,dsiResourcesReady=true,dsiCacheHooksReady=true,dsiBackingHooksReady=true;
  bool dsiStopAttempted=false,dsiIRQParked=false,dsiDDIReleased=false;
  Profile dsiProfile;Boot dsiBoot;Quiesce::Result dsiStop;Clock::Result dsiClockStop;Session dsiSession;Session::Cleanup dsiCleanup;
+ uint64_t dsiG15Trace[80]{}; // 61a firmware CDCLK snapshot stub (zero = no inheritance)
  bool discardDSINativeBacking(IOService *fb){assert(locks==std::vector<unsigned>{1} && !gpuDepth && !dsiPendingBacking.armed && dsiPendingTarget(fb));
   ++discards;if(failDiscard)return false;dsiPendingBacking={};return true;}
  uintptr_t dsiComputeGeometry=reinterpret_cast<uintptr_t>(compute),orgAlderLakeNScanoutFree=reinterpret_cast<uintptr_t>(freeSlot);
@@ -85,6 +109,10 @@ struct XE {
   c.dbuf.pipe[0].primary={40,2048};c.dbuf.pipe[0].cursor={0,40};c.pipe[0].wmPending=0;
   c.pipe[0].wmLatch.status=Display13WM::Status::Complete;c.pipe[0].watermarkClockHz=358400000;
  }
+ uint64_t dsiG70PubSeq{},dsiG70PubHist[14]{},dsiG70BootCacheLast{};
+ void dsiG70RecordPublish(IOService*,uint64_t code,uint64_t bitmap,uint64_t aux){
+  const uint64_t seq=dsiG70PubSeq++;uint64_t *e=&dsiG70PubHist[(seq%7)*2];
+  e[0]=(code&0xFF)|((bitmap&0xFFFFFF)<<8);e[1]=(aux&0xFFFFFFFFULL)<<32;}
  bool publishDSINativeBacking();bool publishDSINativeMode(IOService*);
  bool releaseDSILogical(IOService *fb){return !Display13FBMemory::field<uintptr_t>(fb,0x4340);}
  bool switchDSINativeSurface();bool dsiArmedBackingOwned(IOService*,OSObject*);bool retireDSINativeBacking(IOService*,OSObject*);
@@ -124,8 +152,9 @@ code=prelude+functions+'\n'+case+r'''
 int main(){
  {Case c;dsiPendingBacking.initialized=false;const auto before=c.map.bar;assert(!c.run());
   assert(c.map.bar==before && !dsiPendingBacking.armed);}
- {Case c;assert(c.run());assert(receipt[0]==2 && receipt[10]==unsigned(Surface::Status::Complete) && receipt[11]==17);
+ {Case c;assert(c.run());assert(receipt[0]==4 && !receipt[20] && receipt[10]==unsigned(Surface::Status::Complete) && receipt[11]==17);
   assert(receipt[17]>receipt[16]);
+  assert((receipt[18]&4) && !receipt[19]); // 61a clock pass, no firmware snapshot in stub
   assert(c.map.reg(0x7019C)==c.record.gpu && c.map.reg(0x701AC)==c.record.gpu && c.map.reg(0x70188)==34);
   assert(c.xe.dsiSession.state==SessionState::Streaming && dsiPendingBacking.armed && c.xe.dsiArmedBackingOwned(&c.fb,&c.path));
   assert(!c.retire() && !discards);c.stopped();assert(c.retire() && discards==1 && !dsiPendingTarget(&c.fb));
@@ -150,6 +179,8 @@ int main(){
   assert(published==(failure==0 || failure>=3) && slotReturns==1);
   const bool ready=c.xe.publishDSINativeMode(&c.fb);
   assert(ready==(failure==0));assert(cpuInitial==(failure==0 || failure==4) && cpuCaps==(failure==0 || failure==4));
+  assert(c.xe.dsiG70PubSeq==1);
+  assert((c.xe.dsiG70PubHist[0]&0xFF)==(failure==0?13:failure==1?2:failure==2?7:failure==3?9:12));
   if(!failure)assert(dsiPublishedTarget(&c.fb) && dsiPendingBacking.modeReady && Display13FBMemory::field<uint32_t>(&c.fb,0x4330)==c.record.gpu);
   locks.clear();
  }

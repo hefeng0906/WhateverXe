@@ -13,6 +13,7 @@ code=r'''
 #include "kern_display13_firmware.hpp"
 #include "kern_display13_fb_topology.hpp"
 #include "kern_alderlake_s.hpp"
+#include "kern_dsi_gate.hpp"
 bool adopt=false,hdmiTrial=false;
 bool checkKernelArgument(const char *s){return !strcmp(s,"-wex-dsi-adopt")?adopt:!strcmp(s,"-wex-dsi-hdmi-test")?hdmiTrial:false;}
 struct OSData {void *data=nullptr;unsigned bytes=0;void *getBytesNoCopy(){return data;}unsigned getLength(){return bytes;}};
@@ -22,6 +23,29 @@ struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegis
 XELP::ProbeConfig seen;unsigned calls=0;
 bool configure(void *c,const XELP::ProbeConfig *p){assert(c==(void*)1);seen=*p;++calls;return p->valid();}
 struct XE {
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+ void parseDSIGate(){}
+ void applyDSIGateAccepted(IOService*,bool,bool,bool&,uint64_t*){}
  bool dsiPanelOnly=false,dsiCommandTest=false,dsiPanelTest=false,dsiHostTest=false,dsiStopTest=false,dsiPowerTest=false;
  XELP::Profile xeProfile=XELP::identify(0x46A68086,12,0x9A498086);
  XELP::VBT::Ports firmwarePorts;
@@ -29,6 +53,7 @@ struct XE {
  bool display13PanelProbeReady=true,display13PanelPowerReady=true;
  bool dsiResourcesReady=false,profileReady=true;
  bool prepareDSIFirmware(IOService *){return profileReady;}
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  bool display13FBTopologyHooksReady=true,display13TCProbeReady=true,display13FBTCHooksReady=true;
  bool display13DPAltProbeReady=true,display13TCDPProbeReady=true,display13DPProbeReady=false,display13FBSSTHooksReady=true,display13FBAUXHooksReady=true;
  uintptr_t xelpProviderProbe=1,xelpProviderConfigureProbe=reinterpret_cast<uintptr_t>(configure);

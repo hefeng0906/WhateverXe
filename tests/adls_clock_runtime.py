@@ -36,6 +36,7 @@ void putPG(void *p,uint32_t pg){assert(p==power && pg==1 && refs);--refs;++putCo
 struct XE {
  bool adlsDisplaySelected=true,display13FramebufferRequested=false;
  bool dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+ XELP::DSI::Profile dsiProfile;
  XELP::DSI::Quiesce::Result dsiStop;XELP::DSI::Panel::Shutdown dsiPanelStop;
  struct {bool sleeping=false,failed=false;XELP::DSI::Restart::State host;} dsiRuntimePower;
  struct Native {

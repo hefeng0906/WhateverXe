@@ -15,6 +15,13 @@ struct IO {
         r[Master]=r[GfxMaster]=0;r[DDIControl]=0x3300;r[0x64100]=r[0x64000]=0;
         r[TCControl]=r[NorthControl]=0;
         r[0xC4004]=~0U;r[0xC4008]=r[0xC400C]=0;
+        // Stage115: collect() is back to 101 behaviour and must
+        // not touch dual-port FRMCTL on pipe0 vblank (108 TE
+        // lock removed); seed firmware shape (A periodic
+        // bit29+bit0, C bit0 only) to prove both registers
+        // survive collect() unchanged. Guard C-bit29 handling
+        // lives in lifecycle, not collect().
+        r[0x6B034]=0x20000001;r[0x6B834]=0x00000001;
         for(unsigned p=0;p<3;++p) {
             r[0x70008+p*0x1000]=p ? 0 : 0xC0000000;
             r[PipeIIR(p)]=r[PipeIIR(p)+4]=0;r[PipeIIR(p)-4]=~0U;
@@ -424,10 +431,14 @@ int main() {
         for(unsigned d=0;d<3;++d)assert(nativePipe(1U<<(13+d),p)==(1U<<(14+3*d+p)));
     }
     IO onlyA;onlyA.wells=0x403;State a;assert(enable(onlyA,a)==Status::Complete && a.configured==1);
-    onlyA.r[Master]=Enable|(1U<<17);assert(collect(onlyA,a).status==Status::Power && a.faulted);
-    assert(!(onlyA.r[Master]&Enable)); // Does not read an unpowered pipe B bank.
+    onlyA.r[Master]=Enable|(1U<<17);
+    // Stage95: unpowered/inactive bank is skipped, Master reopened,
+    // never faulted (permanent latch starved completion delivery).
+    assert(collect(onlyA,a).status==Status::Complete && !a.faulted && a.softSkips==1);
+    assert(onlyA.r[Master]&Enable); // Does not read an unpowered pipe B bank.
     IO lost;State l;assert(enable(lost,l)==Status::Complete);lost.wells=3;
-    lost.r[Master]=Enable|(1U<<16);assert(collect(lost,l).status==Status::Power);
+    lost.r[Master]=Enable|(1U<<16);
+    assert(collect(lost,l).status==Status::Complete && !l.faulted && l.softSkips==1);
     IO foreign;State f;foreign.r[0x4444C]=1;foreign.r[0x44444]=0;
     assert(enable(foreign,f)==Status::ForeignIRQ && foreign.r[0x4444C]==1);
     assert(f.firstFailure==Status::ForeignIRQ && f.failureRegister==0x4444C && f.failureBits==1);
@@ -451,7 +462,15 @@ int main() {
     IO changed;State c;assert(enable(changed,c)==Status::Complete);
     changed.r[Master]=Enable|(1U<<16);changed.r[PipeIIR(0)]=1U<<26;
     changed.r[PipeIIR(0)+4]|=1U<<26;changed.r[PipeIIR(0)-4]&=~(1U<<26);
-    assert(collect(changed,c).status==Status::ForeignIRQ && c.faulted);
+    // Stage95: foreign source masked in place (IMR set, IER clear,
+    // owned bits untouched), collect completes and Master reopens;
+    // a later vblank still delivers instead of permanent fault.
+    assert(collect(changed,c).status==Status::Complete && !c.faulted);
+    assert(c.foreignMasked==(1U<<26) && c.foreignMaskedCount==1);
+    assert(!(changed.r[PipeIIR(0)+4]&(1U<<26)) && (changed.r[PipeIIR(0)-4]&(1U<<26)));
+    assert(changed.r[Master]&Enable);
+    changed.r[Master]=Enable|(1U<<16);changed.r[PipeIIR(0)]=1;
+    assert(collect(changed,c).pipe==1 && c.vblanks[0]==1);
     IO wrong;State w;wrong.r[0x71008]=Enable;assert(enable(wrong,w)==Status::Topology);
     IO failed;State failState;failed.rejectEnable=true;assert(enable(failed,failState)==Status::Readback);
     assert(disable(io,s)==Status::Complete && !s.enabled && !(io.r[Master]&Enable));
@@ -486,5 +505,184 @@ int main() {
      assert(!quiescent(a,state,128,0));}
     {IO b;State state;b.r[0x70008]=0;assert(quiescent(b,state,32,0));
      for(auto reg:b.reads)assert(reg!=0x64000);}
+    // G12 storm mask: below threshold collect is unchanged; at the
+    // cumulative threshold only underrun+DSB-error sources mask,
+    // vblank/flip and DSB program completion stay live, and a later
+    // enable accepts (and preserves) the masked state.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     s.underruns[0]=StormThreshold-2;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<21;
+     auto e=collect(io,s);assert(e.pipe==64 && s.underruns[0]==StormThreshold-1);
+     assert(!s.stormMasked && (io.r[PipeIIR(0)+4]&StormBits)==StormBits);
+     io.r[PipeIIR(0)]=1|8|(1U<<21);
+     e=collect(io,s);assert(e.pipe==(1|8|64) && s.underruns[0]==StormThreshold);
+     assert(s.stormMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)-4]&StormBits)==StormBits);
+     assert((io.r[PipeIIR(0)+4]&9)==9 && !(io.r[PipeIIR(0)-4]&9)); // vblank+flip live
+     for(unsigned d=0;d<3;++d)assert((io.r[DSBInterrupt(0,d)]&0xF0000)==0x10000);
+     // Masked underrun is no longer delivered or counted; vblank is.
+     io.r[PipeIIR(0)]=1|(1U<<21);e=collect(io,s);
+     assert(e.pipe==1 && s.underruns[0]==StormThreshold);
+     // Disable/enable preserves the mask instead of resurrecting it.
+     assert(disable(io,s)==Status::Complete);
+     assert(enable(io,s)==Status::Complete && s.stormMasked==1);
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);
+     for(unsigned d=0;d<3;++d)assert((io.r[DSBInterrupt(0,d)]&0xF0000)==0x10000);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // DSB errors count toward the same per-pipe threshold.
+     s.dsbErrors[0]=StormThreshold-1;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<13;io.r[DSBInterrupt(0,0)]|=1|8;
+     auto e=collect(io,s);assert(s.dsbErrors[0]==StormThreshold && s.stormMasked==1);
+     assert((e.pipe&64) && (io.r[DSBInterrupt(0,0)]&0xF)==1); // completion status kept
+     assert(!(io.r[PipeIIR(0)+4]&StormBits) && (io.r[PipeIIR(0)+4]&9)==9);}
+    // G14 rate storm: flip+vblank+DSB-completion above 1000 events
+    // in one second only records rateStormObserved. Completion
+    // sources are never masked: IER/IMR/DSB enables stay programmed,
+    // delivery and counting continue past the threshold, and
+    // vblank()/disable/enable keep them live. nowUs==0 (no clock)
+    // never counts.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     uint64_t now=1000000;
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         auto e=collect(io,s,now);now+=1000;
+         assert(e.pipe==(1|8) && !s.rateMasked && !s.rateStormObserved);
+     }
+     assert(s.rateCount[0]==800 && s.vblanks[0]==400 && s.flips[0]==400);
+     assert(s.firstVblankUs[0]==1000000 && s.lastVblankUs[0]==1399000);
+     assert(s.rawOr[0]==(1|8));
+     // DSB completion events count too: 201 more crosses 1000.
+     for(unsigned i=0;i<201;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1U<<13;
+         io.r[DSBInterrupt(0,0)]|=1;
+         collect(io,s,now);now+=1000;
+     }
+     assert(s.dsbCompletions[0]==201 && s.rateStormObserved==1 &&
+            !s.rateMasked);
+     // No completion source was masked by rate.
+     assert((io.r[PipeIIR(0)+4]&RateBits)==RateBits &&
+            !(io.r[PipeIIR(0)-4]&RateBits));
+     assert((io.r[PipeIIR(0)+4]&StormBits)==StormBits); // errors untouched
+     for(unsigned d=0;d<3;++d)assert(io.r[DSBInterrupt(0,d)]&0x10000);
+     // Delivery continues after the threshold and counting grows.
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+     auto e=collect(io,s,now);assert(e.pipe==(1|8));
+     assert(s.vblanks[0]==401 && s.flips[0]==401 &&
+            s.rateCount[0]==1003);
+     assert(vblank(io,s,0,true)==Status::Complete);
+     assert((io.r[PipeIIR(0)+4]&1) && !(io.r[PipeIIR(0)-4]&1));
+     assert(disable(io,s)==Status::Complete);
+     assert(enable(io,s)==Status::Complete && s.rateStormObserved==1 &&
+            !s.rateMasked);
+     assert((io.r[PipeIIR(0)+4]&RateBits)==RateBits &&
+            (io.r[PipeIIR(0)+4]&StormBits)==StormBits);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Window expiry resets the count: 800 + 800 across two windows
+     // never observes a storm. Without a clock (nowUs==0) nothing
+     // counts and no vblank timestamp is fabricated.
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s,1000000+i*1000);
+     }
+     for(unsigned i=0;i<400;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s,3000000+i*1000);
+     }
+     assert(!s.rateStormObserved && s.rateCount[0]==800);
+     for(unsigned i=0;i<600;++i) {
+         io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+         collect(io,s);
+     }
+     assert(!s.rateStormObserved && s.rateCount[0]==800 &&
+            s.vblanks[0]==1400);}
+    // G14 ack semantics: collect acks only delivered bits plus
+    // storm-masked error bits. A masked completion bit stays
+    // latched in IIR and is not counted as delivered.
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     assert(vblank(io,s,0,false)==Status::Complete); // donor holds vblank
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|8;
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==8 && !s.vblanks[0] && s.flips[0]==1);
+     assert(io.r[PipeIIR(0)]==1); // vblank bit not swallowed
+     assert(!s.firstVblankUs[0] && s.rawOr[0]==(1|8));
+     // After re-enabling vblank, the next vblank is delivered.
+     assert(vblank(io,s,0,true)==Status::Complete);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]|=1;
+     e=collect(io,s,2016667);
+     assert((e.pipe&1) && s.vblanks[0]==1 &&
+            s.firstVblankUs[0]==2016667 &&
+            s.lastVblankUs[0]==2016667);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Storm-masked error bits are acked away; vblank still delivered
+     // and the underrun is not counted again.
+     s.stormMasked=1;s.underruns[0]=StormThreshold;
+     io.r[PipeIIR(0)+4]&=~StormBits;io.r[PipeIIR(0)-4]|=StormBits;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|(1U<<21);
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==1 && s.vblanks[0]==1 &&
+            s.underruns[0]==StormThreshold);
+     assert(!io.r[PipeIIR(0)]);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // A DSB-completion bit masked at IER is neither delivered,
+     // counted nor acked.
+     io.r[PipeIIR(0)+4]&=~(1U<<13);io.r[PipeIIR(0)-4]|=1U<<13;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1|(1U<<13);
+     io.r[DSBInterrupt(0,0)]|=1;
+     auto e=collect(io,s,2000000);
+     assert(e.pipe==1 && !s.dsbCompletions[0]);
+     assert(io.r[PipeIIR(0)]==(1U<<13));}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Stage115: pipe0 vblank collect() writes no FRMCTL
+     // (108 per-vblank bit31 TE lock removed, falsified;
+     // CABC counters are bklt-context, stay zero here).
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,2000000).pipe==1);
+     assert(!s.bkltState && !s.bkltOutcome &&
+            !s.bkltLevel);
+     assert(io.r[0x6B034]==0x20000001U &&
+            io.r[0x6B834]==0x00000001U);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,2016667).pipe==1);
+     assert(io.r[0x6B034]==0x20000001U &&
+            io.r[0x6B834]==0x00000001U);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // Stage124: base 122 cadence restored (stage123 phase
+     // shift removed). Soft drain at vblanks>stamp+2 with
+     // stamp refreshed to vblanks-1, at any wall-clock age
+     // (no 180s/420s segment behaviour), clock or not.
+     io.r[0x7019C]=io.r[0x701AC]=0x1000;
+     s.pendingDepth=10;s.pendingVblank=0;
+     const uint64_t t0=1000000;
+     auto tick=[&](uint64_t now){
+        io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+        return collect(io,s,now);};
+     tick(t0);tick(t0+16667);
+     assert(!s.softCompletions && s.wouldSoft==1);
+     assert(tick(t0+33334).pipe&8);
+     tick(t0+50001);
+     assert(tick(t0+66668).pipe&8);
+     assert(s.softCompletions==2);
+     // Far past the old seg1 window: same cadence, the
+     // threshold tick still only counts wouldSoft and the
+     // next vblank drains (no one-vblank phase shift).
+     const uint64_t t1=t0+300000000ULL;
+     tick(t1);
+     assert(s.softCompletions==2 && s.wouldSoft==3);
+     assert(tick(t1+16667).pipe&8);
+     assert(s.softCompletions==3);
+     assert(io.r[0x6B034]==0x20000001U &&
+            io.r[0x6B834]==0x00000001U);}
+    {IO io;State s;assert(enable(io,s)==Status::Complete);
+     // No clock: cadence unchanged (122 behaviour).
+     io.r[0x7019C]=io.r[0x701AC]=0x1000;
+     s.pendingDepth=1;s.pendingVblank=0;
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     collect(io,s,0);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     collect(io,s,0);
+     assert(!s.softCompletions && s.wouldSoft==1);
+     io.r[Master]|=1U<<16;io.r[PipeIIR(0)]=1;
+     assert(collect(io,s,0).pipe&8);
+     assert(s.softCompletions==1);}
     puts("AlderLakeN Display13 IRQ fixtures passed: powered banks, native events, W1C isolation and fault masking");
 }

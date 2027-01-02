@@ -37,6 +37,19 @@ struct HandlerScopes {
 };
 constexpr uint32_t Driver=0x45404, Master=0x44200, GfxMaster=0x190010;
 constexpr uint32_t Enable=1U<<31, PipeOwned=0x8060E00D, PCHOwned=3U<<16;
+// G12: underrun (bits 21/22/31) + DSB pipe bits (13..15) are the
+// sticky-error sources; bit0 vblank and bit3 flip stay live.
+constexpr uint32_t StormBits=0x8060E000, StormThreshold=64;
+// G13 counted flip/vblank/DSB-completion rate and masked those
+// sources above 1000 events in one second. G14 removes that mask:
+// masking a completion source turns a storm into a permanent loss
+// of completion notification and destroys the vblank heartbeat
+// evidence. The count remains; crossing the threshold only sets
+// rateStormObserved in the receipt. No IMR/IER/DSB enable bit for a
+// completion source is ever cleared by rate, and collect never acks
+// a masked completion bit (see collect).
+constexpr uint32_t RateBits=0x9, RateThreshold=1000;
+constexpr uint64_t RateWindowUs=1000000;
 constexpr uint32_t PCHTypeC=0x3F000000, PCHCombo=7U<<16;
 constexpr uint32_t TCControl=0xC4034;
 constexpr uint32_t DDIControl=0xC4030, DDIStatus=0x33, DDIEnable=0x88;
@@ -53,9 +66,125 @@ struct State {
     uint32_t failureRegister {},failureBits {};
     uint32_t excludedPCH {},ports {3},typeC {};
     uint32_t active {},configured {},priorIER[3] {},priorIMR[3] {},priorPCHIER {},priorPCHIMR {};
+    // G12 storm mask: pipes whose underrun+DSB-error sources were
+    // masked after the cumulative threshold (see collect). Sticky
+    // across enable/restore so a re-enable cannot resurrect a storm;
+    // vblank/flip delivery is never part of the mask.
+    uint32_t stormMasked {};
+    // G14: rate-storm observation only (never a mask). rateMasked is
+    // retained for receipt-layout compatibility and stays zero.
+    uint32_t rateMasked {};
+    uint32_t rateStormObserved {};
+    uint64_t rateWindowStartUs {},rateCount[3] {},dsbCompletions[3] {};
+    // G14 evidence: OR of owned pipe status samples, first/last
+    // delivered-vblank timestamps (us, 0 = none / no clock), and
+    // collect failures (foreign/power/topology/readback exits).
+    uint32_t rawOr[3] {};
+    uint64_t firstVblankUs[3] {},lastVblankUs[3] {};
+    uint64_t collectFailures {};
+    // Stage95 collect softening: foreign sources masked in place
+    // (bits+count) and banks skipped (softSkips) instead of the
+    // permanent faulted/Master=0 latch that starved vblank/flip
+    // completion and hung WindowServer (cross-stage intermittent
+    // black screen). Completion bits are never masked here.
+    uint32_t foreignMasked {};
+    uint64_t foreignMaskedCount {},softSkips {};
     uint32_t priorTCEnable {},priorDDIEnable {},priorDSB[3][3] {},lastMaster {},raw[3] {},lastPCH {},lastDDI {},lastTC {},foreign {};
     uint64_t interrupts {},vblanks[3] {},flips[3] {},underruns[3] {},dsbErrors[3] {};
+    // Stage115 flip software-completion (101 depth accounting,
+    // (98) cadence-tuned full-course: every org-success flip
+    // increments pendingDepth (97's single slot swallowed 21
+    // flips while pending, starving WindowServer surface
+    // retirement). Hardware flip bit decrements; collect() drains
+    // one synthesized native completion once the oldest pending
+    // is >2 vblanks old, at any depth and any flipSeq (100's
+    // outside-boot-window depth>=2 gate starved single pending
+    // flips: video coherent for 1-2min, then incoherent once
+    // flipSeq crossed 1800). After each synthesis the stamp is
+    // refreshed to vblanks-1, so the next drain is 2 vblanks
+    // later (~30/s at 59Hz, up from 100's effective ~20/s;
+    // deliberately not 1/vblank ~59/s, 98's steady-state rate
+    // that coincided with key/mouse death). wouldSoft counts
+    // pending pens reaching the cadence threshold tick
+    // (vblanks==stamp+2) still uncompleted, i.e. held one more
+    // vblank by the cadence. flipSeqMirror is still written by
+    // the flip path but no longer gates synthesis.
+    // SURF/SURFLIVE only bucket.
+    uint64_t pendingDepth {},pendingVblank {},pendingArmed {},
+        hwCompletions {},softCompletions {},softSurfLive {},
+        softSurfStale {},maxDepth {},wouldSoft {},
+        flipSeqMirror {};
+    // Stage115 presentation evidence (106 sampling retained).
+    // presentSubmits/overwriteLive/dsl/surf sampled per flip
+    // (lifecycle); pendingOnSubmit at arm; holdLatch counts
+    // vblanks synthesis was held for SURF!=SURFLIVE;
+    // earlyForced counts bounded escapes (age>stamp+8) that
+    // synthesized before latch. All plain counters, flush-only
+    // publication, no hot-path setProperty.
+    uint64_t presentSubmits {},overwriteLive {},
+        pendingOnSubmit {},holdLatch {},earlyForced {},
+        maxFlipExecUs {};
+    uint32_t dslMin {},dslMax {},surfA {},surfB {},
+        surfliveLast {},armedFrmcount {};
+    // Stage115 bklt async mirrors, flush-only in
+    // WEX124BkltReceipt [21]=bkltState [22]=bkltOutcome
+    // [23]=bkltLevel [26]=bkltExtra [27]=bkltCredits.
+    uint64_t bkltState {},bkltOutcome {},bkltLevel {},
+        bkltExtra {},bkltCredits {};
+    // Stage115 menu contract: get bklt calls/donor-ok/
+    // synthesized, last donor result|value<<32.
+    uint64_t getBkltCalls {},getBkltDonorOk {},
+        getBkltSynth {},getBkltLast {};
+    // Stage118 qualification census: last-8 get/set
+    // attribute ring, packed attr|resultLow8<<32|
+    // conn<<40|valueLow16<<44 (conn 15 = setAttribute
+    // non-connection). Atomics only, flush-only publish
+    // in WEX124BkltReceipt [32..49].
+    uint64_t attrGetSeq {},attrGetRing[8] {},
+        attrSetSeq {},attrSetRing[8] {};
+    uint32_t syncFrmctlPreA {},syncFrmctlPreC {},
+        syncFrmctlPostA {},syncFrmctlPostC {};
+    // Stage124: base 122 behaviour restored. The stage123
+    // completion-phase A/B/A was exercised on only ~0.75%
+    // of completions (99%+ hardware), so it discriminated
+    // nothing; collect() is back to the plain 101/122
+    // cadence (drain vblanks>stamp+2, stamp=vblanks-1).
+    // Stage124's only addition is the read-only publisher
+    // census (lifecycle dsiCensusTick), flush-only in
+    // WEX124BkltReceipt [57..79].
+    uint32_t lastSurf {},lastSurflive {},lastPlaneCtl {};
 };
+inline void recordAttrCensus(State &s,bool isSet,int connection,
+    uint32_t attribute,uint32_t result,uint64_t value) {
+    const uint64_t packed=uint64_t(attribute)|
+        (uint64_t(result&0xFF)<<32)|
+        (uint64_t(uint32_t(connection)&0xF)<<40)|
+        ((value&0xFFFF)<<44);
+    if(isSet) {
+        const auto seq=__atomic_add_fetch(&s.attrSetSeq,1,
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&s.attrSetRing[(seq-1)%8],packed,
+            __ATOMIC_RELAXED);
+    } else {
+        const auto seq=__atomic_add_fetch(&s.attrGetSeq,1,
+            __ATOMIC_RELAXED);
+        __atomic_store_n(&s.attrGetRing[(seq-1)%8],packed,
+            __ATOMIC_RELAXED);
+    }
+}
+inline uint32_t pipeEnabledBits(const State &s,unsigned pipe) {
+    uint32_t bits=PipeOwned&~4U;
+    if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~StormBits;
+    // G14: vblank/flip completion bits are never rate-masked.
+    return bits;
+}
+inline uint32_t dsbEnabledBits(const State &s,unsigned pipe) {
+    // Program-completion enable (bit16) always stays (G14); error
+    // enables (bits17..19) drop with the G12 storm mask.
+    uint32_t bits=0xF0000U;
+    if(pipe<3 && (s.stormMasked&(1U<<pipe)))bits&=~0xE0000U;
+    return bits;
+}
 struct Events {uint32_t pipe {},aux {},hotplug {};Status status {Status::Unavailable};};
 struct ActivePipes {Status status {Status::Unavailable};uint32_t active {},allowed {};};
 inline bool powered(uint32_t wells,unsigned pipe) {
@@ -219,7 +348,7 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
     }
     s.excludedPCH=excludedPCH;
     for(unsigned p=0;p<3;++p)if(configured&(1U<<p)) {
-        const auto enabled=(active&(1U<<p)) ? (PipeOwned&~4U) : 0U;
+        const auto enabled=(active&(1U<<p)) ? pipeEnabledBits(s,p) : 0U;
         io.write(PipeIIR(p)-4,(io.read(PipeIIR(p)-4)|PipeOwned)&~enabled);
         io.write(PipeIIR(p)+4,(io.read(PipeIIR(p)+4)&~PipeOwned)|enabled);
         // Clear observed stale owned status twice, as in the native reset.
@@ -231,7 +360,7 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
             if(value==UINT32_MAX)return fail(io,s,Status::Readback);
             if(!s.begun)s.priorDSB[p][dsb]=value&0xF0000;
             // Enable Gen12/13 program/error statuses, never MTL ATS bit20.
-            io.write(reg,(value&~0xF)|0xF0000);
+            io.write(reg,(value&~0xF000FU)|dsbEnabledBits(s,p));
         }
     }
     const auto ddi=io.read(DDIControl);
@@ -250,11 +379,11 @@ template<class IO> Status enable(IO &io,State &s,uint32_t excludedPCH=0,uint32_t
     const auto stale=io.read(0xC4008)&pchOwned(s);if(stale)io.write(0xC4008,stale);
     // Verify bank masks before admitting the actual PCI interrupt source.
     for(unsigned p=0;p<3;++p)if(configured&(1U<<p)) {
-        const auto expected=(active&(1U<<p)) ? (PipeOwned&~4U) : 0U;
+        const auto expected=(active&(1U<<p)) ? pipeEnabledBits(s,p) : 0U;
         if((io.read(PipeIIR(p)+4)&PipeOwned)!=expected ||
            (io.read(PipeIIR(p)-4)&PipeOwned)!=(PipeOwned&~expected))return fail(io,s,Status::Readback);
         if(active&(1U<<p))for(unsigned d=0;d<3;++d)
-            if((io.read(DSBInterrupt(p,d))&0xF0000)!=0xF0000)return fail(io,s,Status::Readback);
+            if((io.read(DSBInterrupt(p,d))&0xF0000)!=dsbEnabledBits(s,p))return fail(io,s,Status::Readback);
     }
     if((io.read(DDIControl)&ddiMask(s,8))!=ddiMask(s,8) ||
        (io.read(0xC400C)&pchOwned(s))!=pchOwned(s) || (io.read(0xC4004)&pchOwned(s)))return fail(io,s,Status::Readback);
@@ -320,17 +449,17 @@ template<class IO> Status extendActivePipes(IO &io,State &s,uint32_t allowed) {
         }
     }
     for(unsigned p=0;p<3;++p)if(added&(1U<<p)) {
-        constexpr uint32_t enabled=PipeOwned&~4U;
+        const uint32_t enabled=pipeEnabledBits(s,p);
         if(!(s.configured&(1U<<p))) {s.priorIER[p]=ier[p];s.priorIMR[p]=imr[p];}
         io.write(PipeIIR(p)-4,(imr[p]|PipeOwned)&~enabled);
         io.write(PipeIIR(p)+4,(ier[p]&~PipeOwned)|enabled);
         for(unsigned d=0;d<3;++d) {
             if(!(s.configured&(1U<<p)))s.priorDSB[p][d]=dsb[p][d]&0xF0000;
-            io.write(DSBInterrupt(p,d),(dsb[p][d]&~15U)|0xF0000); // lower pending bits are W1C: write zero.
+            io.write(DSBInterrupt(p,d),(dsb[p][d]&~0xF000FU)|dsbEnabledBits(s,p)); // lower pending bits are W1C: write zero.
         }
         if((io.read(PipeIIR(p)+4)&PipeOwned)!=enabled ||
            (io.read(PipeIIR(p)-4)&PipeOwned)!=(PipeOwned&~enabled))return fail(io,s,Status::Readback);
-        for(unsigned d=0;d<3;++d)if((io.read(DSBInterrupt(p,d))&0xF0000)!=0xF0000)return fail(io,s,Status::Readback);
+        for(unsigned d=0;d<3;++d)if((io.read(DSBInterrupt(p,d))&0xF0000)!=dsbEnabledBits(s,p))return fail(io,s,Status::Readback);
         s.configured|=1U<<p;s.active|=1U<<p;
     }
     return Status::Complete;
@@ -544,69 +673,197 @@ template<class IO> Status vblank(IO &io,State &s,unsigned pipe,bool enabled) {
     if(s.faulted)return Status::Faulted;
     if(!s.begun || pipe>=3 || !(s.active&(1U<<pipe)))return Status::Topology;
     if(!powered(io.read(Driver),pipe))return fail(io,s,Status::Power);
+    // G14: no rate mask exists to resurrect or preserve; the donor
+    // request is applied verbatim.
+    const bool effective=enabled;
     const auto iir=PipeIIR(pipe),ier=io.read(iir+4),imr=io.read(iir-4);
-    io.write(iir-4,enabled ? imr&~1U : imr|1U);
-    io.write(iir+4,enabled ? ier|1U : ier&~1U);
+    io.write(iir-4,effective ? imr&~1U : imr|1U);
+    io.write(iir+4,effective ? ier|1U : ier&~1U);
     const auto pending=io.read(iir)&1;if(pending)io.write(iir,pending);
-    if(bool(io.read(iir+4)&1)!=enabled || bool(io.read(iir-4)&1)==enabled)return fail(io,s,Status::Readback);
+    if(bool(io.read(iir+4)&1)!=effective || bool(io.read(iir-4)&1)==effective)return fail(io,s,Status::Readback);
     return Status::Complete;
 }
 // Invoked under native IRQ lock by ProcessInterrupt. No sleeping, allocation,
 // registry serialization, PCI config access, or unpowered pipe reads here.
-template<class IO> Events collect(IO &io,State &s) {
+template<class IO> Events collect(IO &io,State &s,uint64_t nowUs=0) {
     Events e;
     if(!s.begun || !s.enabled || s.faulted)return e;
     const auto master=io.read(Master),wells=io.read(Driver);s.lastMaster=master;
-    if(master==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+    if(master==UINT32_MAX) { // Stage95: try reopen once, never latch faulted.
+        ++s.collectFailures;++s.softSkips;io.write(Master,Enable);
+        e.status=Status::Complete;return e;}
     io.write(Master,0);++s.interrupts;
     for(unsigned p=0;p<3;++p)if(master&(1U<<(16+p))) {
-        if(!powered(wells,p)) {e.status=fail(io,s,Status::Power);return e;}
-        if(!(s.active&(1U<<p))) {e.status=fail(io,s,Status::Topology);return e;}
+        if(!powered(wells,p) || !(s.active&(1U<<p))) {
+            ++s.collectFailures;++s.softSkips;continue;} // Stage95: skip bank.
         const auto status=io.read(PipeIIR(p));s.raw[p]=status;
+        if(status==UINT32_MAX) {++s.collectFailures;++s.softSkips;continue;}
         const auto pending=status&io.read(PipeIIR(p)+4)&~io.read(PipeIIR(p)-4);
-        if(status==UINT32_MAX || (pending&~PipeOwned)) {s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        if(pending&~PipeOwned) { // Stage95: mask foreign source only.
+            const uint32_t foreignBits=pending&~PipeOwned;
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|foreignBits);
+            io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~foreignBits);}
         const auto raw=pending&PipeOwned,owned=status&PipeOwned;
-        if(owned)io.write(PipeIIR(p),owned);
+        s.rawOr[p]|=owned;
+        // G14 ack semantics: ack only delivered (pending) bits plus
+        // storm-masked error bits. A masked completion bit (vblank
+        // held by ConfigureVBL, flip/DSB completion not yet enabled)
+        // is never W1C-swallowed; it stays latched for its consumer.
+        const uint32_t ack=raw|((s.stormMasked&(1U<<p)) ?
+            (owned&StormBits) : 0U);
+        if(ack)io.write(PipeIIR(p),ack);
         e.pipe|=nativePipe(raw,p);
-        if(raw&1)++s.vblanks[p];if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
+        if(raw&1) {
+            ++s.vblanks[p];
+            if(nowUs) {
+                if(!s.firstVblankUs[p])s.firstVblankUs[p]=nowUs;
+                s.lastVblankUs[p]=nowUs;
+            }
+        }
+        if(raw&8)++s.flips[p];if(raw&0x80600000)++s.underruns[p];
+        if(p==0) { // Stage101 depth-drain, cadence ~30/s.
+            const uint64_t depth=__atomic_load_n(&s.pendingDepth,
+                __ATOMIC_RELAXED);
+            const uint64_t extra=2;
+            if(depth && (raw&8)) {
+                ++s.hwCompletions;
+                __atomic_sub_fetch(&s.pendingDepth,1,
+                    __ATOMIC_RELAXED);
+            } else if(depth && (raw&1) &&
+                s.vblanks[0]==__atomic_load_n(&s.pendingVblank,
+                    __ATOMIC_RELAXED)+extra) {
+                // Cadence threshold tick: pending held one more
+                // vblank before synthesis eligibility.
+                ++s.wouldSoft;
+            } else if(depth && (raw&1) &&
+                s.vblanks[0]>__atomic_load_n(&s.pendingVblank,
+                    __ATOMIC_RELAXED)+extra) {
+                const uint32_t surf=io.read(0x7019C),
+                    live=io.read(0x701AC);
+                // Stage113: 106 latch gate removed (holdLatch
+                // stayed 0 over two boots; SURF always already
+                // latched at synthesis). Back to 101 immediate
+                // synthesis; surf/live kept for classification.
+                {
+                s.lastSurf=surf;s.lastSurflive=live;
+                s.lastPlaneCtl=io.read(0x70180);
+                e.pipe|=1U<<3; // native flip completion, pipe0
+                ++s.softCompletions;++s.flips[0];
+                if(surf!=UINT32_MAX && surf==live)++s.softSurfLive;
+                else ++s.softSurfStale;
+                __atomic_sub_fetch(&s.pendingDepth,1,
+                    __ATOMIC_RELAXED);
+                // Refresh oldest stamp to vblanks-1: next
+                // drain 2 vblanks later (~30/s, 101/122).
+                __atomic_store_n(&s.pendingVblank,
+                    s.vblanks[0]>=extra-1?
+                        s.vblanks[0]-(extra-1):0,
+                    __ATOMIC_RELAXED);
+                }
+            }
+        }
+        uint64_t rateEvents=(raw&1?1:0)+(raw&8?1:0);
         for(unsigned dsb=0;dsb<3;++dsb)if(raw&(1U<<(13+dsb))) {
             const auto reg=DSBInterrupt(p,dsb),value=io.read(reg),errors=value&0xE;
-            if(value==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
+            if(value==UINT32_MAX) {++s.collectFailures;++s.softSkips;continue;}
+            if(value&1) {++s.dsbCompletions[p];++rateEvents;}
             if(errors) {++s.dsbErrors[p];e.pipe|=1U<<(6+p);io.write(reg,(value&~0xF)|errors);}
             // Program status bit0 stays for the native completion handler,
             // which clears the real path's DSB busy flag and then W1C status.
         }
+        // G14 rate observation: count flip/vblank/DSB-completion
+        // events in a one-second window (nowUs==0 disables counting,
+        // e.g. fixtures without a clock). Crossing the threshold
+        // only records rateStormObserved; completion sources stay
+        // enabled and keep being delivered and counted, so a storm
+        // remains visible instead of becoming a silent hang.
+        if(nowUs && rateEvents) {
+            if(!s.rateWindowStartUs || nowUs<s.rateWindowStartUs ||
+               nowUs-s.rateWindowStartUs>=RateWindowUs) {
+                s.rateWindowStartUs=nowUs;
+                s.rateCount[0]=s.rateCount[1]=s.rateCount[2]=0;
+            }
+            s.rateCount[p]+=rateEvents;
+            if(s.rateCount[p]>RateThreshold)
+                s.rateStormObserved|=1U<<p;
+        }
+        // G12 storm mask: sticky underrun/DSB-error sources can
+        // re-raise on every Master re-enable below. Once a pipe's
+        // cumulative error count reaches the threshold, mask only
+        // those sources (IMR set, IER clear, DSB error enables
+        // clear); vblank/flip and DSB program completion stay live.
+        // Below the threshold this block never runs and collect is
+        // byte-identical to the pre-G12 path. Master is still 0 and
+        // the caller holds the IRQ lock here.
+        if(!(s.stormMasked&(1U<<p)) &&
+           s.underruns[p]+s.dsbErrors[p]>=StormThreshold) {
+            s.stormMasked|=1U<<p;
+            io.write(PipeIIR(p)-4,io.read(PipeIIR(p)-4)|StormBits);
+            io.write(PipeIIR(p)+4,io.read(PipeIIR(p)+4)&~StormBits);
+            for(unsigned dsb=0;dsb<3;++dsb) {
+                const auto reg=DSBInterrupt(p,dsb);
+                io.write(reg,(io.read(reg)&~0xF000FU)|dsbEnabledBits(s,p));
+            }
+        }
     }
     if(master&(1U<<23)) {
         const auto sde=io.read(0xC4008);s.lastPCH=sde;
-        const auto pending=sde&io.read(0xC400C)&~io.read(0xC4004);
-        if(sde==UINT32_MAX || (pending&~pchOwned(s))) {s.foreign|=pending;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+        uint32_t pending=sde&io.read(0xC400C)&~io.read(0xC4004);
+        if(sde==UINT32_MAX) {++s.collectFailures;++s.softSkips;pending=0;}
+        else if(pending&~pchOwned(s)) { // Stage95: mask foreign PCH source.
+            const uint32_t foreignBits=pending&~pchOwned(s);
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(0xC4004,io.read(0xC4004)|foreignBits);
+            io.write(0xC400C,io.read(0xC400C)&~foreignBits);
+            pending&=pchOwned(s);}
         const auto ddi=io.read(DDIControl);s.lastDDI=ddi;
-        if(ddi==UINT32_MAX) {e.status=fail(io,s,Status::Readback);return e;}
-        uint32_t tc=0;
+        if(ddi==UINT32_MAX) {++s.collectFailures;++s.softSkips;
+            const auto owned=sde&pchOwned(s);if(owned && sde!=UINT32_MAX)io.write(0xC4008,owned);}
+        else {
+        uint32_t tc=0;bool tcBad=false;
         if(s.ports&0x78) {
-            tc=io.read(TCControl);s.lastTC=tc;if(tc==UINT32_MAX){e.status=fail(io,s,Status::Readback);return e;}
+            tc=io.read(TCControl);s.lastTC=tc;
+            if(tc==UINT32_MAX){++s.collectFailures;++s.softSkips;tcBad=true;tc=0;}
+            else {
             uint32_t status=0;for(unsigned p=0;p<4;++p)if(pending&(1U<<(24+p)))status|=tc&(3U<<(4*p));
             if(status)io.write(TCControl,(tc&~0x333333U)|status);
+            }
         }
         e.hotplug=nativeHotplug(pending,ddi,tc);
         uint32_t status=0;for(unsigned p=0;p<3;++p)if(pending&(1U<<(16+p)))status|=ddi&(3U<<(4*p));
         if(status)io.write(DDIControl,(ddi&~0x3333U)|status);
         const auto owned=sde&pchOwned(s);if(owned)io.write(0xC4008,owned);
+        (void)tcBad;}
     }
     if(master&(1U<<21)) {
         const auto status=io.read(HPDBank);
-        const auto pending=status&io.read(HPDBank+4)&~io.read(HPDBank-4);
-        if(status==UINT32_MAX || (pending&~northOwned(s))) {e.status=fail(io,s,Status::ForeignIRQ,HPDBank,pending);return e;}
+        uint32_t pending=status&io.read(HPDBank+4)&~io.read(HPDBank-4);
+        if(status==UINT32_MAX) {++s.collectFailures;++s.softSkips;pending=0;}
+        else if(pending&~northOwned(s)) { // Stage95: mask foreign north source.
+            const uint32_t foreignBits=pending&~northOwned(s);
+            ++s.collectFailures;s.foreign|=foreignBits;
+            s.foreignMasked|=foreignBits;++s.foreignMaskedCount;
+            io.write(HPDBank-4,io.read(HPDBank-4)|foreignBits);
+            io.write(HPDBank+4,io.read(HPDBank+4)&~foreignBits);
+            pending&=northOwned(s);}
         const auto ctl=io.read(NorthControl);
-        if(ctl==UINT32_MAX){e.status=fail(io,s,Status::Readback);return e;}
+        if(ctl==UINT32_MAX){++s.collectFailures;++s.softSkips;
+            const auto owned=status&northOwned(s);
+            if(owned && status!=UINT32_MAX)io.write(HPDBank,owned);}
+        else {
         e.aux=nativeDPAlt(pending,ctl);
         uint32_t ack=0;for(unsigned tc=0;tc<4;++tc)if(pending&(1U<<(16+tc)))ack|=ctl&(3U<<(4*tc));
         if(ack)io.write(NorthControl,(ctl&~0x333333U)|ack);
         const auto owned=status&northOwned(s);if(owned)io.write(HPDBank,owned);
+        }
     }
     const uint32_t supported=(7U<<16)|(1U<<23)|(s.typeC?(1U<<21):0U)|Enable;
-    if(master&~supported) {s.foreign|=master&~supported;e.status=fail(io,s,Status::ForeignIRQ);return e;}
+    if(master&~supported) { // Stage95: ignore unsupported master bits.
+        ++s.collectFailures;++s.softSkips;s.foreign|=master&~supported;
+        s.foreignMasked|=master&~supported;++s.foreignMaskedCount;}
     io.write(Master,Enable);e.status=Status::Complete;return e;
 }
 }

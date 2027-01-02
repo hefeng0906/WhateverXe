@@ -264,6 +264,29 @@ template<class IO> Status tracker(IO &io,State &s) {
     }
     return Status::Complete;
 }
+// 62/G22 precheck: would power(wanted|initialRequests) be
+// write-free and successful against the measured slice
+// registers? power() writes a slice request register directly
+// through the map (outside any interception window/ledger)
+// when an enabled slice is not requested or a disabled slice
+// is still owned, and faults when the On bit disagrees with
+// the wanted state. The experiment requires all three power
+// calls on its path (preparePrimary, prepareCursor, retire)
+// to be provably write-free before the first true write.
+inline bool powerWriteFree(uint32_t wanted,uint32_t initialRequests,
+        uint32_t owned,const uint32_t sliceRegs[4]) {
+    wanted|=initialRequests;
+    if(wanted&~15U)return false;
+    for(unsigned i=0;i<4;++i) {
+        const bool enable=(wanted>>i)&1U;
+        const bool request=(sliceRegs[i]&Request)!=0;
+        const bool on=(sliceRegs[i]&On)!=0;
+        if(sliceRegs[i]==UINT32_MAX || on!=enable ||
+           (enable && !request) ||
+           (!enable && (owned&(1U<<i))))return false;
+    }
+    return true;
+}
 // Call before plane/WM commit for the union(old,new), then after that commit
 // for the new consumer mask. Never power off a slice still carrying a plane.
 template<class IO> Status power(IO &io,State &s,uint32_t wanted,uint32_t consumers) {

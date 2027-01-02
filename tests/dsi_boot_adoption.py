@@ -23,7 +23,9 @@ bool dsiModeTarget(IOService *fb){return dsiFixedMode.framebuffer==fb;}
 Display13FBMemory::Readout measuredMemory;
 Display13FBMemory::Readout display13FBInspectMemory(IOService*,bool boot,unsigned pipe,bool publish){assert(level==3 && boot && !pipe && !publish);return measuredMemory;}
 BINDING''')
-base=base.replace('bool dsiCacheHooksReady=true,dsiResourcesReady=true;','bool dsiCacheHooksReady=true,dsiResourcesReady=true,dsiBootProbeReady=true;Profile dsiProfile=profile();')
+base=base.replace('bool dsiCacheHooksReady=true,dsiResourcesReady=true;','bool dsiCacheHooksReady=true,dsiResourcesReady=true,dsiBootProbeReady=true;')
+base=base.replace('struct {uint32_t transport=0;} dsiProfile;','Profile dsiProfile=profile();')
+assert 'Profile dsiProfile=profile();' in base
 base=base.replace(' bool updateDSIBootCache(', ' bool adoptDSIBootPath(IOService *,OSObject *);\n bool bindDSIFixedMode(IOService *,const Profile &);\n bool updateDSIBootCache(')
 base=base.replace('FUNCTIONS','''unsigned modeCalls=0;bool publishMode=true,changeSource=false;
 bool XE::bindDSIFixedMode(IOService *fb,const Profile&){assert(level==1);++modeCalls;

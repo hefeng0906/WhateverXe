@@ -101,7 +101,8 @@ namespace Display13Boot {
  }
 }
 namespace XELP::DSI {
- template<class IO,class Boot> bool verifyBootPrefix(IO &,const Boot &,unsigned){assert(false);return false;}
+ struct PrefixReceipt {uint64_t words[24]{};};
+ template<class IO,class Boot> bool verifyBootPrefix(IO &,const Boot &,unsigned,PrefixReceipt * =nullptr){assert(false);return false;}
 }
 struct {void *lock=(void *)1,*retireLock=(void *)1;} display13FBSysMem;
 bool adlnFixedSysMemEnabled=true;
@@ -120,6 +121,8 @@ struct XE {
  void *tglObservationController=nullptr;
  Display13BootSelection display13Selection;
  Display13OutputWiring adlnOutputWiring;
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
+ XELP::DSI::PrefixReceipt dsiPrefixReceipt;
  Display13OutputWiring display13BoardWiring(IOService *){return board;}
  C::Mask installed=~C::DPAltBoot13;
  C::Mask display13Available() const{return installed;}

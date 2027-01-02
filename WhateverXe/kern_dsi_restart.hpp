@@ -17,7 +17,8 @@ struct Plan {
     uint32_t init {},hsTimeout {},lpTimeout {},taTimeout {},function {},transport {};
 };
 inline Plan plan(const Profile &p,uint32_t referenceKHz) {
-    Plan r;r.link=linkPlan(p);if(!r.link.valid || p.initTimer>65535)return r;
+    Plan r;if(p.transport)return r; // G2 adopt-preserve: never reprogram dual-link
+    r.link=linkPlan(p);if(!r.link.valid || p.initTimer>65535)return r;
     r.pll=pllPlan(r.link.portKHz,referenceKHz);if(!r.pll.valid)return r;
     r.init=p.initTimer;
     // Linux's byte-count -> escape-count expression, evaluated in 64 bits.

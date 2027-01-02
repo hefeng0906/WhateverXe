@@ -97,7 +97,13 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
             uint32_t(profile.sequences.delayUs),uint32_t(profile.sequences.delayUs>>32),
             profile.ppsUs[0],profile.ppsUs[1],profile.ppsUs[2],profile.ppsUs[3],profile.ppsUs[4],
             link.valid,link.afeKHz,link.portKHz,link.escapeDivider,link.phyEscapeDivider,
-            link.clockTiming,link.dataTiming};
+            link.clockTiming,link.dataTiming,
+            // G0 appended receipt fields (old readers ignore the tail):
+            // transport, generalRaw, portRaw, packetsSecondPort,
+            // dscSlices, dscSliceHeight, dscRcBytes.
+            profile.transport,profile.generalRaw,profile.portRaw,
+            profile.sequences.packetsSecondPort,
+            profile.dscSlices,profile.dscSliceHeight,profile.dscRcBytes};
         publishBytes(pci,"WEXDSIFirmwareAudit",audit,sizeof(audit));
     }
 }

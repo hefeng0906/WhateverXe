@@ -8,6 +8,7 @@ s=read_source(root/'WhateverXe/kern_xe.cpp')
 parts=[re.search(pattern,s,re.S)[0] for pattern in [
  r'struct Display13FBIRQContext \{.*?\n\};',
  r'static void adlnIRQRecord\(.*?\n\}',
+ r'static void adlnIRQRecordV2\(.*?\n\}',
  r'static bool dsiIRQLiveSerialize\(.*?\n\}']]
 code=r'''
 #include "kern_display13_fb_irq.hpp"
@@ -16,7 +17,7 @@ code=r'''
 #include <cstdio>
 struct IOSimpleLock {};struct IOService {};struct OSSerialize {};
 bool held=false,failAllocation=false,failSerialize=false;unsigned reads=0,releases=0;
-uint64_t output[32]{};
+uint64_t output[64]{};
 unsigned IOSimpleLockLockDisableInterrupt(IOSimpleLock *p){assert(p && !held);held=true;++reads;return 7;}
 void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *p,unsigned v){assert(p && held && v==7);held=false;}
 struct OSData {
@@ -52,7 +53,7 @@ int main(){
  failAllocation=false;failSerialize=true;assert(!dsiIRQLiveSerialize(nullptr,nullptr,&serializer) && !held && releases==4);
  puts("PASS DSI IRQ live: current counters, read-only state, unlock before allocation/serialization, failure cleanup");
 }
-'''.replace('CONTEXT',parts[0]).replace('RECORD',parts[1]).replace('SERIALIZE',parts[2])
+'''.replace('CONTEXT',parts[0]).replace('RECORD',parts[1]+parts[2]).replace('SERIALIZE',parts[3])
 with tempfile.TemporaryDirectory(prefix='dsi-irq-live-') as directory:
  p=Path(directory);(p/'test.cpp').write_text(code)
  subprocess.run(['clang++','-std=c++17','-O1','-fsanitize=address,undefined','-I'+str(root/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)

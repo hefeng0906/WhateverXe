@@ -466,5 +466,26 @@ int main() {
         for(unsigned q=p+1;q<3;++q)if(mask&(1U<<q)) {const auto b=plannedLayout(mask,q);assert(!overlap(a.primary,b.primary) && !overlap(a.primary,b.cursor) && !overlap(a.cursor,b.primary) && !overlap(a.cursor,b.cursor));}
     }
     assert(plannedLayout(0,0).status==Status::Topology && plannedLayout(8,0).status==Status::Topology && plannedLayout(1,3).status==Status::Topology);
+    // 62/G22 power zero-write precheck: slices 0/1 requested+on,
+    // 2/3 off and unowned is write-free for wanted=0b0011 (and
+    // with initialRequests retaining them); any disagreement
+    // (unrequested enabled slice, On mismatch, owned disabled
+    // slice, unreadable register) would write or fault.
+    {
+        const uint32_t sliceRegs[4]={Request|On,Request|On,0,0};
+        assert(powerWriteFree(3,0,0,sliceRegs));
+        assert(powerWriteFree(3,3,0,sliceRegs));
+        assert(powerWriteFree(0,3,0,sliceRegs));
+        assert(!powerWriteFree(7,0,0,sliceRegs));
+        assert(!powerWriteFree(3,0,4,sliceRegs));
+        const uint32_t unrequested[4]={On,Request|On,0,0};
+        assert(!powerWriteFree(3,0,0,unrequested));
+        const uint32_t onMismatch[4]={Request,Request|On,0,0};
+        assert(!powerWriteFree(3,0,0,onMismatch));
+        const uint32_t unreadable[4]={Request|On,Request|On,0,
+            UINT32_MAX};
+        assert(!powerWriteFree(3,0,0,unreadable));
+        assert(!powerWriteFree(16,0,0,sliceRegs));
+    }
     puts("AlderLakeN DBUF fixtures passed: absolute ownership / MBUS-relative native and MMIO, independent Linux examples, A register invariance, 12-bit ranges, boot topology, tracker preservation, primary/cursor allocation, slice lifetime, native update transaction, retirement conditions, slice release and failures");
 }

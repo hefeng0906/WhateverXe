@@ -9,7 +9,7 @@ enum class HostError : uint32_t {None, Disabled, Invalid, Cancelled, Unavailable
 struct Packet {
     bool valid {};uint32_t header {};Span payload;
 };
-inline Packet packet(uint8_t type,Span data) {
+inline Packet packet(uint8_t type,Span data,bool lp=true) {
     Packet p;
     if(!data.data || !data.size || data.size>256)return p;
     uint32_t parameters=0;
@@ -18,7 +18,7 @@ inline Packet packet(uint8_t type,Span data) {
     else if(longWrite(type)){parameters=uint32_t(data.size);p.payload=data;}
     else return p;
     // Fresh header: VC0, LP, no stale fence/flush or short-packet payload bit.
-    p.header=(p.payload.data?1U<<31:0)|(1U<<30)|(parameters<<8)|type;
+    p.header=(p.payload.data?1U<<31:0)|(lp?1U<<30:0)|(parameters<<8)|type;
     p.valid=true;return p;
 }
 struct Host {
@@ -49,8 +49,8 @@ struct Host {
             io.delayUs(10);waitedUs+=10;
         }
     }
-    template<class IO> bool send(IO &io,uint8_t type,Span data,unsigned creditBudgetUs=100) {
-        const auto p=packet(type,data);
+    template<class IO> bool send(IO &io,uint8_t type,Span data,unsigned creditBudgetUs=100,bool lp=true) {
+        const auto p=packet(type,data,lp);
         if(!p.valid)return fail(HostError::Invalid);
         if(!ready(io))return false;
         // Reserve sufficient credit before the first payload write. The caller
@@ -65,12 +65,12 @@ struct Host {
         if(!ready(io))return false;
         pending=true;io.header(p.header);++headers;return true;
     }
-    template<class IO> bool drain(IO &io,unsigned creditBudgetUs=100) {
+    template<class IO> bool drain(IO &io,unsigned creditBudgetUs=100,bool lp=true) {
         if(!ready(io))return false;
         if(!pending)return true;
         if(!credits(io,16,64,creditBudgetUs))return false;
         const uint8_t nop=0;
-        if(!send(io,0x05,{&nop,1},creditBudgetUs) || !credits(io,16,0,creditBudgetUs))return false;
+        if(!send(io,0x05,{&nop,1},creditBudgetUs,lp) || !credits(io,16,0,creditBudgetUs))return false;
         for(unsigned us=0;;us+=2) {
             if(!ready(io))return false;
             bool busy=false;

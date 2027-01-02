@@ -41,6 +41,7 @@ struct XE {
  unsigned tglDeviceId=0;
  struct {bool enabled=true;}tglVM;
  bool tglMMIOUCRouted=true,tglMMIOUCReady=true;
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
  struct GPU {
   unsigned configRead16(unsigned r){assert(r==2);return 0x46d0;}
   void setProperty(const char*,bool){}

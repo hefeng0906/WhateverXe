@@ -276,6 +276,201 @@ int main() {
         io.regs[0x6B400]^=1U<<12;io.regs[0x70008+bank]=0xC0000000;
         assert(latch(io,expected).status==Status::Conflict);
     }
+    // G19 dual-link WM: adopted canonical is (4060,397.55MHz)
+    // linetime 82 (G18a enabled-only hardware proof, firmware
+    // 0x45270=82); 2880/58 is the shadow plan only. Latch
+    // expects per-link register total 1440/active 1280, frame
+    // budget from adopted htotal. Legacy registerHtotal=0
+    // keeps exact plan-total equality.
+    assert(dualLinkWM(1,1,0,0,true,true));
+    assert(!dualLinkWM(0,1,0,0,true,true) && !dualLinkWM(1,3,0,0,true,true) &&
+           !dualLinkWM(1,1,1,0,true,true) && !dualLinkWM(1,1,0,1,true,true) &&
+           !dualLinkWM(1,1,0,0,false,true) && !dualLinkWM(1,1,0,0,true,false));
+    assert(pipeLineTime(4060,397550000)==82); // adopted domain
+    assert(pipeLineTime(2880,397550000)==58); // shadow domain
+    auto dual=plan(2560,4060,397550000,2008,latency,true,true,1600);
+    assert(dual.status==Status::Complete && dual.htotal==4060 && dual.pixelHz==397550000);
+    auto dualShadow=plan(2560,2880,397550000,2008,latency,true,true,1600);
+    assert(dualShadow.status==Status::Complete && dualShadow.htotal==2880);
+    // G16 pre-veto dual evaluation: both plans from identical
+    // inputs at the real allocation (2048) and actual CDCLK
+    // 307.2MHz (nativeHz 614.4M). Plans may Complete while both
+    // primary clockFits are false: that is insufficient CDCLK,
+    // not WM plan failure, and 2880 vs 4060 cannot change it.
+    auto g16=evaluateDual(2560,1600,397550000,2048,latency,true,
+        true,4060,2880,614400000,true);
+    assert(g16.canonical.status==Status::Complete &&
+           g16.shadow.status==Status::Complete);
+    assert(g16.canonical.htotal==4060 && g16.shadow.htotal==2880);
+    assert(g16.fitsValid && !g16.bareFits &&
+           !g16.canonicalFits && !g16.shadowFits);
+    // Sufficient CDCLK (556.8MHz tier, nativeHz 1113.6M) fits
+    // both; canonical stays adopted, shadow computability alone
+    // is not a switch justification.
+    auto g16Fast=evaluateDual(2560,1600,397550000,2048,latency,
+        true,true,4060,2880,1113600000,true);
+    assert(g16Fast.bareFits && g16Fast.canonicalFits &&
+           g16Fast.shadowFits);
+    // One plan failing still computes/records the other
+    // (width beyond the 2880 shadow total fails its WM0 while
+    // the 4060 canonical completes; production width is 2560,
+    // this proves neither plan is gated on the other).
+    auto g16CanonicalFails=evaluateDual(3000,1600,397550000,2048,
+        latency,true,true,4060,2880,614400000,true);
+    assert(g16CanonicalFails.canonical.status==Status::Complete &&
+           g16CanonicalFails.shadow.status!=Status::Complete);
+    assert(g16CanonicalFails.shadow.htotal==2880 &&
+           !g16CanonicalFails.canonicalFits &&
+           !g16CanonicalFails.shadowFits);
+    // Clock readout not Complete: plans still evaluate, fits
+    // are unavailable (fitsValid false), never reported false.
+    auto g16NoClock=evaluateDual(2560,1600,397550000,2048,latency,
+        true,true,4060,2880,0,false);
+    assert(g16NoClock.canonical.status==Status::Complete &&
+           g16NoClock.shadow.status==Status::Complete);
+    assert(!g16NoClock.fitsValid && !g16NoClock.bareFits &&
+           !g16NoClock.canonicalFits && !g16NoClock.shadowFits);
+    // G17 hardware comparison: observed registers built from
+    // each plan match that plan completely (linetime included)
+    // and not the other; a neither-match snapshot reports the
+    // first mismatch register/expected/observed exactly.
+    uint32_t hwShadow[HardwareWMEntries],hwCanonical[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i) {
+        hwShadow[i]=expectedHardwareWM(g16.shadow,i,58);
+        hwCanonical[i]=expectedHardwareWM(g16.canonical,i,82);
+    }
+    const auto matchShadow=compareHardwareWM(g16.shadow,hwShadow,58);
+    assert(matchShadow.complete && matchShadow.matchMask==0x3FF &&
+           !matchShadow.mismatchMask &&
+           matchShadow.firstIndex==UINT32_MAX);
+    const auto shadowVsCanonical=
+        compareHardwareWM(g16.canonical,hwShadow,82);
+    assert(!shadowVsCanonical.complete &&
+           shadowVsCanonical.mismatchMask);
+    const auto matchCanonical=
+        compareHardwareWM(g16.canonical,hwCanonical,82);
+    assert(matchCanonical.complete && matchCanonical.matchMask==0x3FF);
+    // Shadow linetime 58 alone never proves a canonical match:
+    // canonical registers with linetime 58 mismatch only there.
+    uint32_t hwMixed[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)hwMixed[i]=hwCanonical[i];
+    hwMixed[9]=58;
+    const auto mixed=compareHardwareWM(g16.canonical,hwMixed,82);
+    assert(!mixed.complete && mixed.mismatchMask==(1U<<9) &&
+           mixed.firstIndex==9 && mixed.firstRegister==0x45270 &&
+           mixed.firstExpected==82 && mixed.firstObserved==58);
+    const auto mixedShadow=compareHardwareWM(g16.shadow,hwMixed,58);
+    assert(!mixedShadow.complete && mixedShadow.mismatchMask);
+    // First mismatch is the earliest differing entry.
+    hwMixed[2]^=1;
+    const auto firstMixed=compareHardwareWM(g16.canonical,hwMixed,82);
+    assert(firstMixed.firstIndex==2 &&
+           firstMixed.firstRegister==0x70248 &&
+           firstMixed.firstExpected==hwCanonical[2] &&
+           firstMixed.firstObserved==hwMixed[2]);
+    // A non-Complete plan never reports a complete match even
+    // when every register equals its encoded values.
+    uint32_t hwFailed[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)
+        hwFailed[i]=expectedHardwareWM(
+            g16CanonicalFails.shadow,i,58);
+    assert(!compareHardwareWM(g16CanonicalFails.shadow,
+        hwFailed,58).complete);
+    // Enabled-only match (Kimi G17, G19 canonical): firmware
+    // shape normal0 (canonical +1 block) and SAGV enabled,
+    // every other level at the 0x4007 reset default, linetime
+    // 82. Canonical completes, shadow does not (SAGV +
+    // linetime), and WM0 beyond the +-1 block tolerance fails.
+    uint32_t hwFirmware[HardwareWMEntries];
+    for(unsigned i=0;i<HardwareWMEntries;++i)hwFirmware[i]=0x4007;
+    hwFirmware[0]=hwCanonical[0]+1;
+    hwFirmware[7]=hwCanonical[7];
+    hwFirmware[9]=82;
+    const auto enabledCanonical=
+        compareEnabledHardwareWM(g16.canonical,hwFirmware,82);
+    assert(enabledCanonical.complete &&
+           enabledCanonical.enabledMask==((1U<<0)|(1U<<7)|(1U<<9)) &&
+           !enabledCanonical.mismatchMask);
+    const auto enabledShadow=
+        compareEnabledHardwareWM(g16.shadow,hwFirmware,58);
+    assert(!enabledShadow.complete &&
+           enabledShadow.mismatchMask==((1U<<7)|(1U<<9)));
+    hwFirmware[0]=hwCanonical[0]+2;
+    assert(!compareEnabledHardwareWM(g16.canonical,hwFirmware,82).
+        complete);
+    // G19 inherited-clock ClockFits: donor formula fails at
+    // CDCLK 307.2MHz (nativeHz 614.4M) but inheritance passes
+    // when readback equals the firmware snapshot with zero
+    // underruns; any underrun, clock change, missing snapshot
+    // or unavailable readout revokes it. Donor fits alone
+    // still passes without inheritance.
+    const auto inherited=inheritedClockFits(false,true,
+        614400000,614400000,0);
+    assert(!inherited.donorFits && inherited.inherited &&
+           inherited.pass);
+    assert(!inheritedClockFits(false,true,614400000,
+        614400000,1).pass);
+    assert(!inheritedClockFits(false,true,1113600000,
+        614400000,0).pass);
+    assert(!inheritedClockFits(false,true,614400000,0,0).pass);
+    assert(!inheritedClockFits(false,false,614400000,
+        614400000,0).pass);
+    const auto donorOnly=inheritedClockFits(true,true,
+        1113600000,614400000,3);
+    assert(donorOnly.donorFits && !donorOnly.inherited &&
+           donorOnly.pass);
+    // G19 ipcUsed=ipcRaw plan: ipc only gates transition
+    // levels in the donor equations, so WM0 is identical with
+    // ipc on or off; the receipt records it to settle the
+    // 21-vs-22-block question on hardware evidence.
+    const auto ipcOff=plan(2560,4060,397550000,2048,latency,
+        false,true,1600);
+    assert(ipcOff.status==Status::Complete &&
+           ipcOff.normal[0].encoded()==
+               g16.canonical.normal[0].encoded() &&
+           !ipcOff.transition.enable &&
+           g16.canonical.transition.enable);
+    assert(plan(2560,1440,397550000,2008,latency,true,true,1600).status==Status::WM0);
+    LatchIO dualIO(dual);dualIO.clock=960000000;
+    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x6B00C]=0x0681063F;
+    dualIO.regs.erase(0x60000);dualIO.regs.erase(0x6000C);
+    dualIO.regs[0x70008]=0;dualIO.regs[0x7B008]=0xC0000000;dualIO.regs[0x6B400]=0x80000006;
+    dualIO.regs[0x70180]=0x94001008;dualIO.regs[0x70190]=(1599U<<16)|2559;
+    assert(dualIO.regs[0x45270]==82);
+    auto dualSnap=dualIO.snapshot(dual);
+    dualSnap.transcoders.dsi0Pipe=0;dualSnap.registerHtotal=1440;
+    assert(clockFits(dualSnap,795100000) && clockFits(dualSnap,960000000));
+    assert(!clockFits(dualSnap,614400000)); // CDCLK 307.2MHz档不够
+    // 61a evaluateClockFits: legacy defaults never inherit;
+    // firmware snapshot + zero underruns passes by
+    // inheritance at 307.2MHz while donorFits stays false;
+    // underrun, clock change and structural (linetime)
+    // failure each revoke it.
+    assert(!evaluateClockFits(dualSnap,614400000).pass);
+    auto inheritSnap=dualSnap;
+    inheritSnap.firmwareNativeHz=614400000;
+    inheritSnap.underruns=0;
+    const auto inheritedEval=evaluateClockFits(inheritSnap,
+        614400000);
+    assert(!inheritedEval.donorFits && inheritedEval.inherited &&
+           inheritedEval.pass);
+    inheritSnap.underruns=1;
+    assert(!evaluateClockFits(inheritSnap,614400000).pass);
+    inheritSnap.underruns=0;
+    assert(!evaluateClockFits(inheritSnap,1113600000).inherited);
+    inheritSnap.pipeLineTime=58;
+    assert(!evaluateClockFits(inheritSnap,614400000).pass);
+    inheritSnap.pipeLineTime=82;
+    const auto donorEval=evaluateClockFits(inheritSnap,960000000);
+    assert(donorEval.donorFits && donorEval.pass);
+    const auto dualProof=latch(dualIO,dualSnap);
+    assert(dualProof.status==Status::Complete && dualProof.budgetUs==52045);
+    auto legacySnap=dualSnap;legacySnap.registerHtotal=0;
+    assert(latch(dualIO,legacySnap).status==Status::Input);
+    dualIO.regs[0x6B000]=(2879U<<16)|2559;
+    assert(latch(dualIO,dualSnap).status==Status::Input);
+    dualIO.regs[0x6B000]=0x059F04FF;dualIO.regs[0x45270]=58; // shadow linetime vs adopted 82 must mismatch
+    assert(latch(dualIO,dualSnap).status==Status::Readback);
     LatchIO committed(p);const auto proof=latch(committed,committed.snapshot(p));
     assert(proof.status==Status::Complete && proof.frameBefore==100 && proof.frameAfter==101 && proof.waitUs==2000);
     assert(proof.budgetUs==51001 && committed.writes.empty());
@@ -473,5 +668,232 @@ int main() {
     assert(!linearLevel(1920,2200,0,3,2008).enable);
     // All supported arithmetic remains bounded even at maximum PCODE block time.
     assert(!linearLevel(16384,16384,2000000000ULL,65793,4096).enable);
+    // G20/stage60 identity writeback pure logic.
+    {
+        using namespace Writeback;
+        assert(SnapshotCount==54);
+        assert(SnapshotRegisters[WM0Index]==0x70240);
+        assert(SnapshotRegisters[MarkerIndex]==0x70254);
+        assert(SnapshotRegisters[SAGVIndex]==0x70258);
+        assert(SnapshotRegisters[SurfaceIndex]==0x7019C);
+        // Whole plane segment plus aux/color sampled.
+        for(uint32_t reg=0x70180;reg<=0x701AC;reg+=4)
+            assert(snapshotIndex(reg)<SnapshotCount);
+        for(uint32_t reg:{0x701C0U,0x701C4U,0x701C8U,0x701CCU,
+                0x70080U,0x70084U,0x70088U,0x700ACU,0x7027CU,
+                0x7017CU,0x45008U,0x44FE8U,0x44300U,0x44304U,
+                0x4438CU,0x45404U,0x45004U,0x45270U})
+            assert(snapshotIndex(reg)<SnapshotCount);
+        // Marker: disabled, distinguishable, lines preserved.
+        assert(markerValue(0x4007)==0x45A5);
+        assert(!(markerValue(0x4007)&Enabled));
+        assert(markerValue(0x45A5)==0x4A5A);
+        assert(markerValue(0x80004007)==0x45A5);
+        assert(markerValue(0)!=0 && !(markerValue(0)&Enabled));
+        // Ledger segments.
+        assert(ledgerSegment(0x45004)==0);
+        assert(ledgerSegment(0x7019C)==1);
+        assert(ledgerSegment(0xC5100)==-1);
+        assert(ledgerSegment(0x3FFFF)==-1);
+        assert(ledgerSegment(0x80000)==-1);
+        // Arm window: only the first allowed write passes, on
+        // any thread (stage60c: judged by register/value).
+        assert(windowAction(false,0x7019C,0x1000,0x7019C,
+            0x1000,false)==WindowAction::Pass);
+        assert(windowAction(true,0x7019C,0x1000,0x7019C,
+            0x1000,false)==WindowAction::Allow);
+        assert(windowAction(true,0x7019C,0x1000,0x7019C,
+            0x1000,true)==WindowAction::Block);
+        assert(windowAction(true,0x7019C,0x2000,0x7019C,
+            0x1000,false)==WindowAction::Block);
+        assert(windowAction(true,0x45004,8,0x7019C,
+            0x1000,false)==WindowAction::Block);
+        // Stage60d PCODE shape: exact trio classified apart
+        // (still dropped by the caller), deviations plain Block.
+        assert(windowAction(true,0x138128,0xA0010,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x13812C,0,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x138124,0x80000008,0x7019C,
+            0,false)==WindowAction::BlockPcode);
+        assert(windowAction(true,0x13812C,1,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(true,0x138124,0x80000006,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(true,0x138120,0,0x7019C,
+            0,false)==WindowAction::Block);
+        assert(windowAction(false,0x138128,0xA0010,0x7019C,
+            0,false)==WindowAction::Pass);
+        // Group order: data -> data1 -> mailbox -> data ...
+        assert(pcodeNextStage(0,0x138128)==1);
+        assert(pcodeNextStage(1,0x13812C)==2);
+        assert(pcodeNextStage(2,0x138124)==0);
+        assert(pcodeNextStage(0,0x13812C)==-1);
+        assert(pcodeNextStage(1,0x138128)==-1);
+        assert(pcodeNextStage(2,0x138128)==-1);
+        // T0 hard conditions: all required, each bit load-bearing.
+        T0Inputs t0;
+        t0.identity=t0.powered=t0.engine=t0.hooks=t0.mapValid=true;
+        t0.writerBound=t0.armFunctions=true;
+        t0.dsbIdle=t0.surfaceValid=t0.wm0Enabled=true;
+        t0.sagvEnabled=t0.markerDisabled=t0.planeEnabled=true;
+        assert(t0Mask(t0)==T0RequiredMask);
+        T0Inputs bad=t0;bad.queueCount=1;
+        assert(!(t0Mask(bad)&T0QueueEmpty));
+        bad=t0;bad.fbByte=true;
+        assert(!(t0Mask(bad)&T0QueueEmpty));
+        bad=t0;bad.dbufPendingRaw=0x10;
+        assert(!(t0Mask(bad)&T0DBUFIdle));
+        bad=t0;bad.dbufUpdating=true;
+        assert(!(t0Mask(bad)&T0DBUFIdle));
+        bad=t0;bad.markerDisabled=false;
+        assert(t0Mask(bad)!=T0RequiredMask);
+        bad=t0;bad.wmPending=true;
+        assert(!(t0Mask(bad)&T0NoPending));
+        bad=t0;bad.planeEnabled=false;
+        assert(!(t0Mask(bad)&T0PlaneEnabled));
+        assert(t0Mask(bad)!=T0RequiredMask);
+        // Transient-only missing may retry; structural may not.
+        assert(t0OnlyTransientMissing(
+            T0RequiredMask&~T0QueueEmpty));
+        assert(t0OnlyTransientMissing(
+            T0RequiredMask&~(T0DBUFIdle|T0NoPending)));
+        assert(!t0OnlyTransientMissing(
+            T0RequiredMask&~T0Writer));
+        assert(!t0OnlyTransientMissing(T0RequiredMask));
+        // Snapshot diff: DSB/IIR raw exempt, marker exempt only
+        // when the caller asks.
+        Writeback::Snapshot a,b;
+        assert(!diffMask(a,b));
+        b.v[MarkerIndex]=0x45A5;
+        assert(diffMask(a,b)==(1ULL<<MarkerIndex));
+        assert(!diffMask(a,b,diffExemptMask()|(1ULL<<MarkerIndex)));
+        b=a;b.v[snapshotIndex(0x70B08)]=0x10;
+        b.v[IIRIndex]=0x40;
+        assert(!diffMask(a,b));
+        assert(dsbIdle(a));
+        b.v[snapshotIndex(0x70C08)]=1;
+        assert(!dsbIdle(b));
+        b=a;b.v[IIRIndex]=0x80600000;
+        assert(underrunBits(b)==0x80600000);
+        // Round criteria: every criterion load-bearing.
+        RoundInputs round;
+        round.queued=round.queueDrained=true;
+        round.frameAdvance=2;round.windowAllowed=1;
+        round.ledgerDelta=1;round.pendingClear=true;
+        round.faultsClear=round.underrunClear=true;
+        round.dsbIdle=round.readbackOk=true;
+        round.permitConsumed=1;
+        assert(!roundFailMask(round));
+        // Stage60d: PCODE intercepted count alone never fails.
+        RoundInputs rpcode=round;rpcode.windowPcodeBlocked=18;
+        assert(!roundFailMask(rpcode));
+        rpcode.windowPcodeTruncated=true;
+        assert(roundFailMask(rpcode)&RoundWindow);
+        RoundInputs rbad=round;rbad.frameAdvance=1;
+        assert(roundFailMask(rbad)&RoundFrame);
+        rbad=round;rbad.windowBlocked=1;
+        assert(roundFailMask(rbad)&RoundWindow);
+        rbad=round;rbad.windowAllowed=0;
+        assert(roundFailMask(rbad)&RoundWindow);
+        rbad=round;rbad.ledgerDelta=2;
+        assert(roundFailMask(rbad)&RoundLedger);
+        rbad=round;rbad.diff=1ULL<<MarkerIndex;
+        assert(roundFailMask(rbad)&RoundDiff);
+        rbad=round;rbad.queueDrained=false;
+        assert(roundFailMask(rbad)&RoundQueue);
+        rbad=round;rbad.timeout=true;
+        assert(roundFailMask(rbad)&RoundTimeout);
+        rbad=round;rbad.permitConsumed=0;
+        assert(roundFailMask(rbad)&RoundPermit);
+        rbad=round;rbad.permitConsumed=2;
+        assert(roundFailMask(rbad)&RoundPermit);
+        // Frame advance wraps forward only.
+        assert(frameAdvance(100,102)==2);
+        assert(frameAdvance(0xFFFFFFFE,1)==3);
+        assert(!frameAdvance(102,100));
+        // State machine: order, stop on failure, one restore.
+        assert(nextAfter(0,true,false)==Next::Continue);
+        assert(nextAfter(0,false,false)==Next::Stop);
+        assert(nextAfter(1,true,true)==Next::Continue);
+        assert(nextAfter(1,false,true)==Next::Restore);
+        assert(nextAfter(1,false,false)==Next::Stop);
+        assert(nextAfter(2,true,true)==Next::Done);
+        assert(nextAfter(2,false,true)==Next::Stop);
+        assert(WaitBudgetUs==100000);
+        // 61b window list claim: exact match, once per entry,
+        // identical writes need identical entries, PCODE
+        // classification unchanged, inactive passes.
+        const AllowedWrite list[3]={{0x45004,8},{0x70240,0x80004015},{0x7019C,0}};
+        assert(windowClaimIndex(list,3,0,0x45004,8)==0);
+        assert(windowClaimIndex(list,3,1,0x45004,8)==-1);
+        assert(windowClaimIndex(list,3,0,0x70240,0x80004016)==-1);
+        assert(windowActionList(true,0x7019C,0,list,3,0)==WindowAction::Allow);
+        assert(windowActionList(true,0x7019C,0,list,3,4)==WindowAction::Block);
+        assert(windowActionList(true,PcodeDataReg,0xA0010,list,3,0)==WindowAction::BlockPcode);
+        assert(windowActionList(true,PcodeMailboxReg,0x80000009,list,3,0)==WindowAction::Block);
+        assert(windowActionList(false,0x70240,1,list,3,0)==WindowAction::Pass);
+        const AllowedWrite dup[2]={{0x7019C,0},{0x7019C,0}};
+        assert(windowClaimIndex(dup,2,1,0x7019C,0)==1);
+        assert(windowClaimIndex(dup,2,3,0x7019C,0)==-1);
+        // Secondary snapshot register map: pipe0 plane2 ctl,
+        // pipe B conf, pipe C plane5 ctl; no frame counters.
+        assert(SecondaryCount==84);
+        assert(secondaryRegister(0)==0x70280);
+        assert(secondaryRegister(1)==0x7037C);
+        assert(secondaryRegister(44)==0x71008);
+        assert(secondaryRegister(83)==0x72680);
+        SecondarySnapshot secA,secB;
+        uint64_t secMask[2];
+        secondaryDiffMask(secA,secB,secMask);
+        assert(!secMask[0] && !secMask[1]);
+        secB.v[83]=1;secB.v[0]=1;
+        secondaryDiffMask(secA,secB,secMask);
+        assert(secMask[0]==1 && secMask[1]==(1ULL<<19));
+        // Restore-arm tolerance: only watermark may be
+        // tolerated, every other fault still refuses.
+        assert(armPermitFaultSound(false,false,false,false,false,false));
+        assert(!armPermitFaultSound(false,false,false,false,true,false));
+        assert(armPermitFaultSound(false,false,false,false,true,true));
+        assert(!armPermitFaultSound(true,false,false,false,true,true));
+        assert(!armPermitFaultSound(false,false,false,true,true,true));
+        // 62/G22: window list cap covers DDBx2+IPC+WM9+trigger;
+        // DBUF permit target is exactly [40,2048) wait=false;
+        // restore order clears cursor DDB before primary DDB,
+        // then WM 9, IPC, trigger (no overlapping latch).
+        assert(WindowListMax>=14);
+        AllowedWrite g22[13]={{0x7027C,G22PrimaryDDBRaw},
+            {0x7017C,G22CursorDDBRaw},{0x45004,8}};
+        for(unsigned i=0;i<9;++i)
+            g22[3+i]={0x70240+4*i,0x80000000U+i};
+        g22[12]={0x7019C,0};
+        uint32_t claimed=0;
+        for(unsigned i=0;i<13;++i) {
+            const int idx=windowClaimIndex(g22,13,claimed,
+                g22[i].reg,g22[i].value);
+            assert(idx==static_cast<int>(i));
+            claimed|=1U<<idx;
+        }
+        assert(windowClaimIndex(g22,13,claimed,0x7027C,
+            G22PrimaryDDBRaw)==-1);
+        assert(G22PrimaryDDBRaw==0x07FF0028U);
+        assert(G22CursorDDBRaw==0x00270000U);
+        assert(G22InheritedPrimaryDDBRaw==0x07FF0000U);
+        assert(dbufPermitPrimaryTarget(40,2047,false));
+        assert(!dbufPermitPrimaryTarget(40,2047,true));
+        assert(!dbufPermitPrimaryTarget(0,2047,false));
+        assert(!dbufPermitPrimaryTarget(40,2048,false));
+        assert(!dbufPermitPrimaryTarget(41,2047,false));
+        assert(G22RestoreWriteCount==13);
+        assert(g22RestoreRegister(0)==0x7017C);
+        assert(g22RestoreRegister(1)==0x7027C);
+        assert(g22RestoreRegister(2)==0x70240);
+        assert(g22RestoreRegister(8)==0x70268);
+        assert(g22RestoreRegister(9)==0x70258);
+        assert(g22RestoreRegister(10)==0x7025C);
+        assert(g22RestoreRegister(11)==0x45004);
+        assert(g22RestoreRegister(12)==0x7019C);
+        assert(!g22RestoreRegister(13));
+    }
     puts("AlderLakeN WM fixtures passed: live PCODE protocol/errors, latency sanitization, Display13 RGB/cursor/SAGV equations, nine-register programming, frame/live-surface latch, bounded failures, and DDB/255-line bounds");
 }

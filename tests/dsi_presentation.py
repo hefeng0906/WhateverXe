@@ -8,6 +8,7 @@ source=read_source(root/'WhateverXe/kern_xe.cpp')
 functions='\n'.join(re.search(r'(?:bool|uint32_t) XE::'+name+r'\(.*?\n\}',source,re.S)[0] for name in ['releaseDSILogical','setDSIPresentation','wrapDSISetDisplayMode','wrapDSIGetCurrentMode','wrapDSIPixelInfo','wrapDSIValidateDetailed'])
 code=r'''
 #include "kern_dsi_native_mode.hpp"
+#include "kern_dsi_gate.hpp"
 #include "kern_dsi_native_backing.hpp"
 #include <cassert>
 #include <cstdio>
@@ -39,10 +40,39 @@ struct {IOLock *lock=nullptr;unsigned dsiNativeWriters=0;struct {unsigned wmPend
 bool dsiModeTarget(IOService *f){return f==dsiFixedMode.framebuffer;}
 bool dsiModeCoherent(IOService *){return true;}
 bool dsiLifecycleTarget(IOService *f,OSObject *){return dsiModeTarget(f);}
+bool dsiGateStrictTarget(IOService *f,OSObject *){return dsiModeTarget(f);}
 bool dsiPendingTarget(IOService *){return true;}
 const Timing *dsiPresentation(uint32_t mode){return mode==2 ? &dsiFixedMode.requested : &dsiFixedMode.timing;}
 bool dsiPublishedTarget(IOService *f){return field<uintptr_t>(f,0x4348)==0x100000;}
+void clock_get_uptime(uint64_t *v){*v=60000000000ULL;}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *v){*v=t;}
 struct XE {
+ // G14 gate stub: dual=false admits everything (pre-G13 behavior);
+ // the gate contract itself is covered by tests/dsi_gate.cpp.
+ uint32_t dsiGateLevel=6;bool dsiGateBlocked=false;
+ uint64_t dsiGateReceipt[16]{};uint64_t dsiGateReceiptExt[80]{};
+ uint64_t dsiG69ModeSeq{},dsiG69ModeHist[24]{},dsiG69ModeBranch{};
+ bool dsiGateDual()const{return false;}
+ uint32_t dsiGateEffectiveLevel()const{return XELP::DSI::Gate::effectiveLevel(dsiGateLevel);}
+ bool dsiGateAcceptedReleased()const{return XELP::DSI::Gate::acceptedReleased(dsiGateLevel);}
+ bool dsiGateBackingReleased()const{return XELP::DSI::Gate::backingReleased(dsiGateLevel);}
+ bool dsiGateEnter(XELP::DSI::Gate::Action a,bool t=true){return XELP::DSI::Gate::enter(dsiGateReceipt,dsiGateReceiptExt,dsiGateLevel,false,a,dsiGateBlocked,t);}
+ void dsiGateComplete(XELP::DSI::Gate::Action a,bool t=true){XELP::DSI::Gate::complete(dsiGateReceipt,false,a,t);}
+ void dsiGateFail(XELP::DSI::Gate::Action a,uint64_t c,bool t=true){XELP::DSI::Gate::fail(dsiGateReceipt,false,a,c,t);}
+ void dsiGateNoop(uint32_t=0){}
+ struct G64EntryGuard{G64EntryGuard(XE*,uint32_t){}};
+ void flushDSIGateReceipt(){}
+ void dsiG15Mark(XELP::DSI::Gate::Stage,uint32_t=0,uint32_t=0){}
+ void dsiG15Own(uint32_t){}
+ void dsiG15Word(unsigned,uint64_t){}
+ void dsiG15CaptureClock(unsigned,XELP::DSI::Gate::Stage){}
+ template<class T> void dsiGateTxnEntry(uint32_t,T*){}
+ void dsiGateTxnExit(uint32_t,uint32_t){}
+ void dsiGateTxnOrg(uint32_t){}
+ void dsiGateCaptureRegs(uintptr_t){}
+ template<class T> void dsiGateWMShadow(const T&,const T&){}
+ template<class T> bool dsiGateHeartbeat(T*){return true;}
+
  XELP::DSI::Profile dsiProfile;uintptr_t dsiModeCPU[4]{},dsiComputeGeometry=0;
  bool dsiArmedBackingOwned(IOService *f,OSObject *){return dsiPublishedTarget(f);}
  static bool dsiNativeUpdateAllowed(IOService *){return !dsiFixedMode.changingThread && !dsiFixedMode.presentationFault;}
@@ -142,6 +172,10 @@ int main(){
  assert(!xe.setDSIPresentation(&fb,8,scaled) && allocations==3 && frees==2);
  assert(field<uint32_t>(&fb,0x430C)==2880 && field<Record *>(&fb,0x4340)->bytes==18662400);
  assert(!xe.setDSIPresentation(&fb,9,scaled) && allocations==3 && frees==2);
+ // Stage72: same-geometry shortcut writes WEXDSIPresentation v2.
+ assert(receiptCopy[0]==2 && receiptCopy[1]==9 && receiptCopy[3]==8);
+ assert(receiptCopy[5]==0 && receiptCopy[6]==0 && receiptCopy[7]==9);
+ assert(receiptCopy[12]==1 && receiptCopy[13]==9);
  assert(!xe.setDSIPresentation(&fb,3,turn) && allocations==4 && frees==3);
  assert(!xe.setDSIPresentation(&fb,4,o.timing) && !o.logical && frees==4 && field<uint32_t>(&fb,0x4338)==1);
  failAllocation=true;assert(xe.setDSIPresentation(&fb,5,turn)==kIOReturnNotReady);

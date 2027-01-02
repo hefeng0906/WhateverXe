@@ -150,7 +150,8 @@ int main(int argc,char **argv){
   x.xelpReadFirmware(nullptr);
  }
  auditEnabled=true;XE x;IOPCIDevice pci;x.xeProfile=XELP::identify(0x46d48086,0);
- x.xelpReadFirmware(&pci);auto absent=pci.getProperty("WEXDSIFirmwareAudit");assert(absent&&absent->bytes.size()==33*4);
+ x.xelpReadFirmware(&pci);auto absent=pci.getProperty("WEXDSIFirmwareAudit");assert(absent&&absent->bytes.size()==40*4);
+ for(unsigned i=33;i<40;++i)assert(!XELP::VBT::u32(absent->bytes.data()+i*4));
  assert(XELP::VBT::u32(absent->bytes.data()+4)==unsigned(XELP::DSI::ProfileStatus::Bounds));
  if(argc==2){
   std::ifstream f(argv[1],std::ios::binary);assert(f);

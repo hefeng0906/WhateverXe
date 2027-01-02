@@ -69,6 +69,12 @@ bool XE::probeDSICommands(IOService *controller) {
 // the optional host trial rebuilds them before panel INIT_OTP. Neither path
 // releases shared resources or enables runtime power transitions.
 bool XE::probeDSIPanel(IOService *controller,bool prepareExternalClock) {
+    // G10: explicit rejection, zero writes. The panel cycle/restart backend
+    // is single-link only (Restart::plan is invalid for transport!=0 and a
+    // single CommandPort cannot drive both links); dual-link adopt-preserve
+    // must never enter it. bindDSIResources does not call this on dual-link,
+    // so this rejection cannot pull bind down.
+    if(dsiProfile.transport!=0)return false;
     const bool restart=dsiHostTest || prepareExternalClock || dsi60HzClockKHz;
     auto &c=display13FBPower;auto &clock=comboClockTransaction;auto &irq=display13FBIRQ;
     if(!controller || !c.lock || !clock.lock || !irq.lock)return false;
@@ -222,9 +228,9 @@ namespace {
 static bool dsiIRQLiveSerialize(void *,void *,OSSerialize *serializer) {
     auto &c=display13FBIRQ;
     if(!__atomic_load_n(&c.controller,__ATOMIC_ACQUIRE) || !c.lock)return false;
-    uint64_t record[32] {};
+    uint64_t record[64] {};
     const auto saved=IOSimpleLockLockDisableInterrupt(c.lock);
-    adlnIRQRecord(record,3);
+    adlnIRQRecordV2(record,3);
     IOSimpleLockUnlockEnableInterrupt(c.lock,saved);
     auto data=OSData::withBytes(record,sizeof(record));if(!data)return false;
     const bool ok=data->serialize(serializer);data->release();return ok;

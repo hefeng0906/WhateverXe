@@ -36,6 +36,10 @@ struct XE {
  struct {bool complete=false;}dsiPanelStop;
  unsigned published=0;void publishDSIBacklight(){assert(!depth);++published;}
  bool dsiNativeUpdateAllowed(IOService*){assert(!depth);return awake;}
+ unsigned dcsSent=0;void sendDSIDCSBrightness(){++dcsSent;}
+ unsigned panelSent=0;void sendDSIPanelReassert(){++panelSent;dsiBacklight.panelOutcome=0x3FFF;}
+ unsigned btaSent=0;void sendDSIBtaRead(){++btaSent;dsiBacklight.btaOutcome=0xFF;}
+ uint64_t dsiG75FlipSeq=0;
  uint32_t setDSIBrightness(IOService*,uintptr_t);
  uint32_t saveDSIBrightness(IOService*,uintptr_t);
 };
@@ -63,6 +67,16 @@ int main(){
  xe.dsiDDIReleased=false;c.bridge.state.suspended=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  c.bridge.state.suspended=false;xe.dsiRuntimePower.failed=true;assert(xe.setDSIBrightness(&fb,0)==kIOReturnNotReady);
  assert(xe.setDSIBrightness(&fb,0x100000001ULL)==kIOReturnBadArgument && !depth);
+ xe.dsiRuntimePower.failed=false;awake=true;xe.dsiRuntimePower.sleeping=false;xe.dsiStopAttempted=false;xe.dsiBacklight.profTransport=1;
+ xe.dsiBacklight.dcsOutcome=0xFF;xe.dsiBacklight.panelOutcome=0x3FFF;
+ auto dcs0=xe.dcsSent;
+ // Stage115: runtime bklt queues async (publisher S1
+ // send), no synchronous DCS, pending+seq recorded.
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
+ assert(xe.dsiBacklight.bkltPending==1 && xe.dsiBacklight.bkltSeq==1);
+ assert(xe.setDSIBrightness(&fb,16384)==0 && xe.dcsSent==dcs0);
+ assert(xe.dsiBacklight.bkltPending==1 && xe.dsiBacklight.bkltSeq==2);
+ assert(xe.dsiBacklight.requested==16384);
  puts("PASS actual DSI brightness adapter: active PWM, native readback, deferred value without MMIO, retired/suspended/failed rejection");
 }
 '''.replace('BODY',body)

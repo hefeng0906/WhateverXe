@@ -39,6 +39,34 @@ int main(){
   ClockSnapshot s;s.layout=layout;s.mux[0]=0x01000800|reserved;
   ClockAllocation a;Port p(0);assert(!a.choose(p,s,true).valid && !a.choose(p,s,false).valid);
  }
+ // G9 dual-link: PHY1 is the same consumer sharing PHY0's boot PLL.
+ // Real MateBook E mux 0x01e07005: both PHYs active, both select PLL1.
+ for(unsigned pll=0;pll<2;++pll) {
+  ClockSnapshot s;s.layout=Layout::Display13;
+  s.mux[0]=0x01e07000|(pll|(pll<<2));s.enable[pll]=0xCC000000;
+  ClockAllocation a;
+  assert(!a.retain(0,pll,0x1234,s));            // single-link gate unchanged
+  assert(a.retain(0,pll,0x1234,s,true));        // dual peer admitted
+  assert(a.binding[0]==pll+1 && !a.binding[1] && !a.external[1]);
+  assert(a.retain(0,pll,0x1234,s,true) && !a.retain(0,pll,0x5678,s,true));
+  // A native PHY1 client must not be offered the panel PLL.
+  auto peer=a.choose(Port(1),s,true);assert(peer.valid && peer.pll==1-pll);
+  assert(a.release(0,0x1234) && a.reset());
+  // Every other peer shape still rejects in dual mode.
+  ClockSnapshot gated=s;gated.mux[0]|=0x800;    // PHY1 clock gated
+  assert(!ClockAllocation{}.retain(0,pll,0x1234,gated,true));
+  ClockSnapshot split=s;split.mux[0]=(split.mux[0]&~0xCU)|((1-pll)<<2);
+  assert(!ClockAllocation{}.retain(0,pll,0x1234,split,true));
+  ClockSnapshot gated0=s;gated0.mux[0]|=0x400;  // PHY0 clock gated
+  assert(!ClockAllocation{}.retain(0,pll,0x1234,gated0,true));
+  ClockAllocation bound;bound.binding[1]=pll+1;
+  assert(!bound.retain(0,pll,0x1234,s,true));
+  ClockAllocation owned;owned.external[1]=0x9999;
+  assert(!owned.retain(0,pll,0x1234,s,true));
+  assert(!ClockAllocation{}.retain(1,pll,0x1234,s,true));
+  ClockSnapshot adls=s;adls.layout=Layout::ADLS;
+  assert(!ClockAllocation{}.retain(0,pll,0x1234,adls,true));
+ }
  puts("PASS TGL/Display13 live-peer exclusion, partial-owner teardown, exhaustion, source qualification and reserved-PLL rejection");
  assert(cases==8);
 }

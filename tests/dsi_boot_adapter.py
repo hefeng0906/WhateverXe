@@ -34,7 +34,7 @@ bool request60=false;
 namespace Crypto {uint8_t *hash(const uint8_t *p,unsigned n){
  auto out=static_cast<uint8_t *>(malloc(CC_SHA256_DIGEST_LENGTH));return CC_SHA256(p,n,out);}}
 namespace Buffer {void deleter(uint8_t *p){free(p);}}
-bool checkKernelArgument(const char *key){if(!strcmp(key,"-wex-dsi-60hz"))return request60;assert(!strcmp(key,"-wex-dsi-audit"));return auditEnabled;}
+bool checkKernelArgument(const char *key){if(!strcmp(key,"-wex-dsi-60hz"))return request60;if(!strcmp(key,"-wex-dsi-adopt-dual"))return false;assert(!strcmp(key,"-wex-dsi-audit"));return auditEnabled;}
 void *IOMalloc(size_t bytes){++allocations;return calloc(1,bytes);}
 void IOFree(void *p,size_t){--allocations;free(p);}
 struct OSObject {OSObject(){++alive;}virtual ~OSObject(){--alive;}void release(){delete this;}};
@@ -69,6 +69,8 @@ struct XE {
  bool xelpMemoryMatches(IOPCIDevice *){return memoryOK;}
  void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
  bool prepareDSIFirmware(IOService *);
+ uint64_t dsiLiveGate[24]{};void publishDSILiveGate(){}
+ XELP::DSI::PrefixReceipt dsiPrefixReceipt;
  bool display13PortReady(unsigned,bool){assert(false);return false;}
  unsigned display13PreparedDDI=UINT32_MAX,display13AltDDI=UINT32_MAX;
  bool prepareDisplay13BootScanout(IOPCIDevice *);

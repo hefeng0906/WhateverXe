@@ -35,7 +35,36 @@ int main() {
         if(which==0)profile.controller=1;if(which==1)profile.precision=16;
         assert(!invalid.capture(profile,which==2?0:0x80000000,which==3?0:480,which==4?481:154));
     }
+    // Stage73: dual-link precision=0 waived (transport=1 only);
+    // capture seeds requested from duty/period. Single-link
+    // precision!=8 still fails (multi below).
+    Backlight dual;auto dp=p;dp.precision=0;dp.pwmHz=0;dp.transport=1;dp.minimum=0;
+    assert(dual.capture(dp,0x80000000,480,154) && dual.initialized);
+    assert(dual.requested==21026 && dual.minimum==0);
+    assert(dual.captureAttempts==1 && dual.captureFailMask==0);
+    assert(dual.lastCtl==0x80000000 && dual.lastPeriod==480 && dual.lastDuty==154);
+    assert(dual.profPrecision==0 && dual.profPwmHz==0 && dual.profTransport==1);
+    Backlight multi;auto mp=p;mp.precision=0;
+    assert(!multi.capture(mp,0,0,1) && multi.captureFailMask==(8|32|64|256));
+    assert(b.captureAttempts==2 && b.captureFailMask==1);
     Backlight wide;assert(wide.capture(p,0x80000000,1000000,500000));
+    assert(wide.captureFailMask==0 && wide.profPrecision==8);
     assert(wide.request(65535) && wide.target()==1000000);
+    // Stage122: perceptual sqrt curve on [0x02AA,0x0FFF];
+    // zero is the proven-visible floor, never black, and
+    // the concave shape counters the profile exponential.
+    assert(Backlight::dcsLevelFor(0)==0x02AA);
+    assert(Backlight::dcsLevelFor(4081)==0x05FE);
+    assert(Backlight::dcsLevelFor(8734)==0x0788);
+    assert(Backlight::dcsLevelFor(17497)==0x098E);
+    assert(Backlight::dcsLevelFor(32768)==0x0C17);
+    assert(Backlight::dcsLevelFor(65535)==0x0FFF);
+    assert(Backlight::dcsLevelFor(65536)==0x0FFF);
+    uint32_t previous=Backlight::dcsLevelFor(0);
+    for(uint32_t request=1;request<=65535;++request) {
+        const auto level=Backlight::dcsLevelFor(request);
+        assert(level>=previous && level>=0x02AA && level<=0x0FFF);
+        previous=level;
+    }
     puts("PASS DSI backlight: Apple range, VBT floor, zero duty, deferred request, 64-bit scaling, ownership/readback failure");
 }

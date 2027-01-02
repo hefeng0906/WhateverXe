@@ -28,6 +28,7 @@ int main(int argc,char **argv) {
     assert(packet(5,{data,1}).header==0x40002905);
     assert(packet(0x15,{data,2}).header==0x40122915);
     assert(packet(0x39,{data,5}).header==0xC0000539);
+    assert(packet(0x15,{data,2},false).header==0x00122915);
     assert(!packet(6,{data,1}).valid&&!packet(5,{nullptr,1}).valid&&!packet(0x39,{data,257}).valid);
     const uint8_t generic[]={0xde,0};
     Mock tx;Host genericHost(true);
