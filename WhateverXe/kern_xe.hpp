@@ -475,7 +475,7 @@ private:
         dsiG68RegLastType {},dsiG68SetState {},
         dsiG68SetStateLast {},dsiG68SetStateLastMs {},
         dsiG68HookWord {},
-        // Stage69 record expansion (WEX121InvokeReceipt in stage70):
+        // Stage69 record expansion (WEX122InvokeReceipt in stage70):
         // register ring 24x4 words, setState ring 8x3, mode ring 8x3.
         dsiG69RegSeq {},dsiG69RegHist[96] {},
         dsiG69SetStateSeq {},dsiG69SetStateHist[24] {},
@@ -511,7 +511,7 @@ private:
     // lifecycle dsiG99ColorBypass.
     uint64_t dsiG99Phys[32] {},dsiG99PhysStaging[32] {};
     // Stage118 bklt/presentation/census receipt 64 words;
-    // layout in boot.inc flush (WEX121BkltReceipt).
+    // layout in boot.inc flush (WEX122BkltReceipt).
     uint64_t dsiG121Bklt[64] {},dsiG121BkltStaging[64] {};
     // Stage87 cursor org receipt 32 words; layout in lifecycle
     // wrapDSICursorImage/State + dsiG99CursorSample.

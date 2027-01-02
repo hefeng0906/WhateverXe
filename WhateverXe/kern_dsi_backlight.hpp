@@ -55,18 +55,31 @@ struct Backlight {
     // Stage80 BTA: outcome 1 preA 2 preC 4 maxRetA 8 maxRetC
     // 16 anyRxA 32 anyRxC 64 drainA 128 drainC.
     uint32_t btaAttempts {},btaOutcome {};
-    // VBT precision=12 max4095; BACKLIGHT_ON initial 0x0555
-    // is the visible floor. Stage121 linearly remaps the
-    // full Apple request range onto [0x0555,0x0FFF]: stage120
-    // proved the slider/profile/async-send chain end to end,
-    // but its floor clamp made roughly the lower third of
-    // travel constant and request zero drove DBV to black.
-    // Now zero is the floor (visible and recoverable), the
-    // midpoint is 0x0AAA, and full request is 0x0FFF.
+    // VBT precision=12 max4095. Stage122 perceptual curve:
+    // stage121 linear remap proved the chain, but its
+    // 0x0555 floor (33% DBV) read as ~60% brightness and
+    // the AppleBacklight profile's exponential request
+    // curve passed straight through, jumping near full.
+    // Floor drops to 0x02AA (stage113 dark phase, proven
+    // visible, still never black) and a concave sqrt
+    // expands the low end / compresses the high end:
+    // level=0x02AA+(0x0FFF-0x02AA)*sqrt(req/65535),
+    // integer-only. Boot request 0x0FF1 -> 0x05FE (near
+    // stage121 boot level), midpoint 0x0C17, full 0x0FFF.
     static uint32_t dcsLevelFor(uint32_t requested) {
-        constexpr uint32_t floor=0x0555,ceiling=0x0FFF;
+        constexpr uint32_t floor=0x02AA,ceiling=0x0FFF;
         const auto bounded=requested>Maximum?Maximum:requested;
-        return floor+uint32_t((uint64_t(bounded)*(ceiling-floor)+32767)/Maximum);
+        // scaled = sqrt(bounded/Maximum)*Maximum, i.e.
+        // isqrt(bounded*Maximum) in [0,Maximum].
+        uint64_t value=uint64_t(bounded)*Maximum;
+        uint64_t root=0,bit=uint64_t(1)<<30;
+        while(bit>value)bit>>=2;
+        while(bit) {
+            if(value>=root+bit) { value-=root+bit;root=(root>>1)+bit; }
+            else root>>=1;
+            bit>>=2;
+        }
+        return floor+uint32_t((root*(ceiling-floor)+32767)/Maximum);
     }
     bool capture(const Profile &p,uint32_t ctl,uint32_t period,uint32_t duty) {
         ++captureAttempts;lastCtl=ctl;lastPeriod=period;lastDuty=duty;

@@ -36,7 +36,7 @@ inline uint64_t packText8(const char *text) {
  return packed;
 }
 // Stage120 match receipt, written by wrapPanelSetDisplay (kern_host.cpp),
-// published flush-only in WEX121BkltReceipt [51..56]:
+// published flush-only in WEX122BkltReceipt [51..56]:
 // [51]=matchCalls [52]=owned|internal<<1|uidForm<<2|uidValue<<8|
 //   productPresent<<24|rangeOk<<25|productId<<32
 //   (uidForm 0=absent 1=OSString 2=OSNumber 3=other;
